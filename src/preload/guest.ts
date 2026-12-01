@@ -700,7 +700,21 @@ ipcRenderer.on('media:action', (_e, action: string, time: number) => {
 // 7б. Видео под курсором при правом клике: ловим <video> даже под прозрачными оверлеями и ссылками
 // (Pinterest, Instagram, X, Reddit, TikTok…) и в iframe, чтобы показать «Скачать видео» в меню.
 const VIDEO_POST_LINK = /\/(pin|reel|reels|p|status|shorts|video|videos|clip|clips|comments|v|tv|watch)\b|[?&]v=[\w-]{6,}/i
-function deepVideoAt(root: Document | ShadowRoot, x: number, y: number): HTMLVideoElement | null {
+
+/**
+ * Поиск <video> под курсором со спуском в открытые ShadowRoot.
+ * В Chromium `shadowRoot.elementsFromPoint(x, y)` возвращает в списке и самого shadow host,
+ * поэтому обязательно отслеживаем уже посещённые корни (`seen`) и глубину, чтобы не уйти в бесконечную рекурсию.
+ */
+function deepVideoAt(
+  root: Document | ShadowRoot,
+  x: number,
+  y: number,
+  seen = new Set<Document | ShadowRoot>(),
+  depth = 0
+): HTMLVideoElement | null {
+  if (depth > 6 || seen.has(root)) return null
+  seen.add(root)
   let list: Element[]
   try {
     list = root.elementsFromPoint(x, y)
@@ -710,8 +724,8 @@ function deepVideoAt(root: Document | ShadowRoot, x: number, y: number): HTMLVid
   for (const el of list) {
     if (el instanceof HTMLVideoElement) return el
     const sr = (el as HTMLElement).shadowRoot
-    if (sr) {
-      const hit = deepVideoAt(sr, x, y)
+    if (sr && !seen.has(sr)) {
+      const hit = deepVideoAt(sr, x, y, seen, depth + 1)
       if (hit) return hit
     }
   }
@@ -721,9 +735,11 @@ function deepVideoAt(root: Document | ShadowRoot, x: number, y: number): HTMLVid
 function findVideoAt(x: number, y: number): HTMLVideoElement | null {
   const direct = deepVideoAt(document, x, y)
   if (direct) return direct
+  const videos = document.querySelectorAll('video')
+  if (!videos.length) return null
   let best: HTMLVideoElement | null = null
   let bestArea = Infinity
-  for (const v of document.querySelectorAll('video')) {
+  for (const v of videos) {
     const r = v.getBoundingClientRect()
     if (r.width < 20 || r.height < 20) continue
     if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue
@@ -770,31 +786,39 @@ function videoTitleFor(video: HTMLVideoElement): string {
 }
 
 function reportVideoHint(e: MouseEvent): void {
-  const v = findVideoAt(e.clientX, e.clientY)
-  if (!v) {
-    ipcRenderer.send('page:video-hint', null)
-    return
+  try {
+    const v = findVideoAt(e.clientX, e.clientY)
+    if (!v) {
+      ipcRenderer.send('page:video-hint', null)
+      return
+    }
+    const sources = [...v.querySelectorAll('source')]
+      .map((s) => s.src)
+      .filter((u): u is string => typeof u === 'string' && u.length > 0)
+    const src = v.currentSrc || v.src || sources[0] || ''
+    ipcRenderer.send('page:video-hint', {
+      src: src.slice(0, 4000),
+      sources: sources.slice(0, 8).map((s) => s.slice(0, 4000)),
+      poster: (v.poster || '').slice(0, 4000),
+      pageUrl: location.href.slice(0, 4000),
+      linkUrl: videoLinkFor(e.target, v).slice(0, 4000),
+      title: videoTitleFor(v),
+      paused: v.paused,
+      muted: v.muted,
+      loop: v.loop,
+      controls: v.controls,
+      width: v.videoWidth || 0,
+      height: v.videoHeight || 0,
+      cx: Math.round(e.clientX),
+      cy: Math.round(e.clientY)
+    })
+  } catch {
+    try {
+      ipcRenderer.send('page:video-hint', null)
+    } catch {
+      // не мешаем открытию контекстного меню при любом сбое DOM
+    }
   }
-  const sources = [...v.querySelectorAll('source')]
-    .map((s) => s.src)
-    .filter((u): u is string => typeof u === 'string' && u.length > 0)
-  const src = v.currentSrc || v.src || sources[0] || ''
-  ipcRenderer.send('page:video-hint', {
-    src: src.slice(0, 4000),
-    sources: sources.slice(0, 8).map((s) => s.slice(0, 4000)),
-    poster: (v.poster || '').slice(0, 4000),
-    pageUrl: location.href.slice(0, 4000),
-    linkUrl: videoLinkFor(e.target, v).slice(0, 4000),
-    title: videoTitleFor(v),
-    paused: v.paused,
-    muted: v.muted,
-    loop: v.loop,
-    controls: v.controls,
-    width: v.videoWidth || 0,
-    height: v.videoHeight || 0,
-    cx: Math.round(e.clientX),
-    cy: Math.round(e.clientY)
-  })
 }
 
 window.addEventListener(

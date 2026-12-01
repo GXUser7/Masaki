@@ -468,13 +468,8 @@ function parseVideoHint(raw: unknown, fallbackUrl: string): PageVideoHint | null
   }
 }
 
-async function sendPageMenu(contents: WebContents, p: ContextMenuParams): Promise<void> {
-  // Если правый клик пришёлся на оверлей поверх <video> (Pinterest и др.), даём 15 мс на приход IPC от guest.ts.
-  const prev = videoHints.get(contents.id)
-  if (p.mediaType !== 'video' && (!prev || Date.now() - prev.at > 150)) {
-    await new Promise((r) => setTimeout(r, 15))
-    if (contents.isDestroyed()) return
-  }
+function emitPageMenu(contents: WebContents, p: ContextMenuParams): void {
+  if (contents.isDestroyed()) return
   const latest = videoHints.get(contents.id)
   const freshHint = latest && Date.now() - latest.at < 2000 ? latest.hint : null
   let video: PageVideoHint | undefined
@@ -541,6 +536,17 @@ async function sendPageMenu(contents: WebContents, p: ContextMenuParams): Promis
     extItems: extensions.contextMenuItems(contents, p)
   }
   ;(contents.hostWebContents ?? win?.webContents)?.send('page-menu', params)
+}
+
+function sendPageMenu(contents: WebContents, p: ContextMenuParams): void {
+  // На обычном ПКМ подсказка от guest.ts уже пришла на mousedown — отдаём меню синхронно без задержки.
+  // Лишь если клик пришёл без свежего mousedown (Shift+F10 или синтетический тест), даём 12 мс на приход IPC.
+  const prev = videoHints.get(contents.id)
+  if (p.mediaType !== 'video' && (!prev || Date.now() - prev.at > 600)) {
+    setTimeout(() => emitPageMenu(contents, p), 12)
+    return
+  }
+  emitPageMenu(contents, p)
 }
 
 async function savePage(contents: WebContents): Promise<void> {
@@ -1597,7 +1603,7 @@ app.on('web-contents-created', (_e, contents) => {
   // Ctrl+колесо над страницей: Electron масштаб сам не меняет, а только сообщает направление.
   // Применяет интерфейс (как Ctrl+=, с запоминанием в tab.zoom) в той вкладке, над которой крутили.
   contents.on('zoom-changed', (_ev, dir) => send({ type: 'zoom', delta: dir === 'in' ? 1 : -1, wcId: contents.id }))
-  contents.on('context-menu', (_ev, p) => void sendPageMenu(contents, p))
+  contents.on('context-menu', (_ev, p) => sendPageMenu(contents, p))
   contents.setWindowOpenHandler(({ url, disposition, features, referrer, postBody }) => {
     if (requestExternal(contents, url)) return { action: 'deny' }
     // Настоящие всплывающие окна (вход через Google, оплата) остаются окнами,

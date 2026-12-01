@@ -138,7 +138,9 @@ export function openPageMenu(p: PageMenuParams): void {
     e.push(
       { kind: 'item', icon: 'image', label: 'Открыть картинку в новой вкладке', run: () => S().newTab(p.srcURL, { background: true }) },
       { kind: 'item', icon: 'download', label: 'Сохранить картинку', run: act({ type: 'download', url: p.srcURL }) },
-      { kind: 'item', icon: 'copy', label: 'Копировать картинку', run: act({ type: 'copy-image', x: Math.round(gx), y: Math.round(gy), srcURL: p.srcURL, frameURL: p.frameURL }) },
+      // В Chromium RenderFrameHostImpl::CopyImageAt сам вычитает смещение <webview> (TransformRootPointToViewCoordSpace),
+      // поэтому для запасного пути передаём сырые координаты окна p.x / p.y — без повторного вычитания ширины панели.
+      { kind: 'item', icon: 'copy', label: 'Копировать картинку', run: act({ type: 'copy-image', x: Math.round(p.x), y: Math.round(p.y), srcURL: p.srcURL, frameURL: p.frameURL }) },
       { kind: 'item', icon: 'link', label: 'Копировать адрес картинки', run: copy(p.srcURL, 'Адрес картинки скопирован') },
       { kind: 'item', icon: 'lens', label: 'Найти картинку через Google Lens', disabled: p.srcURL.startsWith('data:') || p.srcURL.startsWith('blob:'), run: lens(p.srcURL) }
     )

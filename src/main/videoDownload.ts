@@ -13,6 +13,7 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import type { CopiedInfo, PageVideoHint } from '../shared/types'
 import { startCustomDownload, uniqueDownloadPath, type CustomDownloadHandle } from './downloads'
+import { buildRefererCandidates, fetchWithSession, type SessionFetchResponse } from './sessionFetch'
 import { ensureYtDlp, generalRelayFor, siteCookieFile, ytdlpDir } from './ytdlp'
 
 export interface SniffedMedia {
@@ -44,6 +45,8 @@ function headerValue(headers: Record<string, string[]> | undefined, name: string
  * чтобы можно было скачать видео даже на сайтах без поддержки yt-dlp или при blob:/MSE плеере.
  */
 export function noteMediaResponse(details: Electron.OnResponseStartedListenerDetails): void {
+  const rt = details.resourceType
+  if (rt === 'image' || rt === 'stylesheet' || rt === 'script' || rt === 'font' || rt === 'ping' || rt === 'cspReport') return
   const wcId = details.webContentsId
   if (typeof wcId !== 'number' || wcId < 0) return
   if (details.statusCode < 200 || details.statusCode >= 300) return
@@ -184,7 +187,7 @@ function findFrame(contents: WebContents, frameUrl: string): WebFrameMain | null
   }
 }
 
-/** Прямое потоковое скачивание файла видео через сессию вкладки (куки, прокси, Referer и живой прогресс). */
+/** Прямое потоковое скачивание файла видео через сессию вкладки (или defaultSession + куки при webRequest-расширениях). */
 async function downloadDirectStream(
   contents: WebContents,
   url: string,
@@ -193,24 +196,28 @@ async function downloadDirectStream(
   dl: CustomDownloadHandle,
   signal: AbortSignal
 ): Promise<{ path: string; size: number; mime: string } | null> {
-  const referers: (string | undefined)[] = []
-  if (/^https?:/i.test(referer)) referers.push(referer)
-  referers.push(undefined)
+  const referers = buildRefererCandidates(url, referer)
+  const ua = contents.getUserAgent()
 
-  let res: Response | null = null
+  let res: SessionFetchResponse | null = null
   for (const ref of referers) {
     try {
-      const r = await contents.session.fetch(url, {
-        headers: ref ? { Referer: ref } : undefined,
-        credentials: 'include',
+      const headers: Record<string, string> = { Accept: '*/*' }
+      if (ua) headers['User-Agent'] = ua
+      if (ref) headers.Referer = ref
+
+      const r = await fetchWithSession(contents.session, url, {
+        headers,
+        timeoutMs: 20_000,
         signal
       })
       if (r.ok) {
         res = r
         break
       }
-      await r.body?.cancel().catch(() => undefined)
-      if (r.status !== 400 && r.status !== 401 && r.status !== 403) return null
+      const status = r.status
+      r.cancel()
+      if (status !== 400 && status !== 401 && status !== 403 && status !== 431) return null
     } catch {
       if (signal.aborted) throw new Error('отменено')
       return null
@@ -218,13 +225,13 @@ async function downloadDirectStream(
   }
   if (!res || !res.body) return null
 
-  const ct = (res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
+  const ct = res.contentType
   // Если сервер вместо видео отдал HTML или плейлист — передадим адрес дальше в yt-dlp.
   if (ct.startsWith('text/') || ct.includes('mpegurl') || ct.includes('dash+xml') || ct.includes('json')) {
-    await res.body.cancel().catch(() => undefined)
+    res.cancel()
     return null
   }
-  const total = Number(res.headers.get('content-length')) || 0
+  const total = res.contentLength
   const ext = extFromMimeOrUrl(ct, url)
   const finalPath = uniqueDownloadPath(baseName + ext)
   const partPath = finalPath + '.masakipart'
@@ -262,6 +269,7 @@ async function downloadDirectStream(
     return { path: finalPath, size: received, mime }
   } catch (e) {
     out.destroy()
+    res.cancel()
     await reader.cancel().catch(() => undefined)
     fs.rmSync(partPath, { force: true })
     if (signal.aborted) throw e

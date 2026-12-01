@@ -7,9 +7,11 @@ import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
+import { buildRefererCandidates, fetchWithSession, type SessionFetchResponse } from './sessionFetch'
 
 const MAX_BYTES = 40 * 1024 * 1024
-const FETCH_TIMEOUT = 15_000
+const FETCH_TIMEOUT = 10_000
+const IMAGE_ACCEPT = 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8'
 const DECODABLE_MIMES = new Set([
   'image/png',
   'image/jpeg',
@@ -118,14 +120,13 @@ function findFrame(contents: WebContents, frameURL?: string): WebFrameMain | nul
   }
 }
 
-async function readResponseBytes(res: Response): Promise<Buffer | null> {
+async function readResponseBytes(res: SessionFetchResponse): Promise<Buffer | null> {
   if (!res.ok) {
-    await res.body?.cancel().catch(() => undefined)
+    res.cancel()
     return null
   }
-  const len = Number(res.headers.get('content-length'))
-  if (Number.isFinite(len) && len > MAX_BYTES) {
-    await res.body?.cancel().catch(() => undefined)
+  if (res.contentLength > MAX_BYTES) {
+    res.cancel()
     return null
   }
   if (!res.body) return null
@@ -138,47 +139,48 @@ async function readResponseBytes(res: Response): Promise<Buffer | null> {
       if (done) break
       total += value.length
       if (total > MAX_BYTES) {
+        res.cancel()
         await reader.cancel().catch(() => undefined)
         return null
       }
       chunks.push(Buffer.from(value))
     }
   } catch {
+    res.cancel()
     return null
   }
   return Buffer.concat(chunks)
 }
 
-/** Скачать картинку через сессию вкладки (с куками, прокси и кэшем). При 400/401/403 пробуем сменить Referer. */
+/**
+ * Скачать картинку через сессию вкладки (или через defaultSession + куки сессии при баге Electron 44 с webRequest).
+ * При 400/401/403/431 пробуем сменить Referer (origin → без Referer → origin самой картинки).
+ */
 async function fetchHttpImage(contents: WebContents, srcURL: string, referer: string): Promise<{ bytes: Buffer; mime: string } | null> {
-  const originRef = (() => {
-    try {
-      return new URL(srcURL).origin + '/'
-    } catch {
-      return ''
-    }
-  })()
-  const referers: (string | undefined)[] = []
-  if (/^https?:/i.test(referer)) referers.push(referer)
-  referers.push(undefined)
-  if (originRef && originRef !== referer) referers.push(originRef)
+  const referers = buildRefererCandidates(srcURL, referer)
+  const ua = contents.getUserAgent()
 
   for (const ref of referers) {
     try {
-      const res = await contents.session.fetch(srcURL, {
-        headers: ref ? { Referer: ref } : undefined,
-        credentials: 'include',
-        signal: AbortSignal.timeout(FETCH_TIMEOUT)
+      const headers: Record<string, string> = { Accept: IMAGE_ACCEPT }
+      if (ua) headers['User-Agent'] = ua
+      if (ref) headers.Referer = ref
+
+      const res = await fetchWithSession(contents.session, srcURL, {
+        headers,
+        timeoutMs: FETCH_TIMEOUT,
+        signal: AbortSignal.timeout(FETCH_TIMEOUT * 2)
       })
       if (res.ok) {
-        const mime = (res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
+        const mime = res.contentType
         const bytes = await readResponseBytes(res)
         if (bytes && bytes.length > 0) return { bytes, mime }
         return null
       }
-      await res.body?.cancel().catch(() => undefined)
-      // Сетевые ошибки вроде 404/500 сменой Referer не починить; пробуем другой Referer лишь при 400/401/403.
-      if (res.status !== 400 && res.status !== 401 && res.status !== 403) return null
+      const status = res.status
+      res.cancel()
+      // Сетевые ошибки вроде 404/500 сменой Referer не починить; пробуем другой Referer лишь при 400/401/403/431.
+      if (status !== 400 && status !== 401 && status !== 403 && status !== 431) return null
     } catch {
       return null
     }
@@ -300,9 +302,22 @@ async function clipboardPngHashAndImage(): Promise<{ hash: string; img: Electron
   return null
 }
 
+async function writePngClipboard(png: Buffer): Promise<boolean> {
+  // На Windows буфер обмена может на мгновение занять другая программа (история буфера, скриншотер).
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) })])
+      return true
+    } catch {
+      await new Promise((r) => setTimeout(r, 60))
+    }
+  }
+  return false
+}
+
 /**
  * Скопировать картинку в буфер обмена: сначала точно по srcURL (без промахов по координатам),
- * а copyImageAt оставляем запасным вариантом (например, если вызвали без srcURL или для canvas).
+ * а copyImageAt оставляем запасным вариантом (например, если сервер заблокировал повторный запрос или вызвали без srcURL).
  */
 export async function copyPageImage(
   contents: WebContents,
@@ -315,9 +330,10 @@ export async function copyPageImage(
     const img = await resolveImageBySrc(contents, opts.srcURL, opts.frameURL ?? '', hostWin)
     if (img && !img.isEmpty()) {
       const png = img.toPNG()
-      await clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) })])
-      onCopied(img)
-      return true
+      if (await writePngClipboard(png)) {
+        onCopied(img)
+        return true
+      }
     }
   }
 
