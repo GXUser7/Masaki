@@ -34,6 +34,8 @@ import { appFromArgv, flushApps, initApps, launchApp } from './apps'
 import * as autofill from './autofill'
 import { formTarget, initFormFrames } from './formFrames'
 import { searchImage } from './searchImage'
+import { copyPageImage } from './copyImage'
+import { clearTabMedia, downloadPageVideo, noteMediaResponse } from './videoDownload'
 import { initTabMemory, noteTabCreation, prepareTabRestore, restoreAttachedTab } from './tabMemory'
 import {
   initYouCloud,
@@ -68,6 +70,7 @@ import {
   type HistoryEntry,
   type PageAction,
   type PageMenuParams,
+  type PageVideoHint,
   type PermissionPrompt,
   type SavedSession,
   type SavedTab,
@@ -297,7 +300,8 @@ if (testPlainStorage) app.commandLine.appendSwitch('password-store', 'basic')
 app.commandLine.appendSwitch('disable-features', 'FedCm')
 // Автотесты играют ролики и шум (мини-плеер, YouCloud) — в колонки пользователя звук не идёт.
 // Послушать при отладке: MASAKI_TEST_SOUND=1.
-if (testFakeMedia && process.env.MASAKI_TEST_SOUND !== '1') app.commandLine.appendSwitch('mute-audio')
+const testAudioMuted = testFakeMedia && process.env.MASAKI_TEST_SOUND !== '1'
+if (testAudioMuted) app.commandLine.appendSwitch('mute-audio')
 
 /** Открыл ли порт именно этот Masaki: его мог занять другой браузер с отладкой. */
 async function aiControlState(): Promise<{ port: number; listening: boolean }> {
@@ -439,7 +443,67 @@ function navigateHistory(src: 'mouse' | 'app', dir: 'back' | 'forward', wcId?: n
 // ---------- Контекстное меню страницы ----------
 // Меню рисует интерфейс (стеклянное, в стиле Masaki), здесь только параметры и действия.
 
-function sendPageMenu(contents: WebContents, p: ContextMenuParams): void {
+const videoHints = new Map<number, { hint: PageVideoHint | null; at: number }>()
+
+function parseVideoHint(raw: unknown, fallbackUrl: string): PageVideoHint | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  const str = (v: unknown, max = 4000): string => (typeof v === 'string' ? v.slice(0, max) : '')
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+  return {
+    src: str(r.src),
+    sources: Array.isArray(r.sources) ? r.sources.filter((x): x is string => typeof x === 'string').slice(0, 8).map((x) => x.slice(0, 4000)) : [],
+    poster: str(r.poster),
+    pageUrl: str(r.pageUrl) || fallbackUrl,
+    linkUrl: str(r.linkUrl),
+    title: str(r.title, 160),
+    paused: r.paused === true,
+    muted: r.muted === true,
+    loop: r.loop === true,
+    controls: r.controls === true,
+    width: num(r.width),
+    height: num(r.height),
+    cx: Math.round(num(r.cx)),
+    cy: Math.round(num(r.cy))
+  }
+}
+
+async function sendPageMenu(contents: WebContents, p: ContextMenuParams): Promise<void> {
+  // Если правый клик пришёлся на оверлей поверх <video> (Pinterest и др.), даём 15 мс на приход IPC от guest.ts.
+  const prev = videoHints.get(contents.id)
+  if (p.mediaType !== 'video' && (!prev || Date.now() - prev.at > 150)) {
+    await new Promise((r) => setTimeout(r, 15))
+    if (contents.isDestroyed()) return
+  }
+  const latest = videoHints.get(contents.id)
+  const freshHint = latest && Date.now() - latest.at < 2000 ? latest.hint : null
+  let video: PageVideoHint | undefined
+  if (freshHint) {
+    video = {
+      ...freshHint,
+      src: freshHint.src || (p.mediaType === 'video' ? p.srcURL : ''),
+      linkUrl: freshHint.linkUrl || p.linkURL,
+      pageUrl: freshHint.pageUrl || p.frameURL || p.pageURL
+    }
+  } else if (p.mediaType === 'video') {
+    video = {
+      src: p.srcURL,
+      sources: [],
+      poster: '',
+      pageUrl: p.frameURL || p.pageURL,
+      linkUrl: p.linkURL,
+      title: contents.getTitle() || '',
+      paused: p.mediaFlags.isPaused,
+      muted: p.mediaFlags.isMuted,
+      loop: p.mediaFlags.isLooping,
+      controls: p.mediaFlags.isControlsVisible,
+      width: 0,
+      height: 0,
+      cx: 0,
+      cy: 0
+    }
+  }
+
   const nav = contents.navigationHistory
   const params: PageMenuParams = {
     wcId: contents.id,
@@ -461,6 +525,8 @@ function sendPageMenu(contents: WebContents, p: ContextMenuParams): void {
       canRedo: p.editFlags.canRedo
     },
     pageURL: p.pageURL,
+    frameURL: p.frameURL,
+    video,
     mediaFlags: {
       isPaused: p.mediaFlags.isPaused,
       isMuted: p.mediaFlags.isMuted,
@@ -499,10 +565,18 @@ function runPageAction(contents: WebContents, a: PageAction): void {
       contents.session.addWordToSpellCheckerDictionary(a.word)
       break
     case 'copy-image':
-      void copyImage(contents, a.x, a.y)
+      void copyPageImage(
+        contents,
+        { x: a.x, y: a.y, srcURL: a.srcURL, frameURL: a.frameURL },
+        win,
+        (img) => notifyCopied({ title: 'Картинка скопирована', image: thumbOf(img) })
+      )
       break
     case 'download':
       contents.downloadURL(a.url)
+      break
+    case 'download-video':
+      void downloadPageVideo(contents, a.video, notifyCopied)
       break
     case 'save-page':
       void savePage(contents)
@@ -511,7 +585,7 @@ function runPageAction(contents: WebContents, a: PageAction): void {
       contents.print()
       break
     case 'inspect':
-      contents.inspectElement(a.x, a.y)
+      contents.inspectElement(Math.round(a.x), Math.round(a.y))
       break
     case 'back':
       contents.navigationHistory.goBack()
@@ -522,13 +596,20 @@ function runPageAction(contents: WebContents, a: PageAction): void {
     case 'reload':
       contents.reload()
       break
-    case 'media':
+    case 'media': {
       // userGesture=true: без него сайт не разрешит «картинку в картинке».
-      void contents.executeJavaScript(mediaScript(a.op, a.x / contents.getZoomFactor(), a.y / contents.getZoomFactor()), true)
+      const targetFrame = a.frameURL ? contents.mainFrame?.framesInSubtree.find((f) => f.url === a.frameURL) : null
+      const mx = a.cx != null && a.cx > 0 ? a.cx : a.x / contents.getZoomFactor()
+      const my = a.cy != null && a.cy > 0 ? a.cy : a.y / contents.getZoomFactor()
+      void (targetFrame ?? contents).executeJavaScript(mediaScript(a.op, mx, my), true)
       break
-    case 'copy-frame':
-      void copyVideoFrame(contents, a.x / contents.getZoomFactor(), a.y / contents.getZoomFactor())
+    }
+    case 'copy-frame': {
+      const mx = a.cx != null && a.cx > 0 ? a.cx : a.x / contents.getZoomFactor()
+      const my = a.cy != null && a.cy > 0 ? a.cy : a.y / contents.getZoomFactor()
+      void copyVideoFrame(contents, mx, my, a.frameURL)
       break
+    }
     case 'paste-plain':
       contents.pasteAndMatchStyle()
       break
@@ -556,8 +637,9 @@ function mediaScript(op: string, x: number, y: number): string {
 }
 
 /** Кадр видео в буфер обмена: сначала чисто через canvas, если сайт не даёт — снимком области. */
-async function copyVideoFrame(contents: WebContents, x: number, y: number): Promise<void> {
-  const res = (await contents.executeJavaScript(
+async function copyVideoFrame(contents: WebContents, x: number, y: number, frameURL?: string): Promise<void> {
+  const targetFrame = frameURL ? contents.mainFrame?.framesInSubtree.find((f) => f.url === frameURL) : null
+  const res = (await (targetFrame ?? contents).executeJavaScript(
     `(() => { const v = ${findMediaJs(x, y)}; if (!(v instanceof HTMLVideoElement)) return null;
       try { const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
         c.getContext('2d').drawImage(v, 0, 0); return { data: c.toDataURL('image/png') } }
@@ -616,23 +698,6 @@ async function clipboardImage(): Promise<Electron.NativeImage | null> {
     // буфер занят другой программой — плашку просто не покажем
   }
   return null
-}
-
-/**
- * «Копировать картинку» Chromium делает сам (берёт её из кэша страницы, со всеми куками сайта), но молча и
- * не сразу. Ждём, пока картинка появится в буфере, и только тогда говорим «скопировано»: не вышло — молчим.
- */
-async function copyImage(contents: WebContents, x: number, y: number): Promise<void> {
-  const had = await clipboard.has('image/png').catch(() => false)
-  contents.copyImageAt(x, y)
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 100))
-    if (contents.isDestroyed()) return
-    // Картинка в буфере была и раньше — новую от старой не отличить: подождав, верим, что легла новая.
-    if (had && i < 5) continue
-    const img = await clipboardImage()
-    if (img) return notifyCopied({ title: 'Картинка скопирована', image: thumbOf(img) })
-  }
 }
 
 async function saveAsPdf(contents: WebContents): Promise<void> {
@@ -989,8 +1054,8 @@ function syncSessionWebRequest(ses: Electron.Session): void {
     }
   )
 
-  // 4. Остальные наблюдательные события chrome.webRequest (onSendHeaders, onResponseStarted, onBeforeRedirect, onCompleted, onErrorOccurred).
-  extNet.attachWebRequestObservers(ses, () => win?.webContents)
+  // 4. Остальные наблюдательные события chrome.webRequest и пассивный перехват видеопотоков вкладки.
+  extNet.attachWebRequestObservers(ses, () => win?.webContents, noteMediaResponse)
 }
 
 function setupBrowsingSession(): void {
@@ -1498,15 +1563,41 @@ app.on('web-contents-created', (_e, contents) => {
   }
   contents.on('will-redirect', toAiMode)
   contents.on('will-navigate', toAiMode)
-  contents.on('did-navigate', () => mutedDialogs.delete(contents.id))
+  contents.on('did-navigate', () => {
+    mutedDialogs.delete(contents.id)
+    clearTabMedia(contents.id)
+    videoHints.delete(contents.id)
+  })
   contents.once('destroyed', () => {
     lensAsks.delete(contents.id)
     mutedDialogs.delete(contents.id)
+    clearTabMedia(contents.id)
+    videoHints.delete(contents.id)
   })
+  // Настоящий звук вкладки (как значок динамика в Chrome): немые авто-видео (Яндекс Диск и др.) сюда не попадают.
+  contents.on('audio-state-changed', (ev) => {
+    send({ type: 'tab-audio', wcId: contents.id, audible: ev.audible })
+  })
+  if (testAudioMuted) {
+    // В автотестах Chromium запущен с --mute-audio и audio-state-changed молчит: проверяем не-muted медиа вручную.
+    contents.on('media-started-playing', () => {
+      void contents
+        .executeJavaScript(
+          `[...document.querySelectorAll('audio, video')].some((m) => !m.paused && !m.muted && m.volume > 0)`
+        )
+        .then((hasSound) => {
+          if (hasSound && !contents.isDestroyed()) send({ type: 'tab-audio', wcId: contents.id, audible: true })
+        })
+        .catch(() => undefined)
+    })
+    contents.on('media-paused', () => {
+      send({ type: 'tab-audio', wcId: contents.id, audible: false })
+    })
+  }
   // Ctrl+колесо над страницей: Electron масштаб сам не меняет, а только сообщает направление.
   // Применяет интерфейс (как Ctrl+=, с запоминанием в tab.zoom) в той вкладке, над которой крутили.
   contents.on('zoom-changed', (_ev, dir) => send({ type: 'zoom', delta: dir === 'in' ? 1 : -1, wcId: contents.id }))
-  contents.on('context-menu', (_ev, p) => sendPageMenu(contents, p))
+  contents.on('context-menu', (_ev, p) => void sendPageMenu(contents, p))
   contents.setWindowOpenHandler(({ url, disposition, features, referrer, postBody }) => {
     if (requestExternal(contents, url)) return { action: 'deny' }
     // Настоящие всплывающие окна (вход через Google, оплата) остаются окнами,
@@ -1887,6 +1978,11 @@ function registerIpc(): void {
     }
   })
   ipcMain.on('js:dialog', askJsDialog)
+  ipcMain.on('page:video-hint', (e, raw: unknown) => {
+    if (e.sender.getType() !== 'webview') return
+    const fallbackUrl = e.senderFrame?.url || e.sender.getURL()
+    videoHints.set(e.sender.id, { hint: parseVideoHint(raw, fallbackUrl), at: Date.now() })
+  })
   // Ответ на окно страницы — только из интерфейса Masaki, не из самой страницы.
   ipcMain.on('js:answer', (e, id: unknown, ok: unknown, value: unknown, mute: unknown) => {
     if (!downloadUi(e) || typeof id !== 'string') return

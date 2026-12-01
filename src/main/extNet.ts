@@ -1191,7 +1191,11 @@ export async function handleHeadersReceived(
   return mutated ? headers : null
 }
 
-export function attachWebRequestObservers(ses: Session, uiWc: () => WebContents | undefined): void {
+export function attachWebRequestObservers(
+  ses: Session,
+  uiWc: () => WebContents | undefined,
+  onResponseStarted?: (details: Electron.OnResponseStartedListenerDetails) => void
+): void {
   const uiId = (): number | undefined => {
     const w = uiWc()
     return w && !w.isDestroyed() ? w.id : undefined
@@ -1231,8 +1235,18 @@ export function attachWebRequestObservers(ses: Session, uiWc: () => WebContents 
   if (hasListenersFor('onSendHeaders')) ses.webRequest.onSendHeaders({ urls: ['<all_urls>'] }, (d) => emitObs('onSendHeaders', d))
   else ses.webRequest.onSendHeaders(null)
 
-  if (hasListenersFor('onResponseStarted')) ses.webRequest.onResponseStarted({ urls: ['<all_urls>'] }, (d) => emitObs('onResponseStarted', d))
-  else ses.webRequest.onResponseStarted(null)
+  if (hasListenersFor('onResponseStarted') || onResponseStarted) {
+    ses.webRequest.onResponseStarted({ urls: ['<all_urls>'] }, (d) => {
+      if (onResponseStarted) {
+        try {
+          if (typeof uiId() !== 'number' || d.webContentsId !== uiId()) onResponseStarted(d)
+        } catch {
+          // наблюдатель медиа не должен мешать запросам
+        }
+      }
+      if (hasListenersFor('onResponseStarted')) emitObs('onResponseStarted', d)
+    })
+  } else ses.webRequest.onResponseStarted(null)
 
   if (hasListenersFor('onBeforeRedirect')) ses.webRequest.onBeforeRedirect({ urls: ['<all_urls>'] }, (d) => emitObs('onBeforeRedirect', d))
   else ses.webRequest.onBeforeRedirect(null)

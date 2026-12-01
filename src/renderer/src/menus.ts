@@ -70,7 +70,9 @@ export function openPageMenu(p: PageMenuParams): void {
 
   const gx = p.x - left
   const gy = p.y - top
-  const media = (op: 'pip' | 'loop' | 'controls' | 'mute' | 'play') => act({ type: 'media', op, x: gx, y: gy })
+  const videoHint = p.video
+  const videoCoords = videoHint && (videoHint.cx > 0 || videoHint.cy > 0) ? { frameURL: videoHint.pageUrl, cx: videoHint.cx, cy: videoHint.cy } : {}
+  const media = (op: 'pip' | 'loop' | 'controls' | 'mute' | 'play') => act({ type: 'media', op, x: gx, y: gy, ...videoCoords })
   const lens = (url: string) => () => S().newTab('https://lens.google.com/uploadbyurl?url=' + encodeURIComponent(url))
 
   if (p.linkURL) {
@@ -90,28 +92,44 @@ export function openPageMenu(p: PageMenuParams): void {
     if (p.linkText.trim()) e.push({ kind: 'item', icon: 'copy', label: 'Копировать текст ссылки', run: copy(p.linkText.trim(), 'Текст ссылки скопирован') })
     sep()
   }
-  // Видео и аудио — как в Chrome: картинка в картинке, кадр, повтор, элементы управления.
-  if ((p.mediaType === 'video' || p.mediaType === 'audio') && !p.linkURL) {
+  // Видео и аудио: скачивание (прямое, HLS/DASH, Pinterest/YouTube/Reels через yt-dlp), картинка в картинке, кадр, повтор.
+  // Показываем и когда <video> прикрыто прозрачным слоем или ссылкой карточки в ленте (p.video из guest.ts).
+  const isVideo = p.mediaType === 'video' || !!videoHint
+  const isAudio = p.mediaType === 'audio' && !isVideo
+  if (isVideo || (isAudio && !p.linkURL)) {
     const f = p.mediaFlags
-    const video = p.mediaType === 'video'
-    e.push({ kind: 'item', icon: f.isPaused ? 'play' : 'pause', label: f.isPaused ? 'Воспроизвести' : 'Пауза', run: media('play') })
-    if (f.hasAudio) e.push({ kind: 'item', icon: f.isMuted ? 'volume' : 'volumeOff', label: f.isMuted ? 'Включить звук' : 'Выключить звук', run: media('mute') })
-    e.push({ kind: 'item', icon: 'loop', label: f.isLooping ? 'Выключить повтор' : 'Повторять', run: media('loop') })
-    if (f.canToggleControls) {
-      e.push({ kind: 'item', icon: 'tune', label: f.isControlsVisible ? 'Скрыть элементы управления' : 'Показать элементы управления', run: media('controls') })
+    const nativeMedia = p.mediaType === 'video' || p.mediaType === 'audio'
+    const isPaused = nativeMedia ? f.isPaused : (videoHint?.paused ?? false)
+    const isMuted = nativeMedia ? f.isMuted : (videoHint?.muted ?? false)
+    const isLooping = nativeMedia ? f.isLooping : (videoHint?.loop ?? false)
+    const isControls = nativeMedia ? f.isControlsVisible : (videoHint?.controls ?? false)
+    const canToggleControls = nativeMedia ? f.canToggleControls : true
+    const hasAudio = nativeMedia ? f.hasAudio : true
+    const directSrc = (p.mediaType === 'video' || p.mediaType === 'audio' ? p.srcURL : '') || videoHint?.src || ''
+    const directHttp = directSrc && !directSrc.startsWith('blob:') && /^(https?|file):/i.test(directSrc)
+
+    if (isVideo && videoHint) {
+      e.push({ kind: 'item', icon: 'download', label: 'Скачать видео', run: act({ type: 'download-video', video: videoHint }) })
+      sep()
     }
-    if (video) {
+    e.push({ kind: 'item', icon: isPaused ? 'play' : 'pause', label: isPaused ? 'Воспроизвести' : 'Пауза', run: media('play') })
+    if (hasAudio) e.push({ kind: 'item', icon: isMuted ? 'volume' : 'volumeOff', label: isMuted ? 'Включить звук' : 'Выключить звук', run: media('mute') })
+    e.push({ kind: 'item', icon: 'loop', label: isLooping ? 'Выключить повтор' : 'Повторять', run: media('loop') })
+    if (canToggleControls) {
+      e.push({ kind: 'item', icon: 'tune', label: isControls ? 'Скрыть элементы управления' : 'Показать элементы управления', run: media('controls') })
+    }
+    if (isVideo) {
       e.push(
-        { kind: 'item', icon: 'pip', label: 'Картинка в картинке', disabled: !f.canShowPictureInPicture, run: media('pip') },
-        { kind: 'item', icon: 'image', label: 'Скопировать кадр', run: act({ type: 'copy-frame', x: gx, y: gy }) }
+        { kind: 'item', icon: 'pip', label: 'Картинка в картинке', disabled: nativeMedia ? !f.canShowPictureInPicture : false, run: media('pip') },
+        { kind: 'item', icon: 'image', label: 'Скопировать кадр', run: act({ type: 'copy-frame', x: gx, y: gy, ...videoCoords }) }
       )
     }
-    if (p.srcURL && !p.srcURL.startsWith('blob:')) {
+    if (directHttp) {
       e.push(
         { kind: 'sep' },
-        { kind: 'item', icon: 'download', label: video ? 'Сохранить видео как…' : 'Сохранить аудио как…', run: act({ type: 'download', url: p.srcURL }) },
-        { kind: 'item', icon: 'openInNew', label: video ? 'Открыть видео в новой вкладке' : 'Открыть аудио в новой вкладке', run: () => S().newTab(p.srcURL) },
-        { kind: 'item', icon: 'link', label: video ? 'Копировать адрес видео' : 'Копировать адрес аудио', run: copy(p.srcURL, video ? 'Адрес видео скопирован' : 'Адрес аудио скопирован') }
+        ...(isAudio ? [{ kind: 'item' as const, icon: 'download' as const, label: 'Сохранить аудио как…', run: act({ type: 'download', url: directSrc }) }] : []),
+        { kind: 'item', icon: 'openInNew', label: isVideo ? 'Открыть видео в новой вкладке' : 'Открыть аудио в новой вкладке', run: () => S().newTab(directSrc) },
+        { kind: 'item', icon: 'link', label: isVideo ? 'Копировать адрес видео' : 'Копировать адрес аудио', run: copy(directSrc, isVideo ? 'Адрес видео скопирован' : 'Адрес аудио скопирован') }
       )
     }
     sep()
@@ -120,7 +138,7 @@ export function openPageMenu(p: PageMenuParams): void {
     e.push(
       { kind: 'item', icon: 'image', label: 'Открыть картинку в новой вкладке', run: () => S().newTab(p.srcURL, { background: true }) },
       { kind: 'item', icon: 'download', label: 'Сохранить картинку', run: act({ type: 'download', url: p.srcURL }) },
-      { kind: 'item', icon: 'copy', label: 'Копировать картинку', run: act({ type: 'copy-image', x: gx, y: gy }) },
+      { kind: 'item', icon: 'copy', label: 'Копировать картинку', run: act({ type: 'copy-image', x: Math.round(gx), y: Math.round(gy), srcURL: p.srcURL, frameURL: p.frameURL }) },
       { kind: 'item', icon: 'link', label: 'Копировать адрес картинки', run: copy(p.srcURL, 'Адрес картинки скопирован') },
       { kind: 'item', icon: 'lens', label: 'Найти картинку через Google Lens', disabled: p.srcURL.startsWith('data:') || p.srcURL.startsWith('blob:'), run: lens(p.srcURL) }
     )
@@ -159,7 +177,7 @@ export function openPageMenu(p: PageMenuParams): void {
     )
     sep()
   }
-  if (!p.linkURL && !p.isEditable && !p.selectionText.trim() && p.mediaType === 'none') {
+  if (!p.linkURL && !p.isEditable && !p.selectionText.trim() && p.mediaType === 'none' && !videoHint) {
     const web = /^https?:/i.test(p.pageURL)
     e.push(
       { kind: 'item', icon: 'back', label: 'Назад', kbd: 'Alt ←', disabled: !p.canGoBack, run: act({ type: 'back' }) },

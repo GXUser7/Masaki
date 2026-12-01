@@ -105,7 +105,11 @@ export function sendYouCloudTheme(tabId?: string): void {
 /** Вкладка, чья музыка сейчас главная: играющая, иначе последняя поставленная на паузу. */
 export function musicTab(): Tab | undefined {
   const tabs = useStore.getState().tabs.filter((t) => t.kind === 'web' && (t.media || t.audible || t.pausedByUs))
-  return tabs.find((t) => t.audible && !t.pausedByUs) ?? tabs.find((t) => t.pausedByUs) ?? tabs.find((t) => t.media?.title)
+  return (
+    tabs.find((t) => (t.audible || (!!t.media?.title && t.media.playing)) && !t.pausedByUs) ??
+    tabs.find((t) => t.pausedByUs) ??
+    tabs.find((t) => t.media?.title)
+  )
 }
 
 export const mediaPlaying = (t: Tab): boolean => (t.media ? t.media.playing : t.audible) && !t.pausedByUs

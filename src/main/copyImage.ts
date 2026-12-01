@@ -1,0 +1,344 @@
+// Копирование картинки из контекстного меню напрямую по srcURL, который определил Chromium
+// в момент правого клика. Это исключает промахи и двойной сдвиг координат у webContents.copyImageAt
+// в <webview> (Google Картинки, Pinterest, сетки превью, масштаб, прокрутка, iframe).
+
+import { clipboard, ClipboardItem, nativeImage, type BrowserWindow, type WebContents, type WebFrameMain } from 'electron'
+import crypto from 'crypto'
+import fs from 'fs'
+import path from 'path'
+import { fileURLToPath } from 'url'
+
+const MAX_BYTES = 40 * 1024 * 1024
+const FETCH_TIMEOUT = 15_000
+const DECODABLE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/avif',
+  'image/gif',
+  'image/bmp',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+  'image/svg+xml'
+])
+
+const EXT_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.svg': 'image/svg+xml'
+}
+
+/** Определить MIME по первым байтам, если сервер отдал пустой или общий Content-Type. */
+function sniffMime(bytes: Buffer): string {
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp'
+  }
+  if (bytes.length >= 12 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = bytes.subarray(8, 12).toString('ascii')
+    if (brand === 'avif' || brand === 'avis' || brand === 'mif1') return 'image/avif'
+  }
+  if (bytes.length >= 6) {
+    const head6 = bytes.subarray(0, 6).toString('ascii')
+    if (head6 === 'GIF87a' || head6 === 'GIF89a') return 'image/gif'
+  }
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return 'image/bmp'
+  if (bytes.length >= 4 && bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00) return 'image/x-icon'
+  const textHead = bytes.subarray(0, Math.min(bytes.length, 512)).toString('utf8').trimStart()
+  if (/^(<\?xml[\s\S]{0,200})?<svg[\s>]/i.test(textHead)) return 'image/svg+xml'
+  return ''
+}
+
+/**
+ * Декодировать байты картинки в NativeImage. PNG/JPEG разбирает nativeImage сразу;
+ * WebP/AVIF/GIF/BMP/ICO/SVG декодирует Chromium в окне интерфейса в полноценный PNG без потери качества.
+ */
+async function decodeBytes(bytes: Buffer, mimeHint: string, hostWin: BrowserWindow | null): Promise<Electron.NativeImage | null> {
+  if (!bytes.length || bytes.length > MAX_BYTES) return null
+  const direct = nativeImage.createFromBuffer(bytes)
+  if (!direct.isEmpty()) return direct
+
+  const mime = (sniffMime(bytes) || mimeHint.split(';')[0].trim().toLowerCase()).toLowerCase()
+  if (!DECODABLE_MIMES.has(mime) || !hostWin || hostWin.isDestroyed()) return null
+
+  const dataUrl = `data:${mime};base64,${bytes.toString('base64')}`
+  try {
+    const pngDataUrl = (await hostWin.webContents.executeJavaScript(
+      `((src) => new Promise((resolve) => {
+        const img = new Image();
+        const timer = setTimeout(() => resolve(null), 10000);
+        const done = (v) => { clearTimeout(timer); resolve(v); };
+        img.onload = () => {
+          try {
+            let w = img.naturalWidth || img.width || 512;
+            let h = img.naturalHeight || img.height || 512;
+            const maxDim = 8192;
+            if (w > maxDim || h > maxDim) {
+              const k = maxDim / Math.max(w, h);
+              w = Math.max(1, Math.round(w * k));
+              h = Math.max(1, Math.round(h * k));
+            }
+            const c = document.createElement('canvas');
+            c.width = Math.max(1, w);
+            c.height = Math.max(1, h);
+            const ctx = c.getContext('2d');
+            if (!ctx) return done(null);
+            ctx.drawImage(img, 0, 0, c.width, c.height);
+            done(c.toDataURL('image/png'));
+          } catch { done(null); }
+        };
+        img.onerror = () => done(null);
+        img.src = src;
+      }))(${JSON.stringify(dataUrl)})`
+    )) as string | null
+    if (!pngDataUrl || pngDataUrl.length < 32) return null
+    const decoded = nativeImage.createFromDataURL(pngDataUrl)
+    return decoded.isEmpty() ? null : decoded
+  } catch {
+    return null
+  }
+}
+
+function findFrame(contents: WebContents, frameURL?: string): WebFrameMain | null {
+  try {
+    const main = contents.mainFrame
+    if (!main) return null
+    if (!frameURL) return main
+    return main.framesInSubtree.find((f) => f.url === frameURL) ?? main
+  } catch {
+    return null
+  }
+}
+
+async function readResponseBytes(res: Response): Promise<Buffer | null> {
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined)
+    return null
+  }
+  const len = Number(res.headers.get('content-length'))
+  if (Number.isFinite(len) && len > MAX_BYTES) {
+    await res.body?.cancel().catch(() => undefined)
+    return null
+  }
+  if (!res.body) return null
+  const chunks: Buffer[] = []
+  let total = 0
+  const reader = res.body.getReader()
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.length
+      if (total > MAX_BYTES) {
+        await reader.cancel().catch(() => undefined)
+        return null
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } catch {
+    return null
+  }
+  return Buffer.concat(chunks)
+}
+
+/** Скачать картинку через сессию вкладки (с куками, прокси и кэшем). При 400/401/403 пробуем сменить Referer. */
+async function fetchHttpImage(contents: WebContents, srcURL: string, referer: string): Promise<{ bytes: Buffer; mime: string } | null> {
+  const originRef = (() => {
+    try {
+      return new URL(srcURL).origin + '/'
+    } catch {
+      return ''
+    }
+  })()
+  const referers: (string | undefined)[] = []
+  if (/^https?:/i.test(referer)) referers.push(referer)
+  referers.push(undefined)
+  if (originRef && originRef !== referer) referers.push(originRef)
+
+  for (const ref of referers) {
+    try {
+      const res = await contents.session.fetch(srcURL, {
+        headers: ref ? { Referer: ref } : undefined,
+        credentials: 'include',
+        signal: AbortSignal.timeout(FETCH_TIMEOUT)
+      })
+      if (res.ok) {
+        const mime = (res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
+        const bytes = await readResponseBytes(res)
+        if (bytes && bytes.length > 0) return { bytes, mime }
+        return null
+      }
+      await res.body?.cancel().catch(() => undefined)
+      // Сетевые ошибки вроде 404/500 сменой Referer не починить; пробуем другой Referer лишь при 400/401/403.
+      if (res.status !== 400 && res.status !== 401 && res.status !== 403) return null
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/** Прочитать blob: картинку или уже загруженный <img> прямо из фрейма вкладки. */
+async function readFromFrame(contents: WebContents, srcURL: string, frameURL: string, hostWin: BrowserWindow | null): Promise<Electron.NativeImage | null> {
+  const frame = findFrame(contents, frameURL)
+  if (!frame) return null
+  if (srcURL.startsWith('blob:')) {
+    try {
+      const dataUrl = (await frame.executeJavaScript(
+        `((u) => fetch(u).then((r) => r.ok ? r.blob() : null).then((b) => {
+          if (!b || b.size > ${MAX_BYTES}) return null;
+          return new Promise((res) => {
+            const fr = new FileReader();
+            fr.onload = () => res(typeof fr.result === 'string' ? fr.result : null);
+            fr.onerror = () => res(null);
+            fr.readAsDataURL(b);
+          });
+        }).catch(() => null))(${JSON.stringify(srcURL)})`
+      )) as string | null
+      if (dataUrl) return decodeDataUrl(dataUrl, hostWin)
+    } catch {
+      // перейдём к запасному пути
+    }
+  }
+  // Запасной путь для уже загруженного <img> (если повторный fetch получил 403/404 или одноразовую ссылку).
+  try {
+    const pngDataUrl = (await frame.executeJavaScript(
+      `((u) => {
+        const imgs = [...document.querySelectorAll('img')];
+        const im = imgs.find((i) => (i.currentSrc === u || i.src === u) && i.complete && i.naturalWidth > 0);
+        if (!im) return null;
+        try {
+          const c = document.createElement('canvas');
+          c.width = im.naturalWidth;
+          c.height = im.naturalHeight;
+          const ctx = c.getContext('2d');
+          if (!ctx) return null;
+          ctx.drawImage(im, 0, 0);
+          return c.toDataURL('image/png');
+        } catch { return null; }
+      })(${JSON.stringify(srcURL)})`
+    )) as string | null
+    if (!pngDataUrl || pngDataUrl.length < 32) return null
+    const img = nativeImage.createFromDataURL(pngDataUrl)
+    return img.isEmpty() ? null : img
+  } catch {
+    return null
+  }
+}
+
+async function decodeDataUrl(srcURL: string, hostWin: BrowserWindow | null): Promise<Electron.NativeImage | null> {
+  const m = /^data:([^;,]*)(;[^,]*)?,([\s\S]*)$/i.exec(srcURL)
+  if (!m) return null
+  const mime = (m[1] || 'image/png').toLowerCase()
+  const meta = (m[2] || '').toLowerCase()
+  const payload = m[3]
+  try {
+    const bytes = meta.includes(';base64')
+      ? Buffer.from(payload.replace(/\s+/g, ''), 'base64')
+      : Buffer.from(decodeURIComponent(payload), 'utf8')
+    return decodeBytes(bytes, mime, hostWin)
+  } catch {
+    return null
+  }
+}
+
+async function resolveImageBySrc(contents: WebContents, srcURL: string, frameURL: string, hostWin: BrowserWindow | null): Promise<Electron.NativeImage | null> {
+  if (!srcURL) return null
+  if (srcURL.startsWith('data:')) {
+    return decodeDataUrl(srcURL, hostWin)
+  }
+  if (srcURL.startsWith('blob:')) {
+    return readFromFrame(contents, srcURL, frameURL, hostWin)
+  }
+  if (srcURL.startsWith('file:')) {
+    // Читаем локальный файл только если сама страница открыта по file://.
+    if (!contents.getURL().startsWith('file:') && !frameURL.startsWith('file:')) return null
+    try {
+      const filePath = fileURLToPath(srcURL)
+      const st = await fs.promises.stat(filePath)
+      if (!st.isFile() || st.size > MAX_BYTES) return null
+      const bytes = await fs.promises.readFile(filePath)
+      return decodeBytes(bytes, EXT_MIME[path.extname(filePath).toLowerCase()] ?? '', hostWin)
+    } catch {
+      return null
+    }
+  }
+  if (/^https?:\/\//i.test(srcURL)) {
+    const fetched = await fetchHttpImage(contents, srcURL, frameURL || contents.getURL())
+    if (fetched) {
+      const img = await decodeBytes(fetched.bytes, fetched.mime, hostWin)
+      if (img) return img
+    }
+    return readFromFrame(contents, srcURL, frameURL, hostWin)
+  }
+  return null
+}
+
+async function clipboardPngHashAndImage(): Promise<{ hash: string; img: Electron.NativeImage } | null> {
+  try {
+    if (!(await clipboard.has('image/png'))) return null
+    for (const item of await clipboard.read()) {
+      if (!item.types.includes('image/png')) continue
+      const blob = (await item.getType('image/png')) as Blob
+      const buf = Buffer.from(await blob.arrayBuffer())
+      const img = nativeImage.createFromBuffer(buf)
+      if (!img.isEmpty()) {
+        return { hash: crypto.createHash('sha256').update(buf).digest('hex'), img }
+      }
+    }
+  } catch {
+    // буфер занят другой программой
+  }
+  return null
+}
+
+/**
+ * Скопировать картинку в буфер обмена: сначала точно по srcURL (без промахов по координатам),
+ * а copyImageAt оставляем запасным вариантом (например, если вызвали без srcURL или для canvas).
+ */
+export async function copyPageImage(
+  contents: WebContents,
+  opts: { x: number; y: number; srcURL?: string; frameURL?: string },
+  hostWin: BrowserWindow | null,
+  onCopied: (img: Electron.NativeImage) => void
+): Promise<boolean> {
+  if (contents.isDestroyed()) return false
+  if (opts.srcURL) {
+    const img = await resolveImageBySrc(contents, opts.srcURL, opts.frameURL ?? '', hostWin)
+    if (img && !img.isEmpty()) {
+      const png = img.toPNG()
+      await clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) })])
+      onCopied(img)
+      return true
+    }
+  }
+
+  // Запасной путь через Chromium: координаты обязательно целые, иначе Electron бросает TypeError.
+  // Сравниваем SHA-256 буфера до и после, чтобы никогда не выдать старую картинку за новую.
+  const prev = await clipboardPngHashAndImage()
+  const ix = Math.round(opts.x)
+  const iy = Math.round(opts.y)
+  try {
+    contents.copyImageAt(ix, iy)
+  } catch {
+    return false
+  }
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 100))
+    if (contents.isDestroyed()) return false
+    const now = await clipboardPngHashAndImage()
+    if (!now) continue
+    if (prev && now.hash === prev.hash) continue
+    onCopied(now.img)
+    return true
+  }
+  return false
+}

@@ -6,7 +6,7 @@ import { useStore, wv, type Tab } from '../store'
 import { useMediaArt } from '../lib/iconColor'
 import { mediaAction } from '../lib/youcloud'
 import { Icon } from './Icon'
-import { Grain, TabFav } from './parts'
+import { Grain, ProgressRing, TabFav } from './parts'
 
 const S = useStore.getState
 
@@ -164,8 +164,15 @@ const PAUSE_JS = `(() => { for (const m of document.querySelectorAll('video, aud
 const PLAY_JS = `(() => { const list = document.querySelectorAll('[data-masaki-paused]'); for (const m of list) { delete m.dataset.masakiPaused; m.play() } if (!list.length) { const m = document.querySelector('video, audio'); if (m) m.play() } })()`
 
 function useBackgroundAudio() {
-  const tab = useStore((s) => s.tabs.find((t) => t.id !== s.activeId && t.kind === 'web' && (t.audible || t.pausedByUs)))
-  const playing = !!tab && tab.audible && !tab.pausedByUs
+  const tab = useStore((s) =>
+    s.tabs.find(
+      (t) =>
+        t.id !== s.activeId &&
+        t.kind === 'web' &&
+        (t.audible || t.pausedByUs || (!!t.media?.title && t.media.playing))
+    )
+  )
+  const playing = !!tab && (tab.audible || (!!tab.media?.title && tab.media.playing)) && !tab.pausedByUs
   const toggle = (): void => {
     if (!tab) return
     // У сайта свой плеер (Media Session) — пауза через него, как медиаклавишей: он сам
@@ -198,29 +205,71 @@ function useMediaPos(tab: Tab | undefined, playing: boolean): number | null {
   return Math.min(1, Math.max(0, at / position.duration))
 }
 
-/** Где трек: тонкая полоса внизу плеера, щелчок — перемотка (если сайт её умеет). */
-function MediaProgress({ tab, p }: { tab: Tab; p: number | null }): React.JSX.Element | null {
+/** Волна M3 Expressive для шкалы трека: период 16 px, 20 циклов — плавно едет по GPU без скачков. */
+const WAVY_LINE_PATH = (() => {
+  const period = 16
+  let d = 'M0 9'
+  for (let i = 0; i < 20; i++) {
+    const x = i * period
+    d += `Q${x + 4} 3.8 ${x + 8} 9T${x + 16} 9`
+  }
+  return d
+})()
+
+/**
+ * Шкала воспроизведения Material 3 Expressive: живая синусоида на пройденной части (на паузе
+ * выравнивается в ровную линию), вертикальная капсула-бегунок с зазором и спокойная дорожка остатка.
+ */
+function WavyTimeline({ tab, p, playing }: { tab: Tab; p: number; playing: boolean }): React.JSX.Element {
   const position = tab.media?.position
-  if (!position || p === null) return null
-  const seekable = !!tab.media?.actions.includes('seekto')
+  const seekable = !!position && !!tab.media?.actions.includes('seekto')
+  const [drag, setDrag] = useState<number | null>(null)
+  const shown = drag ?? p
+  const ratioFrom = (el: HTMLElement, clientX: number): number => {
+    const r = el.getBoundingClientRect()
+    return r.width > 0 ? Math.min(1, Math.max(0, (clientX - r.left) / r.width)) : 0
+  }
   return (
     <div
-      className={'mp-prog' + (seekable ? ' seek' : '')}
-      aria-hidden="true"
-      onClick={(e) => {
-        if (!seekable) return
-        const r = e.currentTarget.getBoundingClientRect()
-        mediaAction(tab, 'seekto', ((e.clientX - r.left) / r.width) * position.duration)
+      className={'mp-wave' + (seekable ? ' seek' : '') + (playing ? ' playing' : '') + (drag !== null ? ' drag' : '')}
+      style={{ '--mp-p': shown } as CSSProperties}
+      role={seekable ? 'slider' : undefined}
+      aria-label={seekable ? 'Позиция трека' : undefined}
+      aria-valuemin={seekable ? 0 : undefined}
+      aria-valuemax={seekable ? 100 : undefined}
+      aria-valuenow={seekable ? Math.round(shown * 100) : undefined}
+      onPointerDown={(e) => {
+        if (!seekable || e.button !== 0) return
+        e.currentTarget.setPointerCapture(e.pointerId)
+        setDrag(ratioFrom(e.currentTarget, e.clientX))
       }}
+      onPointerMove={(e) => {
+        if (drag === null) return
+        setDrag(ratioFrom(e.currentTarget, e.clientX))
+      }}
+      onPointerUp={(e) => {
+        if (drag === null || !position) return
+        const next = ratioFrom(e.currentTarget, e.clientX)
+        setDrag(null)
+        mediaAction(tab, 'seekto', next * position.duration)
+      }}
+      onPointerCancel={() => setDrag(null)}
     >
-      <i style={{ transform: `scaleX(${p})` }} />
+      <span className="mp-wave-done" aria-hidden="true">
+        <svg className="mp-wave-svg" viewBox="0 0 320 18" preserveAspectRatio="none">
+          <path d={WAVY_LINE_PATH} />
+        </svg>
+        <i className="mp-wave-flat" />
+      </span>
+      <span className="mp-wave-thumb" aria-hidden="true" />
+      <span className="mp-wave-rest" aria-hidden="true" />
     </div>
   )
 }
 
 /** Звук в фоновой вкладке: что играет и кнопки прямо в панели, не надо искать, где играет.
  *  Сайт с Media Session (YouCloud, YouTube, SoundCloud…) даёт обложку, название и «следующий».
- *  dock — островом справа от капсулы в свёрнутом режиме. */
+ *  dock — прозрачным стеклянным островом справа от капсулы в свёрнутом режиме. */
 export function MiniPlayer({ dock = false }: { dock?: boolean }): React.JSX.Element | null {
   const { tab, playing, toggle } = useBackgroundAudio()
   const m = tab?.media
@@ -229,7 +278,8 @@ export function MiniPlayer({ dock = false }: { dock?: boolean }): React.JSX.Elem
   if (!tab) return null
   if (!m?.title) {
     return (
-      <div className={'mplayer' + (dock ? ' dock' : '') + (playing ? ' playing' : '')}>
+      <div className={(dock ? 'glass ' : '') + 'mplayer' + (dock ? ' dock' : '') + (playing ? ' playing' : '')}>
+        {dock && <Grain />}
         <button className="mp-main" title="Перейти на вкладку" onClick={() => S().activate(tab.id)}>
           <TabFav tab={tab} />
           <span className="mp-t">
@@ -250,35 +300,82 @@ export function MiniPlayer({ dock = false }: { dock?: boolean }): React.JSX.Elem
       </div>
     )
   }
-  // --mp-p — где трек: кольцо вокруг обложки в сжатом доке.
-  const style = { '--mp-p': p ?? 0 } as React.CSSProperties
-  return (
-    <div className={'mplayer rich' + (dock ? ' dock' : '') + (playing ? ' playing' : '')} style={style}>
-      <button className="mp-art" title="Перейти на вкладку" onClick={() => S().activate(tab.id)}>
-        {m.artwork ? <img src={art ?? m.artwork} alt="" draggable={false} /> : <TabFav tab={tab} />}
-      </button>
-      <button className="mp-main" title={m.title + (m.artist ? ' — ' + m.artist : '') + ' · перейти на вкладку'} onClick={() => S().activate(tab.id)}>
-        <span className="mp-t">
-          <b>{m.title}</b>
-          <small>{m.artist || placeOf(tab.url)}</small>
-        </span>
-      </button>
-      <div className="mp-ctl">
-        {m.actions.includes('previoustrack') && (
-          <button className="mp-ib" aria-label="Предыдущий трек" title="Предыдущий трек" onClick={() => mediaAction(tab, 'previoustrack')}>
-            <Icon name="skipPrev" />
+  const style = { '--mp-p': p ?? 0 } as CSSProperties
+  const hasPrev = m.actions.includes('previoustrack')
+  const hasNext = m.actions.includes('nexttrack')
+  const artNode = m.artwork ? <img src={art ?? m.artwork} alt="" draggable={false} /> : <TabFav tab={tab} />
+
+  // В доке — один стеклянный остров наравне с вкладками и капсулой; прогресс трека живёт в волнистом кольце обложки.
+  if (dock) {
+    return (
+      <div className={'glass mplayer rich dock' + (playing ? ' playing' : '') + (p !== null ? ' has-prog' : '')} style={style}>
+        <Grain />
+        <button className="mp-art" title="Перейти на вкладку" onClick={() => S().activate(tab.id)}>
+          {p !== null ? (
+            <ProgressRing value={p} className="mp-ring">
+              <span className="mp-ring-in">{artNode}</span>
+            </ProgressRing>
+          ) : (
+            artNode
+          )}
+        </button>
+        <button className="mp-main" title={m.title + (m.artist ? ' — ' + m.artist : '') + ' · перейти на вкладку'} onClick={() => S().activate(tab.id)}>
+          <span className="mp-t">
+            <b>{m.title}</b>
+            <small>{m.artist || placeOf(tab.url)}</small>
+          </span>
+        </button>
+        <div className="mp-ctl">
+          {hasPrev && (
+            <button className="mp-ib" aria-label="Предыдущий трек" title="Предыдущий трек" onClick={() => mediaAction(tab, 'previoustrack')}>
+              <Icon name="skipPrev" />
+            </button>
+          )}
+          <button className="mp-btn" aria-label={playing ? 'Пауза' : 'Продолжить'} onClick={toggle}>
+            <Icon name={playing ? 'pause' : 'play'} />
           </button>
-        )}
+          {hasNext && (
+            <button className="mp-ib" aria-label="Следующий трек" title="Следующий трек" onClick={() => mediaAction(tab, 'nexttrack')}>
+              <Icon name="skipNext" />
+            </button>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  // В боковой панели — карточка Material 3 Expressive: верх (обложка, трек, морф-кнопка) и нижняя волнистая шкала с переключением.
+  return (
+    <div className={'mplayer rich' + (playing ? ' playing' : '')} style={style}>
+      <div className="mp-top">
+        <button className="mp-art" title="Перейти на вкладку" onClick={() => S().activate(tab.id)}>
+          {artNode}
+        </button>
+        <button className="mp-main" title={m.title + (m.artist ? ' — ' + m.artist : '') + ' · перейти на вкладку'} onClick={() => S().activate(tab.id)}>
+          <span className="mp-t">
+            <b>{m.title}</b>
+            <small>{m.artist || placeOf(tab.url)}</small>
+          </span>
+        </button>
         <button className="mp-btn" aria-label={playing ? 'Пауза' : 'Продолжить'} onClick={toggle}>
           <Icon name={playing ? 'pause' : 'play'} />
         </button>
-        {m.actions.includes('nexttrack') && (
-          <button className="mp-ib" aria-label="Следующий трек" title="Следующий трек" onClick={() => mediaAction(tab, 'nexttrack')}>
-            <Icon name="skipNext" />
-          </button>
-        )}
       </div>
-      <MediaProgress tab={tab} p={p} />
+      {(p !== null || hasPrev || hasNext) && (
+        <div className="mp-bar">
+          {hasPrev && (
+            <button className="mp-ib" aria-label="Предыдущий трек" title="Предыдущий трек" onClick={() => mediaAction(tab, 'previoustrack')}>
+              <Icon name="skipPrev" />
+            </button>
+          )}
+          {p !== null ? <WavyTimeline tab={tab} p={p} playing={playing} /> : <span className="mp-sp" />}
+          {hasNext && (
+            <button className="mp-ib" aria-label="Следующий трек" title="Следующий трек" onClick={() => mediaAction(tab, 'nexttrack')}>
+              <Icon name="skipNext" />
+            </button>
+          )}
+        </div>
+      )}
     </div>
   )
 }

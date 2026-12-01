@@ -697,6 +697,115 @@ ipcRenderer.on('media:action', (_e, action: string, time: number) => {
   if (TOP && MEDIA_ACTIONS.has(action)) mediaRun?.(action, Number(time) || 0)
 })
 
+// 7б. Видео под курсором при правом клике: ловим <video> даже под прозрачными оверлеями и ссылками
+// (Pinterest, Instagram, X, Reddit, TikTok…) и в iframe, чтобы показать «Скачать видео» в меню.
+const VIDEO_POST_LINK = /\/(pin|reel|reels|p|status|shorts|video|videos|clip|clips|comments|v|tv|watch)\b|[?&]v=[\w-]{6,}/i
+function deepVideoAt(root: Document | ShadowRoot, x: number, y: number): HTMLVideoElement | null {
+  let list: Element[]
+  try {
+    list = root.elementsFromPoint(x, y)
+  } catch {
+    return null
+  }
+  for (const el of list) {
+    if (el instanceof HTMLVideoElement) return el
+    const sr = (el as HTMLElement).shadowRoot
+    if (sr) {
+      const hit = deepVideoAt(sr, x, y)
+      if (hit) return hit
+    }
+  }
+  return null
+}
+
+function findVideoAt(x: number, y: number): HTMLVideoElement | null {
+  const direct = deepVideoAt(document, x, y)
+  if (direct) return direct
+  let best: HTMLVideoElement | null = null
+  let bestArea = Infinity
+  for (const v of document.querySelectorAll('video')) {
+    const r = v.getBoundingClientRect()
+    if (r.width < 20 || r.height < 20) continue
+    if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue
+    const cs = getComputedStyle(v)
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.05) continue
+    const area = r.width * r.height
+    if (area < bestArea) {
+      bestArea = area
+      best = v
+    }
+  }
+  return best
+}
+
+function videoLinkFor(target: EventTarget | null, video: HTMLVideoElement): string {
+  const direct = (target instanceof Element ? target.closest<HTMLAnchorElement>('a[href]') : null) ?? video.closest<HTMLAnchorElement>('a[href]')
+  if (direct && /^https?:/i.test(direct.href)) return direct.href
+  let cur: Element | null = video.parentElement
+  for (let depth = 0; cur && depth < 6; depth++, cur = cur.parentElement) {
+    if (cur === document.body || cur === document.documentElement) break
+    if (cur.querySelectorAll('video').length > 1) break
+    for (const a of cur.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+      if (/^https?:/i.test(a.href) && VIDEO_POST_LINK.test(a.href)) return a.href
+    }
+  }
+  return ''
+}
+
+function videoTitleFor(video: HTMLVideoElement): string {
+  const pick = (s: string | null | undefined): string => (s ?? '').replace(/\s+/g, ' ').trim().slice(0, 120)
+  const own = pick(video.getAttribute('aria-label')) || pick(video.title)
+  if (own) return own
+  let cur: Element | null = video.parentElement
+  for (let depth = 0; cur && depth < 5; depth++, cur = cur.parentElement) {
+    if (cur === document.body || cur === document.documentElement) break
+    if (cur.querySelectorAll('video').length > 1) break
+    const heading = cur.querySelector('h1, h2, [data-test-id="pinTitle"]')
+    const ht = pick(heading?.textContent)
+    if (ht) return ht
+    const imgAlt = pick(cur.querySelector<HTMLImageElement>('img[alt]')?.alt)
+    if (imgAlt && imgAlt.length >= 3) return imgAlt
+  }
+  return pick(document.title)
+}
+
+function reportVideoHint(e: MouseEvent): void {
+  const v = findVideoAt(e.clientX, e.clientY)
+  if (!v) {
+    ipcRenderer.send('page:video-hint', null)
+    return
+  }
+  const sources = [...v.querySelectorAll('source')]
+    .map((s) => s.src)
+    .filter((u): u is string => typeof u === 'string' && u.length > 0)
+  const src = v.currentSrc || v.src || sources[0] || ''
+  ipcRenderer.send('page:video-hint', {
+    src: src.slice(0, 4000),
+    sources: sources.slice(0, 8).map((s) => s.slice(0, 4000)),
+    poster: (v.poster || '').slice(0, 4000),
+    pageUrl: location.href.slice(0, 4000),
+    linkUrl: videoLinkFor(e.target, v).slice(0, 4000),
+    title: videoTitleFor(v),
+    paused: v.paused,
+    muted: v.muted,
+    loop: v.loop,
+    controls: v.controls,
+    width: v.videoWidth || 0,
+    height: v.videoHeight || 0,
+    cx: Math.round(e.clientX),
+    cy: Math.round(e.clientY)
+  })
+}
+
+window.addEventListener(
+  'mousedown',
+  (e) => {
+    if (e.button === 2) reportVideoHint(e)
+  },
+  true
+)
+window.addEventListener('contextmenu', reportVideoHint, true)
+
 // 8. YouCloud: мост вместо расширения (main/youcloud.ts). Говорит с сайтом языком bridge.js
 // расширения — сообщениями window с меткой yc; сайт узнаёт, что он в Masaki, по host.
 const YOUCLOUD = ['https://youcloud.inkerror67.workers.dev', 'http://localhost:5190']

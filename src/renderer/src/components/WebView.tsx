@@ -169,8 +169,8 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
           paintHostGlass(glassRef.current, null)
           const prev = store().tabs.find((x) => x.id === id)
           const sameHost = prev && hostOf(prev.url) === hostOf(e.url)
-          // Новый документ — прежний плеер страницы ушёл вместе с ним.
-          up({ url: e.url, favicon: sameHost ? prev?.favicon : undefined, media: undefined })
+          // Новый документ — прежний плеер страницы и звук ушли вместе с ним.
+          up({ url: e.url, favicon: sameHost ? prev?.favicon : undefined, media: undefined, audible: false, pausedByUs: false })
           syncNav()
           store().addHistory(e.url, el.getTitle())
           // После входа или выхода из Google обновляем аватар в панели.
@@ -214,8 +214,8 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
           up({ loading: false, error: { code: e.errorCode, desc: e.errorDescription, url: e.validatedURL } })
         }
       ],
-      ['media-started-playing', () => up({ audible: true, pausedByUs: false })],
-      ['media-paused', () => up({ audible: false })],
+      // Настоящий звук вкладки приходит из main по audio-state-changed (команда tab-audio):
+      // media-started-playing срабатывал и на немых авто-видео (например, на Яндекс Диске).
       [
         'enter-html-full-screen',
         () => {

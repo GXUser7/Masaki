@@ -302,5 +302,10 @@ export function handleCommand(c: Command): void {
     case 'close-tabs':
       for (const t of s.tabs.filter((t) => t.kind === 'web' && t.url.startsWith(c.prefix))) S().closeTab(t.id)
       break
+    case 'tab-audio': {
+      const id = tabIdOfWebContents(c.wcId)
+      if (id) s.updateTab(id, c.audible ? { audible: true, pausedByUs: false } : { audible: false })
+      break
+    }
   }
 }

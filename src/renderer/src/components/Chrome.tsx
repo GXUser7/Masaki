@@ -642,9 +642,16 @@ export function Sidebar(): React.JSX.Element {
                   }
                 }}
               >
-                {g.folder ? <span className="fav-folder-cover">
-                  {g.entries.slice(0, 4).map(({ item, index }) => <FolderSiteIcon key={index} item={item} />)}
-                </span> : <ShapeTile item={f.item} index={f.index} themed={themed} />}
+                {g.folder ? (
+                  <span className="tile themed fav-folder-cover">
+                    <svg className="fav-folder-bg" viewBox="0 0 200 200" aria-hidden="true">
+                      <path className="tile-shape" d={shapes.squircle} />
+                    </svg>
+                    <span className="fav-folder-grid">
+                      {g.entries.slice(0, 4).map(({ item, index }) => <FolderSiteIcon key={index} item={item} />)}
+                    </span>
+                  </span>
+                ) : <ShapeTile item={f.item} index={f.index} themed={themed} />}
               </button>
             )
           })}

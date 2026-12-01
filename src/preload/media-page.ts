@@ -22,14 +22,24 @@ export function installMediaHook(report: (json: string) => void, listen: (run: (
   /** Плееры вне документа (new Audio() у YouCloud): слабые ссылки — брошенные сайтом пусть собирает сборщик мусора. */
   const loose = new Set<WeakRef<HTMLMediaElement>>()
 
-  const media = (): HTMLMediaElement | null => {
+  const mediaList = (): HTMLMediaElement[] => {
     const all = [...document.querySelectorAll('audio, video')] as HTMLMediaElement[]
     for (const ref of loose) {
       const m = ref.deref()
       if (!m) loose.delete(ref)
       else if (!m.isConnected) all.push(m)
     }
-    return all.find((m) => !m.paused) ?? all.find((m) => m.currentSrc) ?? null
+    return all
+  }
+
+  const media = (): HTMLMediaElement | null => {
+    const all = mediaList()
+    return (
+      all.find((m) => !m.paused && !m.muted && m.volume > 0) ??
+      all.find((m) => !m.paused) ??
+      all.find((m) => m.currentSrc) ??
+      null
+    )
   }
 
   const send = (): void => {
@@ -40,7 +50,9 @@ export function installMediaHook(report: (json: string) => void, listen: (run: (
       // Самая большая обложка: размеры вида «512x512», у кого их нет — последняя в списке.
       const size = (s?: string): number => Math.max(0, ...String(s ?? '').split(/\s+/).map((x) => Number(x.split('x')[0]) || 0))
       const best = art.sort((a, b) => size(b.sizes) - size(a.sizes))[0]?.src ?? ''
-      const el = media()
+      const all = mediaList()
+      const audibleEl = all.find((x) => !x.paused && !x.muted && x.volume > 0) ?? null
+      const el = audibleEl ?? media()
       // Позицию сайт может и не сообщать — тогда берём её у самого <audio>/<video>.
       const pos =
         position ??
@@ -55,8 +67,8 @@ export function installMediaHook(report: (json: string) => void, listen: (run: (
           artwork: best,
           actions: [...handlers.keys()],
           state: navigator.mediaSession.playbackState,
-          // Плеера не нашли — верим тому, что сайт говорит системе.
-          playing: el ? !el.paused : navigator.mediaSession.playbackState === 'playing',
+          // Немые авто-видео (Яндекс Диск и др.) без явного playbackState='playing' не считаем играющей музыкой.
+          playing: audibleEl ? true : navigator.mediaSession.playbackState === 'playing',
           position: pos
         })
       )

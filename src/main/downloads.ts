@@ -19,6 +19,8 @@ const IMAGE = /\.(png|jpe?g|gif|webp|bmp|avif|heic|ico|tiff?)$/i
 let list: DownloadInfo[] = []
 /** Живые DownloadItem: interrupted бывает и до done — пока объект жив, загрузку ещё можно отменить. */
 const items = new Map<string, { item: DownloadItem; info(): DownloadInfo }>()
+/** Программные загрузки (например, видео по ПКМ через fetch/yt-dlp): живут в том же списке и прогрессе. */
+const customItems = new Map<string, { cancel(): void }>()
 const sourceTabs = new Map<string, number>()
 let saveTimer: NodeJS.Timeout | undefined
 let dirty = false
@@ -215,7 +217,145 @@ export function isDownloadedFile(p: string): boolean {
   return list.some((d) => d.state === 'completed' && d.path === p)
 }
 
+export function uniqueDownloadPath(name: string): string {
+  return uniquePath(app.getPath('downloads'), name)
+}
+
+export interface CustomDownloadHandle {
+  id: string
+  update(patch: { received?: number; total?: number; filename?: string; filePath?: string; mime?: string }): void
+  finish(filePath: string, totalBytes?: number, mime?: string): void
+  cancel(): void
+  fail(): void
+}
+
+/**
+ * Зарегистрировать загрузку, которую ведёт сам Masaki (скачивание видео со страницы):
+ * она получает кольцо прогресса, кнопку отмены, запись на masaki://downloads и открытие файла.
+ */
+export function startCustomDownload(opts: {
+  filename: string
+  url: string
+  pageUrl?: string
+  mime?: string
+  wcId?: number
+  onCancel: () => void
+}): CustomDownloadHandle {
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const startedAt = Date.now()
+  let filename = opts.filename
+  let filePath = uniquePath(app.getPath('downloads'), filename)
+  let received = 0
+  let total = 0
+  let mime = opts.mime
+  let state: DownloadInfo['state'] = 'progressing'
+  let endedAt: number | undefined
+  let done = false
+  let lastSentAt = startedAt
+  let lastReceived = 0
+  const page = opts.pageUrl ? hostOf(opts.pageUrl) : hostOf(opts.url)
+  if (opts.wcId != null) sourceTabs.set(id, opts.wcId)
+
+  const snapshot = (): DownloadInfo => ({
+    id,
+    filename,
+    url: opts.url,
+    path: filePath,
+    state,
+    canCancel: customItems.has(id),
+    paused: false,
+    canResume: false,
+    received,
+    total,
+    startedAt,
+    endedAt,
+    page,
+    mime,
+    exists: state === 'completed' ? true : undefined
+  })
+
+  const end = (next: 'completed' | 'cancelled' | 'interrupted', finalPath?: string, finalTotal?: number, finalMime?: string): void => {
+    if (done) return
+    done = true
+    customItems.delete(id)
+    sourceTabs.delete(id)
+    if (finalPath) {
+      filePath = finalPath
+      filename = path.basename(finalPath)
+    }
+    if (typeof finalTotal === 'number' && finalTotal >= 0) {
+      total = finalTotal
+      if (next === 'completed') received = finalTotal
+    }
+    if (finalMime) mime = finalMime
+    state = next
+    endedAt = Date.now()
+    put(snapshot(), 'now')
+    if (next === 'completed') completed(filePath)
+  }
+
+  customItems.set(id, {
+    cancel: () => {
+      if (done) return
+      try {
+        opts.onCancel()
+      } finally {
+        end('cancelled')
+      }
+    }
+  })
+
+  put(snapshot(), 'lifecycle')
+
+  return {
+    id,
+    update(patch) {
+      if (done) return
+      let changed = false
+      if (patch.filePath && patch.filePath !== filePath) {
+        filePath = patch.filePath
+        filename = path.basename(patch.filePath)
+        changed = true
+      } else if (patch.filename && patch.filename !== filename) {
+        filename = patch.filename
+        changed = true
+      }
+      if (patch.mime && patch.mime !== mime) {
+        mime = patch.mime
+        changed = true
+      }
+      if (typeof patch.total === 'number' && Number.isFinite(patch.total) && patch.total >= 0) {
+        if (total === 0 && patch.total > 0) changed = true
+        total = patch.total
+      }
+      if (typeof patch.received === 'number' && Number.isFinite(patch.received) && patch.received >= 0) {
+        if (lastReceived === 0 && patch.received > 0) changed = true
+        received = patch.received
+      }
+      const now = Date.now()
+      if (!changed && now - lastSentAt < PROGRESS_THROTTLE_MS) return
+      lastSentAt = now
+      lastReceived = received
+      put(snapshot(), changed ? 'lifecycle' : 'progress')
+    },
+    finish(finalPath, finalTotal, finalMime) {
+      end('completed', finalPath, finalTotal, finalMime)
+    },
+    cancel() {
+      end('cancelled')
+    },
+    fail() {
+      end('interrupted')
+    }
+  }
+}
+
 export function cancelDownload(id: string): boolean {
+  const custom = customItems.get(id)
+  if (custom) {
+    custom.cancel()
+    return true
+  }
   const item = items.get(id)?.item
   if (!item) return false
   const state = item.getState()
@@ -245,7 +385,7 @@ export function resumeDownload(id: string): boolean {
 }
 
 export function removeDownload(id: string): boolean {
-  if (items.has(id)) return false
+  if (items.has(id) || customItems.has(id)) return false
   const before = list.length
   list = list.filter((d) => d.id !== id)
   thumbs.delete(id)
@@ -256,7 +396,7 @@ export function removeDownload(id: string): boolean {
 
 /** Очистить список; идущие загрузки остаются. */
 export function clearDownloads(): void {
-  list = list.filter((d) => items.has(d.id))
+  list = list.filter((d) => items.has(d.id) || customItems.has(d.id))
   thumbs.clear()
   scheduleSave(500)
 }
@@ -264,7 +404,7 @@ export function clearDownloads(): void {
 /** Скачать снова (файл удалили, загрузку отменили или она оборвалась): прежняя запись уступает место новой. */
 export function retryDownload(id: string, ses: Session): boolean {
   const d = list.find((x) => x.id === id)
-  if (!d || items.has(id) || !/^https?:\/\//i.test(d.url)) return false
+  if (!d || items.has(id) || customItems.has(id) || !/^https?:\/\//i.test(d.url)) return false
   removeDownload(id)
   ses.downloadURL(d.url)
   return true

@@ -182,6 +182,31 @@ export interface GoogleAccount {
   index: number
 }
 
+/** Сведения о видео под курсором при правом клике (ловит preload/guest.ts даже сквозь оверлеи и ссылки). */
+export interface PageVideoHint {
+  /** Прямой адрес (https/http/blob/file) элемента <video> или его <source>. */
+  src: string
+  /** Дополнительные адреса из <source>, если их несколько. */
+  sources: string[]
+  /** Обложка (poster) — помогает сопоставить нужный поток на лентах вроде Pinterest. */
+  poster: string
+  /** Адрес документа (фрейма или страницы), где живёт видео. */
+  pageUrl: string
+  /** Адрес ближайшей ссылки (карточка пина/поста в ленте), если видео внутри неё. */
+  linkUrl: string
+  /** Подпись видео или заголовок страницы — для понятного имени файла. */
+  title: string
+  paused: boolean
+  muted: boolean
+  loop: boolean
+  controls: boolean
+  width: number
+  height: number
+  /** Координаты курсора внутри этого фрейма (CSS px). */
+  cx: number
+  cy: number
+}
+
 /** То, что нужно интерфейсу, чтобы нарисовать своё контекстное меню страницы. */
 export interface PageMenuParams {
   wcId: number
@@ -206,6 +231,9 @@ export interface PageMenuParams {
     hasAudio: boolean
   }
   pageURL: string
+  frameURL: string
+  /** Видео, найденное под курсором (в том числе под прозрачными слоями и ссылками). */
+  video?: PageVideoHint
   canGoBack: boolean
   canGoForward: boolean
   /** Пункты расширений (chrome.contextMenus). */
@@ -226,16 +254,17 @@ export type PageAction =
   | { type: 'edit'; cmd: 'cut' | 'copy' | 'paste' | 'selectAll' | 'undo' | 'redo' }
   | { type: 'replace'; word: string }
   | { type: 'add-word'; word: string }
-  | { type: 'copy-image'; x: number; y: number }
+  | { type: 'copy-image'; x: number; y: number; srcURL?: string; frameURL?: string }
   | { type: 'download'; url: string }
+  | { type: 'download-video'; video: PageVideoHint }
   | { type: 'save-page' }
   | { type: 'print' }
   | { type: 'inspect'; x: number; y: number }
   | { type: 'back' }
   | { type: 'forward' }
   | { type: 'reload' }
-  | { type: 'media'; op: 'pip' | 'loop' | 'controls' | 'mute' | 'play'; x: number; y: number }
-  | { type: 'copy-frame'; x: number; y: number }
+  | { type: 'media'; op: 'pip' | 'loop' | 'controls' | 'mute' | 'play'; x: number; y: number; frameURL?: string; cx?: number; cy?: number }
+  | { type: 'copy-frame'; x: number; y: number; frameURL?: string; cx?: number; cy?: number }
   | { type: 'paste-plain' }
   | { type: 'pdf' }
 
@@ -654,6 +683,8 @@ export type Command =
   | { type: 'find-next'; back?: boolean }
   /** Новое окно инкогнито (Ctrl+Shift+N). */
   | { type: 'incognito' }
+  /** Настоящий звук во вкладке по сигналу Chromium audio-state-changed (без немых промо-видео). */
+  | { type: 'tab-audio'; wcId: number; audible: boolean }
 
 export interface WindowState {
   maximized: boolean

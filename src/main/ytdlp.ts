@@ -15,9 +15,10 @@ import { spawn } from 'child_process'
 import crypto from 'crypto'
 import fs from 'fs'
 import http from 'http'
-import { connect as tcpConnect, type Socket } from 'net'
+import { connect as tcpConnect, isIP, type Socket } from 'net'
 import path from 'path'
 import { connect as tlsConnect } from 'tls'
+import { getDomain } from 'tldts'
 
 const RELEASE = 'https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/'
 /** Сборка yt-dlp под систему: в выпуске — файл ASSET, у нас он лежит как EXE. */
@@ -86,6 +87,12 @@ async function ensure(): Promise<string> {
 export function prepare(): void {
   void ensure().catch(() => undefined)
 }
+
+/** Путь к каталогу yt-dlp в профиле (кэш, временные куки, опциональный ffmpeg). */
+export const ytdlpDir = (): string => dir()
+
+/** Готовый путь к yt-dlp (при первом обращении скачивается и проверяется по SHA-256). */
+export const ensureYtDlp = (): Promise<string> => ensure()
 
 // ---------- Запуск ----------
 
@@ -228,6 +235,194 @@ function relayFor(ses: Session): Promise<string> {
       resolve(`http://masaki:${token}@127.0.0.1:${a.port}`)
     })
   }))
+}
+
+/** Запрещаем локальные и приватные адреса в общем ретрансляторе yt-dlp (если это не локальный тест). */
+function isPrivateHost(rawHost: string): boolean {
+  const host = rawHost.replace(/^\[|\]$/g, '').toLowerCase()
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true
+  const ipVer = isIP(host)
+  if (ipVer === 4) {
+    const [a, b] = host.split('.').map(Number)
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    )
+  }
+  if (ipVer === 6) {
+    return host === '::1' || host === '::' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:') || host.startsWith('::ffff:127.')
+  }
+  return false
+}
+
+let generalRelay: Promise<string> | null = null
+
+/**
+ * Общий CONNECT/HTTP-ретранслятор для скачивания видео с любых сайтов (Pinterest, Instagram, X, Reddit…):
+ * yt-dlp ходит в сеть тем же путём, что и вкладки Masaki (раздельное туннелирование VPN / прокси сессии).
+ * Доступ — только с паролем этого запуска, на порты 80/443 публичных хостов.
+ */
+export function generalRelayFor(ses: Session, allowLoopback = false): Promise<string> {
+  if (allowLoopback) {
+    return createGeneralRelay(ses, true)
+  }
+  return (generalRelay ??= createGeneralRelay(ses, false).catch((e) => {
+    generalRelay = null
+    throw e
+  }))
+}
+
+function createGeneralRelay(ses: Session, allowLoopback: boolean): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const token = crypto.randomBytes(18).toString('base64url')
+    const auth = 'Basic ' + Buffer.from('masaki:' + token).toString('base64')
+    const allowedTarget = (host: string, port: number): boolean => {
+      if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return false
+      if (allowLoopback) return true
+      return (port === 443 || port === 80) && !isPrivateHost(host)
+    }
+
+    // Обычные HTTP-запросы через прокси (если видео на http:// без CONNECT).
+    const server = http.createServer((req, res) => {
+      if (req.headers['proxy-authorization'] !== auth || !req.url) {
+        res.writeHead(403).end()
+        return
+      }
+      let target: URL
+      try {
+        target = new URL(req.url)
+      } catch {
+        res.writeHead(400).end()
+        return
+      }
+      const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80))
+      if ((target.protocol !== 'http:' && target.protocol !== 'https:') || !allowedTarget(target.hostname, port)) {
+        res.writeHead(403).end()
+        return
+      }
+      const headers: http.OutgoingHttpHeaders = { ...req.headers }
+      delete headers['proxy-authorization']
+      delete headers['proxy-connection']
+      void upstream(ses, target.hostname, port)
+        .then((sock) => {
+          const out = http.request(
+            {
+              host: target.hostname,
+              port,
+              method: req.method,
+              path: target.pathname + target.search,
+              headers,
+              createConnection: () => sock
+            },
+            (upRes) => {
+              res.writeHead(upRes.statusCode ?? 502, upRes.headers)
+              upRes.pipe(res)
+            }
+          )
+          out.on('error', () => {
+            if (!res.headersSent) res.writeHead(502)
+            res.end()
+          })
+          req.pipe(out)
+        })
+        .catch(() => {
+          if (!res.headersSent) res.writeHead(502)
+          res.end()
+        })
+    })
+
+    server.on('connect', async (req: http.IncomingMessage, client: Socket, head: Buffer) => {
+      client.on('error', () => client.destroy())
+      const [host, p] = (req.url ?? '').split(/:(?=\d+$)/)
+      const port = Number(p)
+      if (req.headers['proxy-authorization'] !== auth || !allowedTarget(host ?? '', port)) {
+        client.end('HTTP/1.1 403 Forbidden\r\n\r\n')
+        return
+      }
+      try {
+        let openedSock: Socket | null = null
+        let dead = false
+        client.once('close', () => {
+          dead = true
+          openedSock?.destroy()
+        })
+        const gone = new Promise<never>((_, rej) => client.once('close', () => rej(new Error('клиент ушёл'))))
+        const up = await Promise.race([
+          upstream(ses, host, port).then((sock) => {
+            openedSock = sock
+            if (dead) sock.destroy()
+            return sock
+          }),
+          gone
+        ])
+        up.on('error', () => client.destroy())
+        client.on('close', () => up.destroy())
+        up.on('close', () => client.destroy())
+        client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (head.length) up.write(head)
+        up.pipe(client)
+        client.pipe(up)
+      } catch {
+        client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+      }
+    })
+    server.on('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const a = server.address()
+      if (!a || typeof a === 'string') return reject(new Error('ретранслятор не поднялся'))
+      resolve(`http://masaki:${token}@127.0.0.1:${a.port}`)
+    })
+  })
+}
+
+/** Куки указанных сайтов (по их eTLD+1) в формате Netscape для yt-dlp; вызывающий удаляет файл после запуска. */
+export async function siteCookieFile(ses: Session, urls: string[]): Promise<string | null> {
+  const domains = new Set<string>()
+  for (const raw of urls) {
+    try {
+      const u = new URL(raw)
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue
+      const reg = getDomain(u.hostname)
+      if (reg) domains.add(reg.toLowerCase())
+      else if (u.hostname) domains.add(u.hostname.toLowerCase())
+    } catch {
+      // пропускаем некорректный адрес
+    }
+  }
+  if (!domains.size) return null
+  const all = await ses.cookies.get({})
+  const matched = all.filter((c) => {
+    const dom = (c.domain ?? '').replace(/^\./, '').toLowerCase()
+    if (!dom) return false
+    for (const d of domains) {
+      if (dom === d || dom.endsWith('.' + d)) return true
+    }
+    return false
+  })
+  if (!matched.length) return null
+  const lines = ['# Netscape HTTP Cookie File']
+  for (const c of matched) {
+    const domain = c.domain ?? ''
+    lines.push(
+      [
+        (c.httpOnly ? '#HttpOnly_' : '') + domain,
+        domain.startsWith('.') ? 'TRUE' : 'FALSE',
+        c.path ?? '/',
+        c.secure ? 'TRUE' : 'FALSE',
+        String(Math.floor(c.expirationDate ?? 0)),
+        c.name,
+        c.value
+      ].join('\t')
+    )
+  }
+  fs.mkdirSync(path.join(dir(), 'tmp'), { recursive: true })
+  const file = path.join(dir(), 'tmp', `site-cookies-${crypto.randomBytes(8).toString('hex')}.txt`)
+  fs.writeFileSync(file, lines.join('\n') + '\n', { mode: 0o600 })
+  return file
 }
 
 /** Куки youtube.com в формате Netscape, который читает yt-dlp; null — входа нет. */

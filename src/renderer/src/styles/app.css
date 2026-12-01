@@ -1069,6 +1069,7 @@ input {
   bottom: 90px;
 }
 .pop-h {
+  flex-shrink: 0;
   font-size: 13px;
   font-weight: 700;
   letter-spacing: 0.04em;
@@ -1077,11 +1078,13 @@ input {
   padding: 8px 12px;
 }
 .pop-empty {
+  flex-shrink: 0;
   padding: 8px 12px 14px;
   color: var(--on-sv);
   font-size: 14px;
 }
 .mi {
+  flex-shrink: 0;
   height: 46px;
   border: 0;
   border-radius: 14px;
@@ -1123,6 +1126,7 @@ input {
   font-weight: 650;
 }
 .dl {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -2609,7 +2613,11 @@ input {
 .pop.accounts {
   width: 360px;
 }
+.pop.accounts > :not(.grain) {
+  flex-shrink: 0;
+}
 .acc-row {
+  flex-shrink: 0;
   border: 0;
   border-radius: 16px;
   padding: 8px 12px 8px 8px;
@@ -2672,6 +2680,7 @@ input {
 
 /* ---------- Профили в меню аккаунта (префикс pf-) ---------- */
 .pf-row {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -4400,23 +4409,27 @@ input {
   outline: 2px solid var(--gc);
 }
 
-/* ---------- Мини-плеер ---------- */
+/* ---------- Мини-плеер (Material 3 Expressive) ---------- */
 .mplayer {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px;
-  border-radius: 20px;
-  background: var(--glass-hi);
+  gap: 8px;
+  padding: 8px 10px 8px 8px;
+  border-radius: 24px;
+  background: color-mix(in oklab, var(--sc) 36%, transparent);
   -webkit-app-region: no-drag;
   animation: pop 0.5s var(--spring);
+  transition: background-color 0.45s ease;
+}
+.light .mplayer:not(.dock) {
+  background: color-mix(in oklab, var(--sc) 44%, transparent);
 }
 .mp-main {
   flex: 1;
   min-width: 0;
   border: 0;
-  padding: 0 4px;
+  padding: 0 2px;
   background: transparent;
   display: flex;
   align-items: center;
@@ -4432,7 +4445,8 @@ input {
   gap: 1px;
 }
 .mp-t b {
-  font-size: 13px;
+  font-size: 13.5px;
+  font-weight: 650;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4445,7 +4459,9 @@ input {
   gap: 6px;
   white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
 }
+/* Кнопка воспроизведения M3 Expressive: круг на паузе, мягкий сквиркл во время игры. */
 .mp-btn {
   width: 40px;
   height: 40px;
@@ -4460,14 +4476,19 @@ input {
   cursor: pointer;
   transition:
     border-radius 0.45s var(--spring),
-    transform 0.35s var(--snap);
+    transform 0.35s var(--snap),
+    background-color 0.3s ease;
+}
+.mplayer.playing .mp-btn {
+  border-radius: 13px;
 }
 .mp-btn:hover {
-  border-radius: 14px;
+  border-radius: 15px;
+  transform: scale(1.04);
 }
 .mp-btn:active {
   transform: scale(0.9);
-  border-radius: 10px;
+  border-radius: 11px;
 }
 .mp-btn svg {
   width: 20px;
@@ -4506,13 +4527,28 @@ input {
   }
 }
 
-/* ---------- Мини-плеер с обложкой (Media Session сайта: YouCloud, YouTube, SoundCloud…) ---------- */
-.mplayer.rich {
+/* ---------- Мини-плеер с обложкой в боковой панели (двухстрочная карточка M3E с волнистой шкалой) ---------- */
+.mplayer.rich:not(.dock) {
   position: relative;
+  flex-direction: column;
+  align-items: stretch;
   gap: 8px;
-  padding: 6px 6px 10px;
-  overflow: hidden;
-  transition: background-color 0.6s ease;
+  padding: 10px;
+}
+.mp-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.mp-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mp-sp {
+  flex: 1;
 }
 .mplayer.rich .mp-main {
   padding: 0;
@@ -4527,13 +4563,13 @@ input {
   overflow: hidden;
   display: grid;
   place-items: center;
-  background: var(--glass-hi);
+  background: color-mix(in oklab, var(--sc) 55%, transparent);
   cursor: pointer;
   transition:
     border-radius 0.5s var(--spring),
     transform 0.35s var(--snap);
 }
-/* Играет — обложка скругляется в круг, пауза — снова мягкий квадрат (язык M3 Expressive). */
+/* Играет — обложка скругляется в круг, пауза — концентрический сквиркл (24 - 10 = 14 px). */
 .mplayer.rich.playing .mp-art {
   border-radius: 22px;
 }
@@ -4552,10 +4588,13 @@ input {
   align-items: center;
   gap: 2px;
 }
-.mplayer.rich .mp-btn {
+.mplayer.rich.dock .mp-btn {
   width: 36px;
   height: 36px;
   border-radius: 18px;
+}
+.mplayer.rich.dock.playing .mp-btn {
+  border-radius: 12px;
 }
 .mp-ib {
   width: 30px;
@@ -4582,38 +4621,115 @@ input {
   transform: scale(0.86);
 }
 .mp-ib svg {
-  width: 20px;
-  height: 20px;
+  width: 19px;
+  height: 19px;
   fill: currentColor;
 }
-.mp-prog {
-  position: absolute;
-  left: 14px;
-  right: 14px;
-  bottom: 0;
-  height: 9px;
+
+/* Волнистая шкала M3 Expressive (Android 16 Media Player): живая волна в игре, ровная линия на паузе. */
+.mp-wave {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 22px;
   display: flex;
   align-items: center;
+  touch-action: none;
 }
-.mp-prog.seek {
+.mp-wave.seek {
   cursor: pointer;
 }
-.mp-prog::before {
-  content: '';
+.mp-wave-done {
   position: absolute;
-  inset: 3px 0;
-  border-radius: 2px;
-  background: color-mix(in oklab, var(--on-surface) 14%, transparent);
+  left: 0;
+  top: 2px;
+  height: 18px;
+  width: max(0px, calc(var(--mp-p, 0) * 100% - 5px));
+  overflow: hidden;
+  pointer-events: none;
 }
-.mp-prog i {
-  position: relative;
-  display: block;
-  width: 100%;
+.mp-wave-svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 320px;
+  height: 18px;
+  fill: none;
+  stroke: var(--primary);
+  stroke-width: 2.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+.mp-wave.playing .mp-wave-svg {
+  opacity: 1;
+  animation: mpWave 1.15s linear infinite;
+}
+.mp-wave-flat {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
   height: 3px;
+  margin-top: -1.5px;
   border-radius: 2px;
   background: var(--primary);
-  transform-origin: left center;
-  transition: transform 1s linear;
+  opacity: 1;
+  transition: opacity 0.25s ease;
+}
+.mp-wave.playing .mp-wave-flat {
+  opacity: 0;
+}
+.mp-wave-thumb {
+  position: absolute;
+  left: calc(var(--mp-p, 0) * 100%);
+  top: 50%;
+  width: 3.5px;
+  height: 14px;
+  margin: -7px 0 0 -1.75px;
+  border-radius: 2px;
+  background: var(--primary);
+  pointer-events: none;
+  transition: transform 0.25s var(--snap);
+}
+.mp-wave.seek:hover .mp-wave-thumb,
+.mp-wave.drag .mp-wave-thumb {
+  transform: scaleY(1.22);
+}
+.mp-wave-rest {
+  position: absolute;
+  left: calc(var(--mp-p, 0) * 100% + 5px);
+  right: 0;
+  top: 50%;
+  height: 3px;
+  margin-top: -1.5px;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--on-surface) 18%, transparent);
+  pointer-events: none;
+}
+.mp-wave-rest::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--primary) 55%, transparent);
+}
+@keyframes mpWave {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-16px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mp-wave.playing .mp-wave-svg {
+    animation: none;
+  }
 }
 
 /* ---------- Низ панели: аккаунт, загрузки, история, меню ---------- */
@@ -4756,7 +4872,7 @@ input {
   border-radius: 26px;
   display: flex;
   align-items: center;
-  background: var(--glass-pop);
+  background: var(--glass);
   backdrop-filter: blur(var(--blur)) saturate(140%);
   border: 1px solid var(--glass-line);
   box-shadow: var(--lift);
@@ -5102,14 +5218,14 @@ input {
   height: 40px;
 }
 
-/* Плеер справа — тот же мини-плеер, что в панели, но островом дока. */
+/* Плеер справа — такой же прозрачный стеклянный остров, как вкладки и капсула; прогресс — в волнистом кольце обложки. */
 .mplayer.dock {
   height: 52px;
   max-width: 100%;
   box-sizing: border-box;
-  padding: 6px 8px 6px 6px;
+  padding: 5px 8px 5px 5px;
   border-radius: 26px;
-  background: var(--glass-pop);
+  background: var(--glass);
   backdrop-filter: blur(var(--blur)) saturate(140%);
   border: 1px solid var(--glass-line);
   box-shadow: var(--lift);
@@ -5120,23 +5236,44 @@ input {
     background-color 0.6s ease;
 }
 .mplayer.rich.dock {
-  padding-bottom: 6px;
+  gap: 8px;
 }
 .mplayer.dock .mp-main {
   max-width: 170px;
 }
 .mplayer.dock .mp-art {
-  width: 40px;
-  height: 40px;
-  border-radius: 20px;
+  width: 42px;
+  height: 42px;
+  border-radius: 21px;
+  background: transparent;
 }
-.mplayer.dock.rich:not(.playing) .mp-art {
-  border-radius: 13px;
+.mplayer.dock.has-prog .mp-art {
+  overflow: visible;
 }
-.mplayer.dock .mp-prog {
-  left: 22px;
-  right: 22px;
-  bottom: -2px;
+.mplayer.dock.rich:not(.playing):not(.has-prog) .mp-art {
+  border-radius: 14px;
+}
+.pring.mp-ring {
+  width: 100%;
+  height: 100%;
+}
+.mp-ring-in {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  transition:
+    width 0.45s var(--spring),
+    height 0.45s var(--spring);
+}
+.mp-ring-in img,
+.mp-ring-in .fav {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
 }
 /* Тесно — сначала уходит название, потом «предыдущий». */
 @container (max-width: 300px) {
@@ -5241,7 +5378,6 @@ input {
   border-radius: 16px;
   gap: 8px;
 }
-.capz.small .mplayer.dock .mp-prog,
 .capz.small .mplayer.dock .mp-t small,
 .capz.small .mplayer.dock .mp-btn {
   display: none;
@@ -5252,13 +5388,20 @@ input {
 .capz.small .mplayer.dock .mp-t b {
   font-size: 12px;
 }
-/* Кольцо вокруг обложки — где трек (--mp-p ставит плеер). */
+/* Кольцо вокруг обложки — где трек (в доке с прогрессом — ProgressRing, без него — гладкое кольцо). */
 .capz.small .mplayer.dock .mp-art {
   width: 28px;
   height: 28px;
-  padding: 2px;
+  padding: 0;
   border-radius: 50%;
+}
+.capz.small .mplayer.dock:not(.has-prog) .mp-art {
+  padding: 2px;
   background: conic-gradient(var(--primary) calc(var(--mp-p, 0) * 1turn), color-mix(in srgb, var(--on-surface) 22%, transparent) 0);
+}
+.capz.small .mplayer.dock .mp-ring-in {
+  width: 18px;
+  height: 18px;
 }
 .capz.small .mplayer.dock .mp-art img,
 .capz.small .mplayer.dock .mp-art .fav {
@@ -7313,13 +7456,17 @@ svg[data-ic='history'] > path {
 .sc-ic { width: 20px; height: 20px; border-radius: 6px; object-fit: contain; flex: none; }
 /* Незавершённый файл ещё нельзя открыть, но прогресс и состояние паузы должны читаться полностью. */
 .dlp-row.live .dlp-main:disabled { opacity: 1; }
-.fav-folder-cover { width: 50px; height: 50px; border-radius: var(--r-m); padding: 6px; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 3px; background: var(--sc); box-shadow: inset 0 0 0 1px var(--glass-line); transition: border-radius .45s var(--spring), transform .45s var(--spring); }
-.fav-folder-cover .fav { width: 17px; height: 17px; min-width: 0; font-size: 10px; }
-.fav-folder-cover .fav img { width: 13px; height: 13px; }
-.fvt .fav-folder-cover b { font-size: 10px; }
-.fav-folder-tile:hover .fav-folder-cover { border-radius: var(--r-s); transform: scale(1.06); }
-.fav-folder-pop { width: min(300px, calc(100vw - 24px)); bottom: auto; max-height: min(60vh, 480px); overflow-x: hidden; }
-.fav-folder-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-left: 10px; min-height: 36px; }
+.fav-folder-cover { padding: 0; background: transparent; box-shadow: none; }
+.fav-folder-grid { position: relative; z-index: 1; display: grid; grid-template-columns: repeat(2, 16px); grid-template-rows: repeat(2, 16px); gap: 3px; place-items: center; transition: transform .45s var(--spring); }
+.fav-folder-cover .fav { width: 16px; height: 16px; min-width: 0; font-size: 9.5px; }
+.fav-folder-cover .fav img { width: 12px; height: 12px; }
+.fvt .fav-folder-cover b { font-size: 9.5px; }
+.fav-folder-tile:hover .tile svg { transform: scale(1.06); }
+.fav-folder-tile:hover .fav-folder-grid { transform: scale(1.04); }
+.rd-on .fav-folder-tile:hover .tile svg, .rd-on .fav-folder-tile:hover .fav-folder-grid { transform: none; }
+.fav-folder-pop { width: min(300px, calc(100vw - 24px)); bottom: auto; max-height: min(60vh, 480px); overflow: hidden; }
+.fav-folder-pop .favs { flex: 0 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 12px 8px; margin: -4px -6px -6px; scroll-padding-block: 12px; }
+.fav-folder-heading { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-left: 10px; min-height: 36px; }
 .fav-folder-heading b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fav-folder-heading-acts { display: flex; align-items: center; gap: 2px; flex: none; }
 .fav-folder-in { flex: 1; min-width: 0; height: 32px; border: 0; border-radius: 10px; padding: 0 10px; background: var(--glass-hi); color: var(--on-surface); font: inherit; font-size: 14px; font-weight: 700; outline: 2px solid var(--primary); }
@@ -7327,4 +7474,4 @@ svg[data-ic='history'] > path {
 .app.app-mode .lay { padding: 0; gap: 0; }
 .app-mode .stage > .card { border: 0; border-radius: 0; }
 .pw-edit-row > textarea { width: 100%; padding: 10px 14px; border: 0; border-radius: var(--r-s); background: var(--glass-hi); color: var(--on-surface); font: inherit; resize: vertical; }
-@media (prefers-reduced-motion: reduce) { .fav-folder-cover { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .fav-folder-grid { transition: none; } }
