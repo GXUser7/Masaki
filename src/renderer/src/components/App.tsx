@@ -150,7 +150,22 @@ export function App(): React.JSX.Element {
     }
     document.addEventListener('copy', onCopy)
     document.addEventListener('cut', onCopy)
+    // Неудачный внутренний перенос (вкладка/плитка мимо цели или сброс на подложку scrim) не уводит окно на URL.
+    const onDrop = (e: DragEvent): void => {
+      if (e.defaultPrevented) return
+      const target = e.target instanceof Element ? e.target : null
+      if (e.dataTransfer?.types.includes('application/x-masaki-reorder') || target?.closest('.scrim, .pop-scrim, .cm-scrim')) {
+        e.preventDefault()
+      }
+    }
+    const onDragEnd = (): void => {
+      window.dispatchEvent(new CustomEvent('masaki:drag-end'))
+    }
+    window.addEventListener('drop', onDrop)
+    window.addEventListener('dragend', onDragEnd, true)
     const offs = [
+      () => window.removeEventListener('drop', onDrop),
+      () => window.removeEventListener('dragend', onDragEnd, true),
       () => window.removeEventListener('contextmenu', onContext),
       () => document.removeEventListener('copy', onCopy),
       () => document.removeEventListener('cut', onCopy),

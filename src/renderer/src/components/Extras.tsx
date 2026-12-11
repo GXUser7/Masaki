@@ -240,11 +240,20 @@ function WavyTimeline({ tab, p, playing }: { tab: Tab; p: number; playing: boole
       aria-valuenow={seekable ? Math.round(shown * 100) : undefined}
       onPointerDown={(e) => {
         if (!seekable || e.button !== 0) return
-        e.currentTarget.setPointerCapture(e.pointerId)
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId)
+        } catch {
+          // указатель уже отпущен
+          return
+        }
         setDrag(ratioFrom(e.currentTarget, e.clientX))
       }}
       onPointerMove={(e) => {
         if (drag === null) return
+        if ((e.buttons & 1) === 0) {
+          setDrag(null)
+          return
+        }
         setDrag(ratioFrom(e.currentTarget, e.clientX))
       }}
       onPointerUp={(e) => {
@@ -254,6 +263,7 @@ function WavyTimeline({ tab, p, playing }: { tab: Tab; p: number; playing: boole
         mediaAction(tab, 'seekto', next * position.duration)
       }}
       onPointerCancel={() => setDrag(null)}
+      onLostPointerCapture={() => setDrag(null)}
     >
       <span className="mp-wave-done" aria-hidden="true">
         <svg className="mp-wave-svg" viewBox="0 0 320 18" preserveAspectRatio="none">
@@ -503,6 +513,11 @@ export function Glance(): React.JSX.Element | null {
 export function SplitDivider(): React.JSX.Element | null {
   const split = useStore((s) => s.split)
   const visible = useStore((s) => !!s.split && (s.activeId === s.split.a || s.activeId === s.split.b))
+  const stopResize = useRef<(() => void) | null>(null)
+  useEffect(() => () => stopResize.current?.(), [])
+  useEffect(() => {
+    if (!split || !visible) stopResize.current?.()
+  }, [split, visible])
   if (!split || !visible) return null
   return (
     <div className="split-div" style={{ left: `${split.ratio * 100}%` }}>
@@ -512,21 +527,55 @@ export function SplitDivider(): React.JSX.Element | null {
         aria-orientation="vertical"
         aria-label="Граница между вкладками"
         onPointerDown={(e) => {
-          const card = (e.currentTarget.closest('.card') as HTMLElement | null)?.getBoundingClientRect()
-          if (!card) return
-          e.currentTarget.setPointerCapture(e.pointerId)
+          if (e.button !== 0) return
+          const el = e.currentTarget
+          const pointerId = e.pointerId
+          const card = (el.closest('.card') as HTMLElement | null)?.getBoundingClientRect()
+          if (!card || card.width <= 0) return
+          stopResize.current?.()
+          try {
+            el.setPointerCapture(pointerId)
+          } catch {
+            return
+          }
           document.querySelector('.app')?.classList.add('resizing')
+          let done = false
+          const stop = (): void => {
+            if (done) return
+            done = true
+            stopResize.current = null
+            window.removeEventListener('pointermove', move)
+            window.removeEventListener('pointerup', up)
+            window.removeEventListener('pointercancel', stop)
+            window.removeEventListener('blur', stop)
+            document.removeEventListener('visibilitychange', onHidden)
+            el.removeEventListener('lostpointercapture', stop)
+            if (el.hasPointerCapture?.(pointerId)) {
+              try {
+                el.releasePointerCapture(pointerId)
+              } catch {
+                // захват уже снят
+              }
+            }
+            document.querySelector('.app')?.classList.remove('resizing')
+          }
           const move = (ev: PointerEvent): void => {
+            if (ev.pointerId !== pointerId) return
+            if ((ev.buttons & 1) === 0) return stop()
             const ratio = Math.min(0.8, Math.max(0.2, (ev.clientX - card.left) / card.width))
             useStore.setState((st) => (st.split ? { split: { ...st.split, ratio } } : {}))
           }
-          const up = (): void => {
-            window.removeEventListener('pointermove', move)
-            window.removeEventListener('pointerup', up)
-            document.querySelector('.app')?.classList.remove('resizing')
+          const up = (ev: PointerEvent): void => {
+            if (ev.pointerId === pointerId) stop()
           }
+          const onHidden = (): void => { if (document.hidden) stop() }
+          stopResize.current = stop
           window.addEventListener('pointermove', move)
           window.addEventListener('pointerup', up)
+          window.addEventListener('pointercancel', stop)
+          window.addEventListener('blur', stop)
+          document.addEventListener('visibilitychange', onHidden)
+          el.addEventListener('lostpointercapture', stop)
         }}
       />
       <button className="split-x" aria-label="Убрать разделение экрана" title="Убрать разделение" onClick={() => S().closeSplit()}>

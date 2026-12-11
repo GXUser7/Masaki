@@ -185,6 +185,27 @@ export function Palette(): React.JSX.Element {
   // Картинка для AI Mode (data:image/…): вставка Ctrl+V, перетаскивание или кнопка. С ней палитра — в AI Mode.
   const [image, setImage] = useState<string | null>(palette.image ?? null)
   const picker = useRef<HTMLInputElement>(null)
+  // Перенос выделенного текста из собственного поля поиска не должен перехватываться зоной сброса .cmd.
+  const selfDragRef = useRef(false)
+  useEffect(() => {
+    const clearSelfDrag = (): void => { selfDragRef.current = false }
+    const onMove = (e: MouseEvent): void => { if (e.buttons === 0) selfDragRef.current = false }
+    window.addEventListener('dragend', clearSelfDrag, true)
+    window.addEventListener('drop', clearSelfDrag, true)
+    window.addEventListener('blur', clearSelfDrag)
+    window.addEventListener('pointermove', onMove, true)
+    window.addEventListener('mousedown', clearSelfDrag, true)
+    window.addEventListener('masaki:drag-end', clearSelfDrag)
+    return () => {
+      selfDragRef.current = false
+      window.removeEventListener('dragend', clearSelfDrag, true)
+      window.removeEventListener('drop', clearSelfDrag, true)
+      window.removeEventListener('blur', clearSelfDrag)
+      window.removeEventListener('pointermove', onMove, true)
+      window.removeEventListener('mousedown', clearSelfDrag, true)
+      window.removeEventListener('masaki:drag-end', clearSelfDrag)
+    }
+  }, [])
   const attach = (file: File | null | undefined): boolean => {
     if (!file || !file.type.startsWith('image/') || file.size > 20 * 1024 * 1024) return false
     const reader = new FileReader()
@@ -410,10 +431,10 @@ export function Palette(): React.JSX.Element {
         style={place ?? undefined}
         role="dialog"
         aria-label="Адрес, поиск и AI Mode"
-        onDragEnter={(e) => { if (palette.mode !== 'tabs' && canSearchDrop(e.dataTransfer)) e.preventDefault() }}
-        onDragOver={(e) => { if (palette.mode !== 'tabs' && canSearchDrop(e.dataTransfer)) e.preventDefault() }}
+        onDragEnter={(e) => { if (!selfDragRef.current && palette.mode !== 'tabs' && canSearchDrop(e.dataTransfer)) e.preventDefault() }}
+        onDragOver={(e) => { if (!selfDragRef.current && palette.mode !== 'tabs' && canSearchDrop(e.dataTransfer)) e.preventDefault() }}
         onDrop={(e) => {
-          if (palette.mode === 'tabs' || !canSearchDrop(e.dataTransfer)) return
+          if (selfDragRef.current || palette.mode === 'tabs' || !canSearchDrop(e.dataTransfer)) return
           e.preventDefault()
           void readSearchDrop(e.dataTransfer).then((content) => {
             if (!content || !input.current) return
@@ -457,6 +478,21 @@ export function Palette(): React.JSX.Element {
               setSel(0)
             }}
             onKeyDown={onKey}
+            onDragStart={() => { selfDragRef.current = true }}
+            onDragEnd={(e) => {
+              selfDragRef.current = false
+              window.dispatchEvent(new CustomEvent('masaki:drag-end'))
+              // После неудачного переноса текста из поля поиска мягко возвращаем фокус, если окно активно.
+              if (e.dataTransfer?.dropEffect === 'none' && document.hasFocus()) {
+                window.requestAnimationFrame(() => {
+                  const el = input.current
+                  if (el && el.isConnected && document.hasFocus()) {
+                    el.blur()
+                    el.focus()
+                  }
+                })
+              }
+            }}
             onPaste={(e) => {
               if (palette.mode !== 'tabs' && attach(imageIn(e.clipboardData))) e.preventDefault()
             }}

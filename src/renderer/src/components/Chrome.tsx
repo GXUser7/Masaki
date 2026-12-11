@@ -270,12 +270,18 @@ function progressOf(d: DownloadInfo): number {
 
 function DownloadsButton({ dock = false }: { dock?: boolean }): React.JSX.Element {
   const busy = useStore((s) => s.liveDownloads)
+  const done = useStore((s) => s.downloadDone)
   const progress = busy.length ? busy.reduce((a, d) => a + progressOf(d), 0) / busy.length : 0
+  const label = busy.length
+    ? `Загрузки, идёт ${busy.length}, ${Math.round(progress * 100)}%` + (done ? ', есть завершённая' : '')
+    : done
+      ? 'Загрузки — файл загружен'
+      : 'Загрузки'
   return (
     <button
-      className={'ib dl-btn' + (dock ? ' cap-dl' : '') + (busy.length ? ' busy' : '')}
-      aria-label={busy.length ? `Загрузки, идёт ${busy.length}, ${Math.round(progress * 100)}%` : 'Загрузки'}
-      title="Загрузки"
+      className={'ib dl-btn' + (dock ? ' cap-dl' : '') + (busy.length ? ' busy' : '') + (done ? ' has-done' : '')}
+      aria-label={label}
+      title={done && !busy.length ? 'Загрузки · файл загружен' : 'Загрузки'}
       onClick={() => openDownloads()}
     >
       {busy.length ? (
@@ -443,7 +449,12 @@ function GroupHeader({ group, count }: { group: TabGroup; count: number }): Reac
 
 function TabList(): React.JSX.Element {
   // Перетаскивание вкладок: куда встанет вкладка (индекс «перед кем»).
-  const [drag, setDrag] = useState<{ id: string; over: number } | null>(null)
+  const [drag, setDragState] = useState<{ id: string; over: number } | null>(null)
+  const live = useRef<{ id: string; over: number } | null>(null)
+  const setDrag = (next: { id: string; over: number } | null): void => {
+    live.current = next
+    setDragState(next)
+  }
   const tabs = useStore((s) => s.tabs)
   const activeId = useStore((s) => s.activeId)
   const groups = useStore((s) => s.groups)
@@ -454,6 +465,41 @@ function TabList(): React.JSX.Element {
   // Вкладки с открытым окном страницы (alert/confirm): страница стоит, пока не ответят — фоновую
   // вкладку помечаем точкой, иначе «зависший» сайт не объяснить.
   const dialogTabs = useMemo(() => new Set(dialogs.map((d) => tabIdOfWebContents(d.wcId)).filter((x): x is string => !!x)), [dialogs])
+
+  useEffect(() => {
+    if (drag && !tabs.some((t) => t.id === drag.id)) setDrag(null)
+  }, [drag, tabs])
+
+  // Страховка на случай сорванного переноса: если dragend не дошёл до вкладки, убираем подсветку сразу.
+  useEffect(() => {
+    if (!drag) return
+    const abort = (): void => { if (live.current) setDrag(null) }
+    const onKey = (e: KeyboardEvent): void => { if (e.key === 'Escape') abort() }
+    const onMove = (e: MouseEvent): void => { if (e.buttons === 0) abort() }
+    const onHidden = (): void => { if (document.hidden) abort() }
+    window.addEventListener('dragend', abort)
+    window.addEventListener('drop', abort)
+    window.addEventListener('blur', abort)
+    window.addEventListener('keydown', onKey, true)
+    window.addEventListener('pointermove', onMove, true)
+    window.addEventListener('mousemove', onMove, true)
+    window.addEventListener('pointerdown', abort, true)
+    window.addEventListener('mousedown', abort, true)
+    window.addEventListener('masaki:drag-end', abort)
+    document.addEventListener('visibilitychange', onHidden)
+    return () => {
+      window.removeEventListener('dragend', abort)
+      window.removeEventListener('drop', abort)
+      window.removeEventListener('blur', abort)
+      window.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('pointermove', onMove, true)
+      window.removeEventListener('mousemove', onMove, true)
+      window.removeEventListener('pointerdown', abort, true)
+      window.removeEventListener('mousedown', abort, true)
+      window.removeEventListener('masaki:drag-end', abort)
+      document.removeEventListener('visibilitychange', onHidden)
+    }
+  }, [drag !== null])
 
   const rows: React.JSX.Element[] = []
   let prev: string | undefined
@@ -486,18 +532,27 @@ function TabList(): React.JSX.Element {
           e.dataTransfer.setData('text/uri-list', tab.url)
           setDrag({ id: tab.id, over: idx })
         }}
-        onDragOver={(e) => {
-          if (!drag) return
+        onDragEnter={(e) => {
+          // Без preventDefault в dragenter Chromium может отклонить drop.
+          if (!live.current) return
           e.preventDefault()
+          e.dataTransfer.dropEffect = 'move'
+        }}
+        onDragOver={(e) => {
+          const d = live.current
+          if (!d) return
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'move'
           const r = e.currentTarget.getBoundingClientRect()
           const over = idx + (e.clientY > r.top + r.height / 2 ? 1 : 0)
-          if (over !== drag.over) setDrag({ ...drag, over })
+          if (over !== d.over) setDrag({ ...d, over })
         }}
         onDrop={(e) => {
           // Внешний текст и картинки обрабатывает поиск на всей боковой панели.
-          if (!drag) return
+          const d = live.current
+          if (!d) return
           e.preventDefault()
-          s().moveTab(drag.id, drag.over)
+          s().moveTab(d.id, d.over)
           setDrag(null)
         }}
         onDragEnd={() => setDrag(null)}
@@ -534,7 +589,35 @@ function TabList(): React.JSX.Element {
       </div>
     )
   })
-  return <div className="tablist">{rows}</div>
+  return (
+    <div
+      className="tablist"
+      onDragEnter={(e) => {
+        if (!live.current) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'move'
+      }}
+      onDragOver={(e) => {
+        const d = live.current
+        if (!d) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'move'
+        if (e.target === e.currentTarget) {
+          const last = e.currentTarget.querySelector('.tab:last-of-type')?.getBoundingClientRect()
+          if (last && e.clientY > last.bottom && d.over !== tabs.length) setDrag({ ...d, over: tabs.length })
+        }
+      }}
+      onDrop={(e) => {
+        const d = live.current
+        if (!d || e.defaultPrevented) return
+        e.preventDefault()
+        s().moveTab(d.id, d.over)
+        setDrag(null)
+      }}
+    >
+      {rows}
+    </div>
+  )
 }
 
 function FolderSiteIcon({ item }: { item: { url: string; title: string } }): React.JSX.Element {
@@ -809,6 +892,7 @@ function DockTabs({ tiny, hot }: { tiny: boolean; hot: boolean }): React.JSX.Ele
   const groups = useStore((s) => s.groups)
   const dialogs = useStore((s) => s.jsDialogs)
   const listOpen = useStore((s) => s.popover === 'tabs')
+  const sidebarCollapsed = useStore((s) => s.settings.sidebarCollapsed)
   const s = useStore.getState
   const box = useRef<HTMLDivElement>(null)
   const island = useRef<HTMLDivElement>(null)
@@ -818,6 +902,12 @@ function DockTabs({ tiny, hot }: { tiny: boolean; hot: boolean }): React.JSX.Ele
   const [start, setStart] = useState(0)
   const [drag, setDrag] = useState<DockDrag | null>(null)
   const swallowClick = useRef(false)
+  const cancelDragRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => () => cancelDragRef.current?.(), [])
+  useEffect(() => {
+    if (!sidebarCollapsed || tiny) cancelDragRef.current?.()
+  }, [sidebarCollapsed, tiny])
 
   useLayoutEffect(() => {
     const el = box.current
@@ -869,6 +959,7 @@ function DockTabs({ tiny, hot }: { tiny: boolean; hot: boolean }): React.JSX.Ele
   /** Нажали на вкладку: жест начнётся, только если курсор уйдёт дальше DK_DRAG_FROM — иначе это щелчок. */
   const press = (e: React.PointerEvent<HTMLDivElement>, tab: Tab): void => {
     if (e.button !== 0 || tiny || drag || (e.target as Element).closest('.dk-x')) return
+    cancelDragRef.current?.()
     const el = e.currentTarget
     const pointerId = e.pointerId
     const x0 = e.clientX
@@ -883,6 +974,7 @@ function DockTabs({ tiny, hot }: { tiny: boolean; hot: boolean }): React.JSX.Ele
     })
     const own = shown.findIndex((t) => t.id === tab.id)
     let live: DockDrag | null = null
+    let finished = false
     const place = (base: DockDrag, x: number, y: number): DockDrag => {
       const isl = island.current?.getBoundingClientRect()
       const out = !!isl && y < isl.top - DK_OUT
@@ -890,14 +982,60 @@ function DockTabs({ tiny, hot }: { tiny: boolean; hot: boolean }): React.JSX.Ele
       const at = over ? centers.filter((c) => c < x).length : null
       return { ...base, x, y, out, at: at === own ? null : at }
     }
+    const finish = (commit: boolean): void => {
+      if (finished) return
+      finished = true
+      if (cancelDragRef.current === cancel) cancelDragRef.current = null
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', cancel)
+      window.removeEventListener('keydown', key, true)
+      window.removeEventListener('blur', cancel)
+      window.removeEventListener('contextmenu', cancel, true)
+      document.removeEventListener('visibilitychange', onHidden)
+      el.removeEventListener('lostpointercapture', onLostCapture)
+      if (el.hasPointerCapture?.(pointerId)) {
+        try {
+          el.releasePointerCapture(pointerId)
+        } catch {
+          // захват уже снят
+        }
+      }
+      if (!live) return
+      swallowClick.current = true
+      window.setTimeout(() => (swallowClick.current = false))
+      document.querySelector('.app')?.classList.remove('tab-dragging')
+      useStore.setState({ dockDrag: false })
+      const d = live
+      live = null
+      if (commit && d.out) {
+        setDrag({ ...d, phase: 'poof' })
+        s().closeTab(d.id)
+        return
+      }
+      if (commit && d.at !== null) {
+        const target = others[d.at]
+        const last = others[others.length - 1]
+        const idx = target ? s().tabs.findIndex((t) => t.id === target.id) : last ? s().tabs.findIndex((t) => t.id === last.id) + 1 : -1
+        if (idx >= 0) s().moveTab(d.id, idx)
+      }
+      setDrag({ ...d, out: false, at: null, phase: 'land' })
+    }
     const move = (ev: PointerEvent): void => {
       if (ev.pointerId !== pointerId) return
+      // Кнопку отпустили вне окна или захват сорвался — жест немедленно отменяется, не вешая интерфейс.
+      if ((ev.buttons & 1) === 0) {
+        finish(false)
+        return
+      }
       if (!live) {
         if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < DK_DRAG_FROM) return
         try {
           el.setPointerCapture(pointerId)
         } catch {
           // указатель уже отпущен — жест не начнётся
+          finish(false)
+          return
         }
         window.clearTimeout(hover.current)
         // Страницы под курсором не должны забирать движение мыши, пока тянут.
@@ -919,45 +1057,27 @@ function DockTabs({ tiny, hot }: { tiny: boolean; hot: boolean }): React.JSX.Ele
       live = place(live, ev.clientX, ev.clientY)
       setDrag(live)
     }
-    const finish = (commit: boolean): void => {
-      window.removeEventListener('pointermove', move)
-      window.removeEventListener('pointerup', up)
-      window.removeEventListener('pointercancel', cancel)
-      window.removeEventListener('keydown', key, true)
-      if (!live) return
-      swallowClick.current = true
-      window.setTimeout(() => (swallowClick.current = false))
-      document.querySelector('.app')?.classList.remove('tab-dragging')
-      useStore.setState({ dockDrag: false })
-      const d = live
-      live = null
-      if (commit && d.out) {
-        setDrag({ ...d, phase: 'poof' })
-        s().closeTab(d.id)
-        return
-      }
-      if (commit && d.at !== null) {
-        const target = others[d.at]
-        const last = others[others.length - 1]
-        const idx = target ? s().tabs.findIndex((t) => t.id === target.id) : last ? s().tabs.findIndex((t) => t.id === last.id) + 1 : -1
-        if (idx >= 0) s().moveTab(d.id, idx)
-      }
-      setDrag({ ...d, out: false, at: null, phase: 'land' })
-    }
     const up = (ev: PointerEvent): void => {
       if (ev.pointerId === pointerId) finish(true)
     }
     const cancel = (): void => finish(false)
+    const onHidden = (): void => { if (document.hidden) finish(false) }
+    const onLostCapture = (): void => { if (live) finish(false) }
     const key = (ev: KeyboardEvent): void => {
       if (ev.key !== 'Escape' || !live) return
       ev.preventDefault()
       ev.stopPropagation()
       finish(false)
     }
+    cancelDragRef.current = cancel
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
     window.addEventListener('pointercancel', cancel)
     window.addEventListener('keydown', key, true)
+    window.addEventListener('blur', cancel)
+    window.addEventListener('contextmenu', cancel, true)
+    document.addEventListener('visibilitychange', onHidden)
+    el.addEventListener('lostpointercapture', onLostCapture)
   }
 
   // Зазор там, куда встанет вкладка; её прежняя ячейка схлопывается, если она уходит с места.
@@ -1379,9 +1499,10 @@ export function Popover(): React.JSX.Element | null {
               <div
                 key={d.id}
                 className="dl"
-                draggable={d.state === 'completed'}
-                title={d.state === 'completed' ? 'Открыть · можно перетащить в папку или на сайт' : undefined}
+                draggable={d.state === 'completed' && d.exists !== false}
+                title={d.state === 'completed' && d.exists !== false ? 'Открыть · можно перетащить в папку или на сайт' : undefined}
                 onDragStart={(e) => {
+                  if (d.state !== 'completed' || d.exists === false) return
                   // Файл перетаскивает сама система — в проводник, мессенджер или на сайт.
                   e.preventDefault()
                   window.masaki.downloads.drag(d.path)

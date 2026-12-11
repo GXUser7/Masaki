@@ -141,6 +141,10 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
               // Что играет на странице (Media Session) — для мини-плеера с обложкой и кнопками.
               up({ media: parseMedia(e.args[0]) })
               break
+            case 'drag-end':
+              // Перенос со страницы или на страницу закончился — снимаем состояние переноса в интерфейсе.
+              window.dispatchEvent(new CustomEvent('masaki:drag-end'))
+              break
           }
         }
       ],

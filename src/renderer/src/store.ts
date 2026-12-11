@@ -223,6 +223,8 @@ interface Store {
   history: HistoryEntry[]
   downloads: DownloadInfo[]
   liveDownloads: DownloadInfo[]
+  /** Завершилась загрузка, которую пользователь ещё не открывал: точка на кнопке загрузок. */
+  downloadDone: boolean
   /** tabs — список всех вкладок дока («ещё N»), extensions — кнопки расширений. */
   popover: null | 'downloads' | 'menu' | 'accounts' | 'qr' | 'tabs' | 'extensions'
   /** Адрес для QR-кода страницы. */
@@ -368,6 +370,7 @@ export const useStore = create<Store>((set, get) => ({
   history: [],
   downloads: [],
   liveDownloads: [],
+  downloadDone: false,
   popover: null,
   qrUrl: '',
   winMaximized: false,
@@ -451,7 +454,12 @@ export const useStore = create<Store>((set, get) => ({
       }
       const tabs = s.tabs.slice()
       tabs.splice(pos, 0, tab)
-      return { tabs: contiguous(tabs), activeId: opts.background ? s.activeId : tab.id, capsuleSmall: opts.background ? s.capsuleSmall : false }
+      return {
+        tabs: contiguous(tabs),
+        activeId: opts.background ? s.activeId : tab.id,
+        capsuleSmall: opts.background ? s.capsuleSmall : false,
+        ...(!opts.background && tab.kind === 'downloads' ? { downloadDone: false } : {})
+      }
     })
     return tab.id
   },
@@ -499,7 +507,8 @@ export const useStore = create<Store>((set, get) => ({
       preview: null,
       capsuleSmall: false,
       groups,
-      tabs: s.tabs.map((t) => (t.id === prev || t.id === id ? { ...t, lastActive: now } : t))
+      tabs: s.tabs.map((t) => (t.id === prev || t.id === id ? { ...t, lastActive: now } : t)),
+      ...(tab?.kind === 'downloads' ? { downloadDone: false } : {})
     })
     const f = get().find
     if (f.open) set({ find: { ...f, open: false, matches: 0, active: 0 } })
@@ -530,6 +539,7 @@ export const useStore = create<Store>((set, get) => ({
     const tab = get().active()
     const internal = internalKind(url)
     if (internal) {
+      if (internal === 'downloads') set({ downloadDone: false })
       get().updateTab(tab.id, { ...blankTab(internal, internalPages[internal].url), id: tab.id })
       return
     }
@@ -595,6 +605,7 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   openDownloads() {
+    set({ downloadDone: false })
     const s = get()
     const existing = s.tabs.find((t) => t.kind === 'downloads')
     if (existing) get().activate(existing.id)
@@ -707,6 +718,7 @@ export const useStore = create<Store>((set, get) => ({
   upsertDownload(d) {
     set((s) => {
       const i = s.downloads.findIndex((x) => x.id === d.id)
+      const prev = i >= 0 ? s.downloads[i] : undefined
       // Окно загрузок само не выскакивает (мешало, просьба пользователя): прогресс видно на кнопке и в доке.
       const downloads = i < 0 ? [d, ...s.downloads].slice(0, 50_000) : s.downloads.slice()
       if (i >= 0) downloads[i] = d
@@ -718,7 +730,10 @@ export const useStore = create<Store>((set, get) => ({
       } else if (li >= 0) {
         liveDownloads = s.liveDownloads.filter((x) => x.id !== d.id)
       }
-      return { downloads, liveDownloads }
+      const activeKind = s.tabs.find((t) => t.id === s.activeId)?.kind
+      const viewing = s.popover === 'downloads' || activeKind === 'downloads'
+      const downloadDone = d.state === 'completed' && prev?.state !== 'completed' && !viewing ? true : s.downloadDone
+      return { downloads, liveDownloads, downloadDone }
     })
   },
 
@@ -772,12 +787,13 @@ export const useStore = create<Store>((set, get) => ({
     window.masaki.downloads.clear()
     set((s) => ({
       downloads: s.downloads.filter((d) => d.canCancel),
-      liveDownloads: s.liveDownloads.filter((d) => d.canCancel && d.state === 'progressing')
+      liveDownloads: s.liveDownloads.filter((d) => d.canCancel && d.state === 'progressing'),
+      downloadDone: false
     }))
   },
 
   setPopover(p) {
-    set({ popover: p, menu: null })
+    set({ popover: p, menu: null, ...(p === 'downloads' ? { downloadDone: false } : {}) })
   },
 
   openMenu(x, y, entries, restore) {

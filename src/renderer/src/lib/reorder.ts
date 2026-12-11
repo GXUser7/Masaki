@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Shortcut } from '../../../shared/types'
 import { isShape, shapeCycle } from './shapes'
 
@@ -52,15 +52,55 @@ export function useReorder(keys: string[], onMove: (from: number, to: number) =>
     setDragState(d)
   }
 
+  // Если dragend не дошёл (узел пропал, фокус ушёл или жест сорвался в webview/за окном),
+  // плитки не должны навсегда застыть в сдвинутом положении.
+  useEffect(() => {
+    if (!drag) return
+    const abort = (): void => {
+      if (!live.current) return
+      dropped.current = false
+      setDrag(null)
+    }
+    const onKey = (e: KeyboardEvent): void => { if (e.key === 'Escape') abort() }
+    const onMove = (e: MouseEvent): void => { if (e.buttons === 0) abort() }
+    const onHidden = (): void => { if (document.hidden) abort() }
+    window.addEventListener('dragend', abort)
+    window.addEventListener('blur', abort)
+    window.addEventListener('keydown', onKey, true)
+    window.addEventListener('pointermove', onMove, true)
+    window.addEventListener('mousemove', onMove, true)
+    window.addEventListener('pointerdown', abort, true)
+    window.addEventListener('mousedown', abort, true)
+    window.addEventListener('masaki:drag-end', abort)
+    document.addEventListener('visibilitychange', onHidden)
+    return () => {
+      window.removeEventListener('dragend', abort)
+      window.removeEventListener('blur', abort)
+      window.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('pointermove', onMove, true)
+      window.removeEventListener('mousemove', onMove, true)
+      window.removeEventListener('pointerdown', abort, true)
+      window.removeEventListener('mousedown', abort, true)
+      window.removeEventListener('masaki:drag-end', abort)
+      document.removeEventListener('visibilitychange', onHidden)
+    }
+  }, [drag !== null])
+
   const cells = (): HTMLElement[] => (box.current ? Array.from(box.current.querySelectorAll<HTMLElement>(':scope > [data-rk]')) : [])
 
   useLayoutEffect(() => {
     const els = cells()
     if (drag) {
-      const at = (p: number): HTMLElement => els[Math.min(p, els.length - 1)]
+      if (!els.length || drag.from < 0 || drag.from >= els.length) {
+        dropped.current = false
+        setDrag(null)
+        return
+      }
+      const clamped: Drag = { from: drag.from, to: Math.max(0, Math.min(drag.to, els.length - 1)) }
+      const at = (p: number): HTMLElement => els[Math.max(0, Math.min(p, els.length - 1))]
       for (const [i, el] of els.entries()) {
-        const dx = at(slotOf(i, drag)).offsetLeft - el.offsetLeft
-        const dy = at(slotOf(i, drag)).offsetTop - el.offsetTop
+        const dx = at(slotOf(i, clamped)).offsetLeft - el.offsetLeft
+        const dy = at(slotOf(i, clamped)).offsetTop - el.offsetTop
         el.style.transition = MOVE
         el.style.transform = dx || dy ? `translate(${dx}px, ${dy}px)` : ''
       }
@@ -68,8 +108,12 @@ export function useReorder(keys: string[], onMove: (from: number, to: number) =>
     }
     const instant = dropped.current
     dropped.current = false
+    const cleanups: (() => void)[] = []
     for (const el of els) {
-      if (!el.style.transform) continue
+      if (!el.style.transform) {
+        if (el.style.transition) el.style.transition = ''
+        continue
+      }
       if (instant) {
         // Узлы уже переставлены в новый порядок — плитка стоит там же, где её показывал сдвиг.
         el.style.transition = 'none'
@@ -81,12 +125,30 @@ export function useReorder(keys: string[], onMove: (from: number, to: number) =>
       // Отпустили мимо или Esc — плитки пружиной возвращаются на свои места.
       el.style.transition = MOVE
       el.style.transform = ''
-      const done = (e: TransitionEvent): void => {
-        if (e.target !== el) return
+      let settled = false
+      const clear = (): void => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timer)
+        el.removeEventListener('transitionend', onEnd)
+        el.removeEventListener('transitioncancel', onEnd)
         el.style.transition = ''
-        el.removeEventListener('transitionend', done)
       }
-      el.addEventListener('transitionend', done)
+      const onEnd = (e: TransitionEvent): void => {
+        if (e.target === el) clear()
+      }
+      // Таймер страхует prefers-reduced-motion и случаи, когда браузер пропустил transitionend.
+      const timer = window.setTimeout(clear, 520)
+      el.addEventListener('transitionend', onEnd)
+      el.addEventListener('transitioncancel', onEnd)
+      cleanups.push(() => {
+        window.clearTimeout(timer)
+        el.removeEventListener('transitionend', onEnd)
+        el.removeEventListener('transitioncancel', onEnd)
+      })
+    }
+    return () => {
+      for (const fn of cleanups) fn()
     }
   }, [drag, keys.join('\n')])
 

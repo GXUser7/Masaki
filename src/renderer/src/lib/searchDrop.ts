@@ -61,34 +61,104 @@ export function readSearchDrop(data: DataTransfer): Promise<{ text: string; imag
 export function useSearchDrop(): { active: boolean; props: HTMLAttributes<HTMLElement> } {
   const [active, setActive] = useState(false)
   const generation = useRef(0)
+  const hostRef = useRef<HTMLElement | null>(null)
+  const trustedRef = useRef(false)
+  const lastOverRef = useRef(0)
+
   useEffect(() => {
-    const end = (): void => setActive(false)
+    const end = (): void => {
+      trustedRef.current = false
+      setActive(false)
+    }
     const escape = (e: KeyboardEvent): void => { if (e.key === 'Escape') end() }
+    const hidden = (): void => { if (document.hidden) end() }
     window.addEventListener('dragend', end)
     window.addEventListener('drop', end)
     window.addEventListener('blur', end)
     window.addEventListener('keydown', escape)
+    window.addEventListener('contextmenu', end, true)
+    window.addEventListener('masaki:drag-end', end)
+    document.addEventListener('visibilitychange', hidden)
     return () => {
       generation.current++
       window.removeEventListener('dragend', end)
       window.removeEventListener('drop', end)
       window.removeEventListener('blur', end)
       window.removeEventListener('keydown', escape)
+      window.removeEventListener('contextmenu', end, true)
+      window.removeEventListener('masaki:drag-end', end)
+      document.removeEventListener('visibilitychange', hidden)
     }
   }, [])
+
+  useEffect(() => {
+    if (!active) return
+    const end = (): void => {
+      trustedRef.current = false
+      setActive(false)
+    }
+    // После отменённого внешнего/гостевого переноса dragend в окне интерфейса не приходит,
+    // но обычное движение мыши без зажатой кнопки или новый клик сразу снимают зависшую подсказку.
+    const onMove = (e: MouseEvent): void => { if (e.buttons === 0) end() }
+    window.addEventListener('pointermove', onMove, true)
+    window.addEventListener('mousemove', onMove, true)
+    window.addEventListener('pointerdown', end, true)
+    window.addEventListener('mousedown', end, true)
+    // Для настоящего жеста мыши (не синтетических DragEvent из тестов) сверяемся с курсором:
+    // при быстром уходе обратно в webview или за окно Chromium иногда не присылает dragleave.
+    let alive = true
+    const timer = trustedRef.current
+      ? window.setInterval(async () => {
+          const el = hostRef.current
+          if (!el || !el.isConnected) {
+            if (alive) end()
+            return
+          }
+          if (performance.now() - lastOverRef.current < 180) return
+          try {
+            const { x, y } = await window.masaki.cursor()
+            if (!alive) return
+            const r = el.getBoundingClientRect()
+            const pad = 16
+            const inside = x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
+            if (!inside) end()
+          } catch {
+            // игнорируем единичный сбой опроса курсора
+          }
+        }, 180)
+      : undefined
+    return () => {
+      alive = false
+      if (timer !== undefined) window.clearInterval(timer)
+      window.removeEventListener('pointermove', onMove, true)
+      window.removeEventListener('mousemove', onMove, true)
+      window.removeEventListener('pointerdown', end, true)
+      window.removeEventListener('mousedown', end, true)
+    }
+  }, [active])
+
   const over = (e: DragEvent<HTMLElement>): void => {
     if (e.defaultPrevented || !canSearchDrop(e.dataTransfer)) return
     e.preventDefault()
     e.dataTransfer.dropEffect = 'copy'
+    hostRef.current = e.currentTarget
+    if (e.isTrusted) {
+      trustedRef.current = true
+      lastOverRef.current = performance.now()
+    }
     setActive(true)
   }
   return { active, props: {
     onDragEnter: over,
     onDragOver: over,
     onDragLeave: (e) => {
-      if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setActive(false)
+      if ((e.clientX === 0 && e.clientY === 0) || !(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) {
+        trustedRef.current = false
+        setActive(false)
+      }
     },
     onDrop: (e) => {
+      trustedRef.current = false
       setActive(false)
       if (e.defaultPrevented || !canSearchDrop(e.dataTransfer)) return
       e.preventDefault()

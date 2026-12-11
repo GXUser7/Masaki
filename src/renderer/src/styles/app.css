@@ -702,6 +702,27 @@ input {
 .dl-btn.busy {
   color: var(--primary);
 }
+/* Точка на кнопке загрузок после завершения файла (как у обновления на кнопке меню): гаснет при открытии загрузок. */
+.dl-btn.has-done {
+  position: relative;
+}
+.dl-btn.has-done::after {
+  content: '';
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--primary);
+  box-shadow: 0 0 0 2px var(--glass-pop);
+  pointer-events: none;
+  animation: upd-pop 0.5s var(--spring) both;
+}
+.dl-btn.busy.has-done::after {
+  top: 4px;
+  right: 4px;
+}
 
 /* Круговой индикатор M3 Expressive (ProgressRing): волнистая дуга, зазор, тихая дорожка; значок внутри. */
 .pring {
@@ -7201,7 +7222,9 @@ svg[data-ic='history'] > path {
     transition: none !important;
     animation: none !important;
   }
-  .halo:hover {
+  .halo:hover,
+  .ib.has-update::after,
+  .dl-btn.has-done::after {
     animation: none;
   }
 }

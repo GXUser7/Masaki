@@ -603,6 +603,12 @@ window.addEventListener('mouseup', (e) => {
     if (!e.defaultPrevented) ipcRenderer.send('nav:mouse', dir)
   })
 })
+// Завершение или отмена переноса в гостевой странице: окно интерфейса иначе не получает dragend.
+const notifyDragEnd = (e: DragEvent): void => {
+  if (e.isTrusted) ipcRenderer.sendToHost('drag-end')
+}
+window.addEventListener('dragend', notifyDragEnd, true)
+window.addEventListener('drop', notifyDragEnd, true)
 
 if (!IS_EXTENSION_PAGE) {
 // 6б. Окна страницы — alert / confirm / prompt — окном Masaki, а не системным окном Windows. Как и настоящие,

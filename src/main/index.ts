@@ -56,7 +56,7 @@ import { parseTrack, setDiscordEnabled, setDiscordTrack } from './discord'
 import * as profiles from './profiles'
 import * as updater from './updater'
 import { cancelDownload, clearDownloads, downloadThumb, flushDownloads, initDownloads, isDownloadedFile, listDownloads, pauseDownload, removeDownload, resumeDownload, retryDownload, trackDownload } from './downloads'
-import { pathToFileURL } from 'url'
+import { fileURLToPath, pathToFileURL } from 'url'
 import { commandFor } from '../shared/shortcuts'
 import { siteCookieDomain } from '../shared/site'
 import {
@@ -1152,6 +1152,23 @@ function setupBrowsingSession(): void {
 
 // ---------- Окно ----------
 
+let dlDragActive = false
+let dlDragPath: string | null = null
+let dlDragEndedAt = 0
+
+function isSelfDownloadDrop(url: string): boolean {
+  if (!dlDragPath || (!dlDragActive && Date.now() - dlDragEndedAt > 600)) return false
+  if (!url.startsWith('file:')) return false
+  try {
+    const dropped = path.resolve(fileURLToPath(url))
+    return process.platform === 'win32'
+      ? dropped.toLowerCase() === dlDragPath.toLowerCase()
+      : dropped === dlDragPath
+  } catch {
+    return false
+  }
+}
+
 function windowState(): { maximized: boolean; fullscreen: boolean } {
   return { maximized: !!win?.isMaximized(), fullscreen: !!win?.isFullScreen() }
 }
@@ -1260,8 +1277,10 @@ function createWindow(saved: { bounds: Electron.Rectangle; maximized: boolean } 
   ui.on('did-finish-load', dropUiPending)
   ui.on('render-process-gone', dropUiPending)
   // Сам интерфейс никуда не уходит: ссылки и перетащенные файлы открываются вкладками.
+  // Исключение — сорванный перенос собственного скачанного файла обратно в окно интерфейса.
   ui.on('will-navigate', (e, url) => {
     e.preventDefault()
+    if (isSelfDownloadDrop(url)) return
     send({ type: 'open-url', url })
   })
   ui.setWindowOpenHandler(({ url }) => {
@@ -1942,9 +1961,25 @@ function registerIpc(): void {
   })
   // Перетащить скачанный файл в проводник или на сайт — только файлы из своего списка загрузок.
   ipcMain.on('dl:drag', async (e, p: unknown) => {
-    if (!completedDownload(e, p)) return
-    const icon = await app.getFileIcon(p, { size: 'normal' })
-    e.sender.startDrag({ file: p, icon })
+    if (dlDragActive || !completedDownload(e, p)) return
+    dlDragActive = true
+    dlDragPath = path.resolve(p)
+    dlDragEndedAt = 0
+    try {
+      let icon = await app.getFileIcon(p, { size: 'normal' }).catch(() => nativeImage.createEmpty())
+      if (icon.isEmpty()) {
+        icon = nativeImage.createFromBitmap(Buffer.from([0, 0, 0, 0]), { width: 1, height: 1 })
+      }
+      if (!e.sender.isDestroyed()) e.sender.startDrag({ file: p, icon })
+    } catch {
+      // отменённый или неудачный системный перенос не должен ломать интерфейс
+    } finally {
+      dlDragActive = false
+      dlDragEndedAt = Date.now()
+      if (!e.sender.isDestroyed()) {
+        void e.sender.executeJavaScript("window.dispatchEvent(new CustomEvent('masaki:drag-end'))").catch(() => {})
+      }
+    }
   })
   ipcMain.handle('site:clear-cookies', async (e, wcId: unknown, expectedOrigin: unknown) => {
     if (!downloadUi(e) || typeof wcId !== 'number' || !Number.isSafeInteger(wcId)) {
