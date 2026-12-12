@@ -261,6 +261,10 @@ const api: MasakiApi = {
   copyText: (text, title) => ipcRenderer.send('clipboard:write', text, title),
   onCopied: (cb) => listen<CopiedInfo>('copied', cb),
   cursor: () => ipcRenderer.invoke('cursor'),
+  dnd: {
+    start: () => ipcRenderer.send('dnd:start'),
+    end: () => ipcRenderer.send('dnd:end')
+  },
   suggest: (q) => ipcRenderer.invoke('suggest', q),
   wallpaper: () => ipcRenderer.invoke('wallpaper'),
   pickWallpaper: () => ipcRenderer.invoke('wallpaper:pick'),

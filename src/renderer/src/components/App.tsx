@@ -151,6 +151,9 @@ export function App(): React.JSX.Element {
     document.addEventListener('copy', onCopy)
     document.addEventListener('cut', onCopy)
     // Неудачный внутренний перенос (вкладка/плитка мимо цели или сброс на подложку scrim) не уводит окно на URL.
+    const onDragStart = (e: DragEvent): void => {
+      if (e.isTrusted && !e.defaultPrevented) window.masaki.dnd.start()
+    }
     const onDrop = (e: DragEvent): void => {
       if (e.defaultPrevented) return
       const target = e.target instanceof Element ? e.target : null
@@ -158,12 +161,15 @@ export function App(): React.JSX.Element {
         e.preventDefault()
       }
     }
-    const onDragEnd = (): void => {
+    const onDragEnd = (e: DragEvent): void => {
+      if (e.isTrusted) window.masaki.dnd.end()
       window.dispatchEvent(new CustomEvent('masaki:drag-end'))
     }
+    window.addEventListener('dragstart', onDragStart)
     window.addEventListener('drop', onDrop)
     window.addEventListener('dragend', onDragEnd, true)
     const offs = [
+      () => window.removeEventListener('dragstart', onDragStart),
       () => window.removeEventListener('drop', onDrop),
       () => window.removeEventListener('dragend', onDragEnd, true),
       () => window.removeEventListener('contextmenu', onContext),
@@ -316,7 +322,7 @@ export function App(): React.JSX.Element {
     capSmall && settings.sidebarCollapsed ? 'cap-small' : '',
     settings.background !== 'shapes' && wallpaper ? 'wallbg' : '',
     active.kind === 'newtab' ? 'on-ntp' : '',
-    paletteOpen ? 'pal-src-' + paletteAnchor : '',
+    paletteOpen ? 'pal-open pal-src-' + paletteAnchor : '',
     window.masaki.incognito ? 'incognito' : '',
     htmlFullscreen ? 'htmlfs' : ''
   ].join(' ')

@@ -32,7 +32,8 @@ import { answerExternal, initExternalProtocols, requestExternal, watchExternalPr
 import { dropDevicePending, initDevices } from './devices'
 import { appFromArgv, flushApps, initApps, launchApp } from './apps'
 import * as autofill from './autofill'
-import { formTarget, initFormFrames } from './formFrames'
+import { initFormFrames, formTarget } from './formFrames'
+import { initDndGuard, watchDndContents, watchDndWindow } from './dndGuard'
 import { searchImage } from './searchImage'
 import { copyPageImage } from './copyImage'
 import { clearTabMedia, downloadPageVideo, noteMediaResponse } from './videoDownload'
@@ -1272,6 +1273,7 @@ function createWindow(saved: { bounds: Electron.Rectangle; maximized: boolean } 
 
   const ui = win.webContents
   attachShortcuts(ui, false)
+  watchDndWindow(win)
   // Перезагрузка или краш интерфейса: он забыл про ждущие вопросы сайтов — снимаем их (иначе вкладка с
   // открытым alert осталась бы заблокированной навсегда). На первом старте ожидающих нет — не помешает.
   ui.on('did-finish-load', dropUiPending)
@@ -1334,6 +1336,7 @@ function createAppWindow(url: string, name: string): BrowserWindow {
   })
   prepareWebviewHost(owner.webContents)
   attachShortcuts(owner.webContents, false)
+  watchDndWindow(owner)
   owner.webContents.on('will-navigate', (event, target) => { event.preventDefault(); openBrowserTab(target) })
   owner.webContents.setWindowOpenHandler(({ url: target }) => { openBrowserTab(target); return { action: 'deny' } })
   owner.webContents.on('did-attach-webview', (_e, guest) => {
@@ -1573,6 +1576,7 @@ app.on('web-contents-created', (_e, contents) => {
   watchExternalProtocols(contents)
   watchUnload(contents)
   attachShortcuts(contents, true)
+  watchDndContents(contents)
   watchWebview(contents)
   extensions.trackTab(contents)
   // Ответ Lens на картинку для AI Mode: результаты Lens сразу заменяем на AI Mode с вопросом.
@@ -2589,6 +2593,7 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc()
     registerPasswordIpc()
     initFormFrames()
+    initDndGuard((s) => trustedUi(s) || (s.getType() === 'webview' && !!s.hostWebContents && trustedUi(s.hostWebContents)))
     await passwords.initPasswords({
       ui: sendUi,
       changed: () => sync.onPasswordsChanged()

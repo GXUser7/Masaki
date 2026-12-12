@@ -344,6 +344,61 @@ try {
   await win.waitForSelector('.pal-layer', { state: 'detached' })
   console.log('ok — 3f: Palette защищена от самоперехвата текста и неудачного сброса на scrim')
 
+  // 3g. Страховка main-процесса (dndGuard): если Chromium потерял DragSourceSystemDragEnded
+  // и Blink застрял в doing_drag_and_drop_=true (глотает все клики/клавиши), dndGuard сбрасывает
+  // состояние через Input.dispatchDragEvent(dragCancel) — многократно, без зависания интерфейса.
+  const cdp = await win.context().newCDPSession(win)
+  await cdp.send('Input.setInterceptDrags', { enabled: true })
+  try {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await command({ type: 'palette', withUrl: false })
+      await palInput.waitFor()
+      await palInput.fill(`https://example.com/drag-recovery-${attempt}`)
+      await palInput.evaluate((el) => {
+        window.__dragEndCount = 0
+        if (!window.__dragEndWatch) {
+          window.__dragEndWatch = true
+          window.addEventListener('dragend', () => { window.__dragEndCount = (window.__dragEndCount || 0) + 1 }, true)
+        }
+        el.focus()
+        el.select()
+      })
+      const box = await palInput.boundingBox()
+      const sx = Math.round(box.x + 60)
+      const sy = Math.round(box.y + box.height / 2)
+      // Начинаем доверенный HTML5 drag (Input.setInterceptDrags удерживает его без DragSourceSystemDragEnded).
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: sx, y: sy, button: 'left', buttons: 1, clickCount: 1 })
+      for (let d = 10; d <= 80; d += 14) {
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx + d, y: sy + d, button: 'left', buttons: 1 })
+      }
+      await win.waitForTimeout(180)
+      assert.equal(await win.evaluate(() => window.__dragEndCount), 0, `попытка ${attempt}: drag должен быть зависшим до восстановления`)
+
+      // Пока doing_drag_and_drop_=true, обычный клик по .scrim проглатывается Blink и палитра НЕ закрывается.
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 20, y: 20, button: 'left', buttons: 1, clickCount: 1 })
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 20, y: 20, button: 'left', buttons: 0, clickCount: 1 })
+      await win.waitForTimeout(100)
+      assert.equal(await win.locator('.pal-layer').count(), 1, `попытка ${attempt}: без сброса клик по scrim проглочен`)
+
+      // Нажатие клавиши доходит до before-input-event в main -> dndGuard вызывает dragCancel -> приходит dragend!
+      await app.evaluate(({ BrowserWindow }) => {
+        const wc = BrowserWindow.getAllWindows()[0].webContents
+        wc.sendInputEvent({ type: 'keyDown', keyCode: 'Shift' })
+        wc.sendInputEvent({ type: 'keyUp', keyCode: 'Shift' })
+      })
+      await waitFor(() => win.evaluate(() => window.__dragEndCount > 0), `попытка ${attempt}: dndGuard должен вернуть dragend`, 5000)
+
+      // После сброса клик по .scrim снова работает и закрывает палитру.
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 20, y: 20, button: 'left', buttons: 1, clickCount: 1 })
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 20, y: 20, button: 'left', buttons: 0, clickCount: 1 })
+      await win.waitForSelector('.pal-layer', { state: 'detached', timeout: 5000 })
+    }
+  } finally {
+    await cdp.send('Input.setInterceptDrags', { enabled: false }).catch(() => {})
+    await cdp.detach().catch(() => {})
+  }
+  console.log('ok — 3g: dndGuard многократно снимает зависший Blink doing_drag_and_drop_ и оживляет клики')
+
   assert.equal(logs.filter((l) => l.startsWith('[pageerror]')).length, 0, 'не должно быть pageerror: ' + logs.join('\n'))
   console.log('ВСЕ ПРОВЕРКИ ИШЬЮСОВ #2 И #3 ПРОЙДЕНЫ!')
 } catch (e) {

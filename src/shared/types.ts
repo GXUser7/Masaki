@@ -1030,6 +1030,11 @@ export interface MasakiApi {
   onCopied(cb: (c: CopiedInfo) => void): () => void
   /** Положение курсора относительно окна — нужно там, где страница во вкладке «съедает» уход мыши. */
   cursor(): Promise<{ x: number; y: number }>
+  /** Сигналы начала и конца HTML5-перетаскивания для сброса зависшего состояния Chromium на Windows. */
+  dnd: {
+    start(): void
+    end(): void
+  }
   suggest(q: string): Promise<string[]>
   wallpaper(): Promise<string | null>
   /** Своя картинка фона: выбрать файл (копия ляжет в профиль) и прочитать сохранённую. */

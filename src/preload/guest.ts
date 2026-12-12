@@ -603,9 +603,18 @@ window.addEventListener('mouseup', (e) => {
     if (!e.defaultPrevented) ipcRenderer.send('nav:mouse', dir)
   })
 })
-// Завершение или отмена переноса в гостевой странице: окно интерфейса иначе не получает dragend.
+// Перенос в гостевой странице: сообщаем main для страховки от зависшего DoDragDrop,
+// а окну интерфейса — чтобы снять подсветку зоны сброса (оно не получает гостевой dragend).
+window.addEventListener('dragstart', (e) => {
+  if (!e.isTrusted) return
+  setTimeout(() => {
+    if (!e.defaultPrevented) ipcRenderer.send('dnd:start')
+  })
+})
 const notifyDragEnd = (e: DragEvent): void => {
-  if (e.isTrusted) ipcRenderer.sendToHost('drag-end')
+  if (!e.isTrusted) return
+  if (e.type === 'dragend') ipcRenderer.send('dnd:end')
+  ipcRenderer.sendToHost('drag-end')
 }
 window.addEventListener('dragend', notifyDragEnd, true)
 window.addEventListener('drop', notifyDragEnd, true)
