@@ -29,7 +29,7 @@ export function commandFor(input: KeyInput): Command | null {
       case 'KeyE':
         return { type: 'palette', withUrl: false }
       case 'KeyB':
-        return { type: 'toggle-sidebar' }
+        return shift ? { type: 'toggle-clean-view' } : { type: 'toggle-sidebar' }
       case 'Tab':
         return shift ? { type: 'prev-tab' } : { type: 'next-tab' }
       // Как в Chrome: Ctrl+Shift+PageUp/PageDown двигают саму вкладку, без Shift — переключают.

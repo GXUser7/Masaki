@@ -95,6 +95,8 @@ const api: MasakiApi = {
     retry: (id) => ipcRenderer.invoke('dl:retry', id),
     thumb: (id) => ipcRenderer.invoke('dl:thumb', id),
     openFolder: () => ipcRenderer.send('dl:folder'),
+    defaultDir: () => ipcRenderer.invoke('dl:default-dir'),
+    pickFolder: () => ipcRenderer.invoke('dl:pick-folder'),
     cancel: (id) => ipcRenderer.invoke('dl:cancel', id),
     pause: (id) => ipcRenderer.invoke('dl:pause', id),
     resume: (id) => ipcRenderer.invoke('dl:resume', id),
@@ -105,7 +107,18 @@ const api: MasakiApi = {
   site: {
     clearCookies: (wcId, expectedOrigin) => ipcRenderer.invoke('site:clear-cookies', wcId, expectedOrigin),
     clearData: (origin) => ipcRenderer.invoke('site:clear-data', origin),
-    clearCache: () => ipcRenderer.invoke('site:clear-cache')
+    clearCache: () => ipcRenderer.invoke('site:clear-cache'),
+    certError: (wcId) => ipcRenderer.invoke('site:cert-error', wcId),
+    allowCert: (url) => ipcRenderer.invoke('site:allow-cert', url),
+    revokeCert: (url) => ipcRenderer.invoke('site:revoke-cert', url),
+    certAllowed: (url) => ipcRenderer.invoke('site:cert-allowed', url)
+  },
+  print: {
+    printers: () => ipcRenderer.invoke('print:printers'),
+    preview: (wcId, opts) => ipcRenderer.invoke('print:preview', wcId, opts),
+    run: (wcId, opts) => ipcRenderer.invoke('print:run', wcId, opts),
+    system: (wcId) => ipcRenderer.invoke('print:system', wcId),
+    imageInfo: (wcId) => ipcRenderer.invoke('print:image-info', wcId)
   },
   adblock: {
     set: (enabled) => ipcRenderer.invoke('adblock:set', enabled)

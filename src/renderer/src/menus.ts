@@ -86,7 +86,7 @@ export function openPageMenu(p: PageMenuParams): void {
         disabled: !/^(https?|file):/i.test(p.linkURL),
         run: () => window.masaki.openIncognito(p.linkURL)
       },
-      { kind: 'item', icon: 'download', label: 'Сохранить ссылку как…', run: act({ type: 'download', url: p.linkURL }) },
+      { kind: 'item', icon: 'download', label: 'Сохранить ссылку как…', run: act({ type: 'download', url: p.linkURL, saveAs: true }) },
       { kind: 'item', icon: 'link', label: 'Копировать адрес ссылки', run: copy(p.linkURL, 'Адрес ссылки скопирован') }
     )
     if (p.linkText.trim()) e.push({ kind: 'item', icon: 'copy', label: 'Копировать текст ссылки', run: copy(p.linkText.trim(), 'Текст ссылки скопирован') })
@@ -127,7 +127,7 @@ export function openPageMenu(p: PageMenuParams): void {
     if (directHttp) {
       e.push(
         { kind: 'sep' },
-        ...(isAudio ? [{ kind: 'item' as const, icon: 'download' as const, label: 'Сохранить аудио как…', run: act({ type: 'download', url: directSrc }) }] : []),
+        ...(isAudio ? [{ kind: 'item' as const, icon: 'download' as const, label: 'Сохранить аудио как…', run: act({ type: 'download', url: directSrc, saveAs: true }) }] : []),
         { kind: 'item', icon: 'openInNew', label: isVideo ? 'Открыть видео в новой вкладке' : 'Открыть аудио в новой вкладке', run: () => S().newTab(directSrc) },
         { kind: 'item', icon: 'link', label: isVideo ? 'Копировать адрес видео' : 'Копировать адрес аудио', run: copy(directSrc, isVideo ? 'Адрес видео скопирован' : 'Адрес аудио скопирован') }
       )
@@ -137,7 +137,7 @@ export function openPageMenu(p: PageMenuParams): void {
   if (p.mediaType === 'image' && p.srcURL) {
     e.push(
       { kind: 'item', icon: 'image', label: 'Открыть картинку в новой вкладке', run: () => S().newTab(p.srcURL, { background: true }) },
-      { kind: 'item', icon: 'download', label: 'Сохранить картинку', run: act({ type: 'download', url: p.srcURL }) },
+      { kind: 'item', icon: 'download', label: 'Сохранить картинку как…', run: act({ type: 'download', url: p.srcURL, saveAs: true }) },
       // В Chromium RenderFrameHostImpl::CopyImageAt сам вычитает смещение <webview> (TransformRootPointToViewCoordSpace),
       // поэтому для запасного пути передаём сырые координаты окна p.x / p.y — без повторного вычитания ширины панели.
       { kind: 'item', icon: 'copy', label: 'Копировать картинку', run: act({ type: 'copy-image', x: Math.round(p.x), y: Math.round(p.y), srcURL: p.srcURL, frameURL: p.frameURL }) },

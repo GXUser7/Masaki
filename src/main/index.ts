@@ -57,13 +57,32 @@ import { defaultBrowserState, makeDefault, refreshRegistration } from './default
 import { parseTrack, setDiscordEnabled, setDiscordTrack } from './discord'
 import * as profiles from './profiles'
 import * as updater from './updater'
-import { cancelDownload, clearDownloads, downloadThumb, flushDownloads, initDownloads, isDownloadedFile, listDownloads, pauseDownload, removeDownload, resumeDownload, retryDownload, trackDownload } from './downloads'
+import {
+  cancelDownload,
+  clearDownloads,
+  downloadThumb,
+  flushDownloads,
+  getDownloadDir,
+  getSystemDownloadDir,
+  initDownloads,
+  isDownloadedFile,
+  listDownloads,
+  markNextSaveAs,
+  pauseDownload,
+  removeDownload,
+  resumeDownload,
+  retryDownload,
+  setDownloadConfig,
+  trackDownload
+} from './downloads'
+import { registerPrintIpc } from './print'
 import { fileURLToPath, pathToFileURL } from 'url'
 import { commandFor } from '../shared/shortcuts'
 import { siteCookieDomain } from '../shared/site'
 import {
   AI_PORT,
   defaultSettings,
+  type CertErrorInfo,
   type ChromeImportResult,
   type Command,
   type CopiedInfo,
@@ -91,6 +110,39 @@ const historyRemovedFile = new JsonFile<string[]>('history-removed.json')
 const faviconFile = new JsonFile<Record<string, string>>('favicons.json')
 let favicons: Record<string, string> = {}
 const windowFile = new JsonFile<{ bounds: Electron.Rectangle; maximized: boolean }>('window.json')
+
+const allowedCertHosts = new Set<string>()
+const lastCertErrors = new Map<number, CertErrorInfo>()
+
+function certHostKey(raw: string): string | null {
+  try {
+    const u = new URL(raw)
+    if (u.protocol !== 'https:' && u.protocol !== 'wss:') return null
+    return u.host.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+app.on('certificate-error', (event, wc, url, error, certificate, callback) => {
+  const key = certHostKey(url)
+  if (key && allowedCertHosts.has(key)) {
+    event.preventDefault()
+    callback(true)
+    return
+  }
+  if (key && wc && !wc.isDestroyed()) {
+    lastCertErrors.set(wc.id, {
+      url,
+      host: key,
+      error,
+      issuer: certificate?.issuerName || undefined,
+      subject: certificate?.subjectName || undefined,
+      validExpiry: certificate?.validExpiry || undefined
+    })
+  }
+  callback(false)
+})
 
 let win: BrowserWindow | null = null
 if (testHeadless) app.on('browser-window-created', (_event, window) => keepTestWindowHidden(window))
@@ -379,6 +431,7 @@ function mergeSettings(saved: Partial<Settings> | null): Settings {
   return {
     ...defaultSettings,
     ...(saved ?? {}),
+    siteZooms: { ...(saved?.siteZooms ?? {}) },
     clock: { ...defaultSettings.clock, ...(saved?.clock ?? {}) },
     addons: {
       glass: { ...defaultSettings.addons.glass, ...(a?.glass ?? {}) },
@@ -552,13 +605,22 @@ function sendPageMenu(contents: WebContents, p: ContextMenuParams): void {
 }
 
 async function savePage(contents: WebContents): Promise<void> {
-  if (!win) return
-  const title = (contents.getTitle() || 'страница').replace(/[\\/:*?"<>|]+/g, ' ').trim()
-  const { canceled, filePath } = await dialog.showSaveDialog(win, {
-    defaultPath: path.join(app.getPath('downloads'), title + '.html'),
-    filters: [{ name: 'Веб-страница целиком', extensions: ['html'] }]
+  const owner = BrowserWindow.fromWebContents(contents.hostWebContents ?? contents) ?? win
+  if (!owner) return
+  const title = (contents.getTitle() || 'страница').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'страница'
+  const { canceled, filePath } = await dialog.showSaveDialog(owner, {
+    title: 'Сохранить страницу как',
+    defaultPath: path.join(getDownloadDir(), title + '.html'),
+    filters: [
+      { name: 'Веб-страница целиком (*.html)', extensions: ['html', 'htm'] },
+      { name: 'Веб-страница, один файл (*.mhtml)', extensions: ['mhtml'] },
+      { name: 'Только HTML (*.html)', extensions: ['html', 'htm'] }
+    ]
   })
-  if (!canceled && filePath) await contents.savePage(filePath, 'HTMLComplete')
+  if (canceled || !filePath) return
+  const lower = filePath.toLowerCase()
+  const format = lower.endsWith('.mhtml') || lower.endsWith('.mht') ? 'MHTML' : 'HTMLComplete'
+  await contents.savePage(filePath, format)
 }
 
 function runPageAction(contents: WebContents, a: PageAction): void {
@@ -581,6 +643,7 @@ function runPageAction(contents: WebContents, a: PageAction): void {
       )
       break
     case 'download':
+      if (a.saveAs) markNextSaveAs(contents.id, a.url)
       contents.downloadURL(a.url)
       break
     case 'download-video':
@@ -590,7 +653,7 @@ function runPageAction(contents: WebContents, a: PageAction): void {
       void savePage(contents)
       break
     case 'print':
-      contents.print()
+      ;(contents.hostWebContents ?? win?.webContents)?.send('command', { type: 'print' })
       break
     case 'inspect':
       contents.inspectElement(Math.round(a.x), Math.round(a.y))
@@ -709,10 +772,11 @@ async function clipboardImage(): Promise<Electron.NativeImage | null> {
 }
 
 async function saveAsPdf(contents: WebContents): Promise<void> {
-  if (!win) return
-  const title = (contents.getTitle() || 'страница').replace(/[\\/:*?"<>|]+/g, ' ').trim()
-  const { canceled, filePath } = await dialog.showSaveDialog(win, {
-    defaultPath: path.join(app.getPath('downloads'), title + '.pdf'),
+  const owner = BrowserWindow.fromWebContents(contents.hostWebContents ?? contents) ?? win
+  if (!owner) return
+  const title = (contents.getTitle() || 'страница').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'страница'
+  const { canceled, filePath } = await dialog.showSaveDialog(owner, {
+    defaultPath: path.join(getDownloadDir(), title + '.pdf'),
     filters: [{ name: 'PDF', extensions: ['pdf'] }]
   })
   if (canceled || !filePath) return
@@ -1712,6 +1776,7 @@ function applySettings(s: Settings, fromSync = false): void {
   macTrafficLights()
   if (settings.addons.adblock.enabled !== adblockWas) void applyAdblock(settings.addons.adblock.enabled)
   setDiscordEnabled(settings.addons.discord.enabled)
+  setDownloadConfig(settings.downloadDir, settings.downloadAskPath)
   nativeTheme.themeSource = settings.scheme
   settingsFile.write(settings)
   if (fromSync) win?.webContents.send('settings-changed', settings)
@@ -2007,8 +2072,45 @@ function registerIpc(): void {
     if (downloadUi(e)) clearDownloads()
   })
   ipcMain.on('dl:folder', (e) => {
-    if (downloadUi(e)) void shell.openPath(app.getPath('downloads'))
+    if (downloadUi(e)) void shell.openPath(getDownloadDir())
   })
+  ipcMain.handle('dl:default-dir', (e) => (downloadUi(e) ? getSystemDownloadDir() : ''))
+  ipcMain.handle('dl:pick-folder', async (e) => {
+    const owner = targetWin(e.sender)
+    if (!owner) return null
+    const res = await dialog.showOpenDialog(owner, {
+      title: 'Папка для загрузок',
+      defaultPath: getDownloadDir(),
+      properties: ['openDirectory', 'createDirectory']
+    })
+    return res.canceled || !res.filePaths[0] ? null : res.filePaths[0]
+  })
+  ipcMain.handle('site:cert-error', (e, wcId: unknown) => {
+    if (!trustedUi(e.sender) || typeof wcId !== 'number') return null
+    return lastCertErrors.get(wcId) ?? null
+  })
+  ipcMain.handle('site:allow-cert', (e, rawUrl: unknown) => {
+    if (!trustedUi(e.sender) || typeof rawUrl !== 'string') return { ok: false }
+    const key = certHostKey(rawUrl)
+    if (!key) return { ok: false }
+    allowedCertHosts.add(key)
+    return { ok: true }
+  })
+  ipcMain.handle('site:revoke-cert', async (e, rawUrl: unknown) => {
+    if (!trustedUi(e.sender) || typeof rawUrl !== 'string') return { ok: false }
+    const key = certHostKey(rawUrl)
+    if (!key) return { ok: false }
+    allowedCertHosts.delete(key)
+    // Закрываем открытые TLS-соединения, чтобы при обновлении Chromium заново проверил сертификат.
+    await session.fromPartition(PARTITION).closeAllConnections().catch(() => undefined)
+    return { ok: true }
+  })
+  ipcMain.handle('site:cert-allowed', (e, rawUrl: unknown) => {
+    if (!trustedUi(e.sender) || typeof rawUrl !== 'string') return false
+    const key = certHostKey(rawUrl)
+    return key ? allowedCertHosts.has(key) : false
+  })
+  registerPrintIpc({ isUi: trustedUi, parentWin: targetWin, getDownloadDir })
   ipcMain.on('dl:open', (e, p: unknown) => {
     if (completedDownload(e, p)) void shell.openPath(p)
   })
@@ -2628,6 +2730,7 @@ if (!app.requestSingleInstanceLock()) {
       }
     }
     setDiscordEnabled(settings.addons.discord.enabled)
+    setDownloadConfig(settings.downloadDir, settings.downloadAskPath)
     history = (await historyFile.read()) ?? []
     historyRemoved = (await historyRemovedFile.read()) ?? []
     favicons = (await faviconFile.read()) ?? {}

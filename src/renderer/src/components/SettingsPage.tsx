@@ -1641,6 +1641,67 @@ const TabsSection = memo(function TabsSection(): React.JSX.Element {
   )
 })
 
+const DownloadsSettingsSection = memo(function DownloadsSettingsSection(): React.JSX.Element {
+  const downloadDir = useStore((s) => s.settings.downloadDir)
+  const downloadAskPath = useStore((s) => s.settings.downloadAskPath)
+  const [defaultDir, setDefaultDir] = useState('')
+  const set = useStore.getState().setSettings
+
+  useEffect(() => {
+    let alive = true
+    void window.masaki.downloads.defaultDir().then((dir) => {
+      if (alive) setDefaultDir(dir)
+    })
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const pickFolder = async (): Promise<void> => {
+    const dir = await window.masaki.downloads.pickFolder()
+    if (dir) set({ downloadDir: dir })
+  }
+
+  return (
+    <section>
+      <h2>Загрузки</h2>
+      <div className="set-row">
+        <span>
+          Папка для скачивания
+          <small className="set-path">{downloadDir || defaultDir || 'Системная папка «Загрузки»'}</small>
+        </span>
+        <div className="set-acts">
+          <button className="app-btn on" onClick={() => void pickFolder()}>
+            <Icon name="folderOpen" />
+            <span>Выбрать папку…</span>
+          </button>
+          <button className="app-btn" onClick={() => window.masaki.downloads.openFolder()}>
+            <Icon name="openInNew" />
+            <span>Открыть</span>
+          </button>
+          {downloadDir && (
+            <button
+              className="ib"
+              aria-label="Сбросить папку загрузок на стандартную"
+              title="Вернуть системную папку «Загрузки»"
+              onClick={() => set({ downloadDir: '' })}
+            >
+              <Icon name="close" />
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="set-row">
+        <span>
+          Всегда спрашивать, куда сохранять файлы
+          <small>Перед каждой загрузкой откроется выбор папки и имени файла. Пункты «Сохранить как…» спрашивают всегда.</small>
+        </span>
+        <Switch label="Спрашивать, куда сохранять файлы" on={downloadAskPath} onChange={(next) => set({ downloadAskPath: next })} />
+      </div>
+    </section>
+  )
+})
+
 const SearchAiSection = memo(function SearchAiSection(): React.JSX.Element {
   const aiDefault = useStore((s) => s.settings.aiDefault)
   const set = useStore.getState().setSettings
@@ -1950,6 +2011,7 @@ export function SettingsPage(): React.JSX.Element {
         <ClockSection scrollRef={scrollRef} />
         <AppearanceSection />
         <TabsSection />
+        <DownloadsSettingsSection />
         <SearchAiSection />
         <ChromeImportSection tabId={tabId} />
         <ShortcutsSection scrollRef={scrollRef} tabId={tabId} />

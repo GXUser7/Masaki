@@ -1,5 +1,5 @@
 import type { Command } from '../../shared/types'
-import { aiModeUrl, searchUrl } from './lib/url'
+import { aiModeUrl, hostOf, searchUrl } from './lib/url'
 import { tabIdOfWebContents, useStore, wv, type Tab } from './store'
 
 const S = useStore.getState
@@ -62,18 +62,61 @@ export function reloadOrStop(hard = false): void {
   else el.reload()
 }
 
-/** Масштаб вкладки wcId (Ctrl+колесо над страницей) или активной; запоминается в tab.zoom, как у Ctrl+=. */
+/** Ключ сайта для индивидуального масштаба (как в Chrome — по хосту, не переносится на другие сайты). */
+export function zoomHostOf(url: string): string | null {
+  if (/^https?:/i.test(url)) {
+    const h = hostOf(url)
+    return h || null
+  }
+  if (url.startsWith('file:')) return 'file:'
+  return null
+}
+
+/** Сохранённый масштаб сайта (0 — 100%). */
+export function siteZoomFor(url: string, siteZooms?: Record<string, number>): number {
+  const host = zoomHostOf(url)
+  if (!host || !siteZooms) return 0
+  const v = siteZooms[host]
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0
+}
+
+/** Масштаб сайта (Ctrl+колесо, Ctrl+=/-, меню): сохраняется строго по хосту и применяется ко всем вкладкам этого сайта. */
 export function zoom(delta: 1 | -1 | 0, wcId?: number): void {
   const t = webTab(wcId)
   const el = t ? wv(t.id) : null
   if (!t || !el) return
-  const z = delta === 0 ? 0 : Math.min(5, Math.max(-4, t.zoom + delta * 0.5))
+  const z = delta === 0 ? 0 : Math.min(5, Math.max(-4, Math.round((t.zoom + delta * 0.5) * 10) / 10))
+  const host = zoomHostOf(t.url)
+  if (host) {
+    const nextZooms = { ...(S().settings.siteZooms ?? {}) }
+    if (z === 0) delete nextZooms[host]
+    else nextZooms[host] = z
+    S().setSettings({ siteZooms: nextZooms })
+    for (const tab of S().tabs) {
+      if (tab.kind !== 'web' || zoomHostOf(tab.url) !== host) continue
+      const view = wv(tab.id)
+      try {
+        view?.setZoomLevel(z)
+      } catch {
+        // webview ещё не смонтирован — применит в dom-ready
+      }
+      S().updateTab(tab.id, { zoom: z })
+    }
+    return
+  }
   el.setZoomLevel(z)
   S().updateTab(t.id, { zoom: z })
 }
 
 export function printPage(): void {
-  activeWebview()?.print()
+  const t = S().active()
+  const el = activeWebview()
+  if (!t || t.kind !== 'web' || !el) return
+  try {
+    S().openPrint({ wcId: el.getWebContentsId(), title: t.title || hostOf(t.url), url: t.url })
+  } catch {
+    el.print()
+  }
 }
 
 export function toggleDevtools(): void {
@@ -194,6 +237,9 @@ export function handleCommand(c: Command): void {
     case 'toggle-sidebar':
       if (!appMode) s.toggleSidebar()
       break
+    case 'toggle-clean-view':
+      if (!appMode) s.toggleCleanView()
+      break
     case 'back':
       navigateHistory('back', c.wcId)
       break
@@ -236,7 +282,8 @@ export function handleCommand(c: Command): void {
       printPage()
       break
     case 'escape':
-      if (s.glance) useStore.setState({ glance: null })
+      if (s.printTarget) s.closePrint()
+      else if (s.glance) useStore.setState({ glance: null })
       else if (s.snap) useStore.setState({ snap: null })
       else if (s.menu) s.closeMenu()
       else if (s.palette.open) s.closePalette()

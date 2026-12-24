@@ -23,7 +23,7 @@ import { useSiteIcon } from '../lib/iconColor'
 import { useSearchDrop } from '../lib/searchDrop'
 import { openGoogleAccount } from '../lib/googleAccount'
 import { siteCookieDomain } from '../../../shared/site'
-import type { DownloadInfo, ExtAction, ExtensionInfo, TabGroup, UpdateState } from '../../../shared/types'
+import type { CertErrorInfo, DownloadInfo, ExtAction, ExtensionInfo, TabGroup, UpdateState } from '../../../shared/types'
 import { actionFor, actionIcon, badgeColor, pressAction, STORE_URL, togglePin, useExtensions } from '../lib/extensions'
 import { tabIdOfWebContents, useStore, wv, type Tab } from '../store'
 import { Icon } from './Icon'
@@ -76,7 +76,7 @@ function AddressBar({ where }: { where: 'side' | 'cap' }): React.JSX.Element {
   const s = useStore.getState
   const web = t.kind === 'web'
   const site = web && /^https?:/i.test(t.url)
-  const secure = t.url.startsWith('https:')
+  const secure = t.url.startsWith('https:') && !t.certBypassed
 
   const barRef = useRef<HTMLDivElement>(null)
   const [barW, setBarW] = useState(264)
@@ -185,7 +185,13 @@ function AddressBar({ where }: { where: 'side' | 'cap' }): React.JSX.Element {
           <button
             className={'a-lead a-lock' + (secure ? '' : ' insecure')}
             aria-label={secure ? 'Сведения о сайте: соединение защищено' : 'Соединение не защищено — сведения о сайте'}
-            title={secure ? 'Сведения о сайте' : 'Соединение не защищено: сайт использует HTTP · Сведения о сайте'}
+            title={
+              secure
+                ? 'Сведения о сайте'
+                : t.certBypassed
+                  ? 'Сертификат сайта принят вручную (небезопасно) · Сведения о сайте'
+                  : 'Соединение не защищено: сайт использует HTTP · Сведения о сайте'
+            }
             aria-haspopup="dialog"
             onClick={openSiteInfo}
           >
@@ -286,7 +292,7 @@ function ExtensionsMenu({ close }: { close: () => void }): React.JSX.Element {
   const s = useStore.getState
   const web = t.kind === 'web'
   const site = web && /^https?:/i.test(t.url)
-  const secure = t.url.startsWith('https:')
+  const secure = t.url.startsWith('https:') && !t.certBypassed
   const translateUrl = site ? translatePageUrl(t.url) : null
 
   const openSiteInfo = (): void => {
@@ -1779,6 +1785,10 @@ export function Popover(): React.JSX.Element | null {
                 <Icon name="zoomIn" />
               </button>
             </div>
+            <button className="mi" onClick={run(() => s().toggleCleanView())}>
+              <Icon name="fullscreen" /> {useStore.getState().cleanView ? 'Вернуть панель и док' : 'Только сайт'}{' '}
+              <span className="kbd">Ctrl Shift B</span>
+            </button>
             <button className="mi" onClick={run(() => s().openDownloads())}>
               <Icon name="download" /> Загрузки <span className="kbd">Ctrl J</span>
             </button>
@@ -1883,20 +1893,111 @@ export function FindBar(): React.JSX.Element {
 export function ErrorView({ tab }: { tab: Tab }): React.JSX.Element {
   const e = tab.error!
   const offline = e.code === -106
+  const isCert = (e.code <= -200 && e.code > -300) || /ERR_CERT_|ERR_SSL_/i.test(e.desc || '')
+  const [more, setMore] = useState(false)
+  const [cert, setCert] = useState<CertErrorInfo | null>(null)
+  const [allowing, setAllowing] = useState(false)
+  const host = hostOf(e.url)
+
+  useEffect(() => {
+    setMore(false)
+    setCert(null)
+    if (!isCert) return
+    const view = wv(tab.id)
+    if (!view) return
+    let alive = true
+    try {
+      void window.masaki.site.certError(view.getWebContentsId()).then((info) => {
+        if (alive) setCert(info)
+      })
+    } catch {
+      // webview ещё не привязан
+    }
+    return () => {
+      alive = false
+    }
+  }, [tab.id, e.url, e.code, isCert])
+
+  const proceedUnsafe = async (): Promise<void> => {
+    setAllowing(true)
+    try {
+      const r = await window.masaki.site.allowCert(e.url)
+      if (r.ok) {
+        const view = wv(tab.id)
+        useStore.getState().updateTab(tab.id, { error: undefined, loading: true, certBypassed: true })
+        if (view) void view.loadURL(e.url).catch(() => undefined)
+      }
+    } finally {
+      setAllowing(false)
+    }
+  }
+
+  const goSafeBack = (): void => {
+    const view = wv(tab.id)
+    if (view && tab.canBack) view.goBack()
+    else useStore.getState().navigate('masaki://newtab', { raw: true })
+  }
+
   return (
     <div className="err">
       <div className="glass err-card">
         <Grain />
-        <svg viewBox="0 0 200 200" className="err-shape">
+        <svg viewBox="0 0 200 200" className={'err-shape' + (isCert ? ' cert' : '')}>
           <path d={shapes.clover4} />
         </svg>
-        <h2>{offline ? 'Нет подключения к интернету' : 'Не удалось открыть страницу'}</h2>
+        <h2>{offline ? 'Нет подключения к интернету' : isCert ? 'Подключение не защищено' : 'Не удалось открыть страницу'}</h2>
         <p>
-          <b>{hostOf(e.url)}</b> — {e.desc || 'неизвестная ошибка'}
+          {isCert ? (
+            <>
+              Сертификат сайта <b>{host}</b> не прошёл проверку ({e.desc || cert?.error || 'ошибка шифрования'}).
+              Злоумышленники могут попытаться перехватить данные.
+            </>
+          ) : (
+            <>
+              <b>{host}</b> — {e.desc || 'неизвестная ошибка'}
+            </>
+          )}
         </p>
-        <button className="tonal" onClick={() => reloadOrStop()}>
-          <Icon name="reload" /> Повторить
-        </button>
+        <div className="err-acts">
+          {isCert ? (
+            <>
+              <button className="tonal" onClick={goSafeBack}>
+                <Icon name="back" /> Вернуться в безопасность
+              </button>
+              <button className="err-sec" aria-expanded={more} onClick={() => setMore((v) => !v)}>
+                Дополнительно
+              </button>
+            </>
+          ) : (
+            <button className="tonal" onClick={() => reloadOrStop()}>
+              <Icon name="reload" /> Повторить
+            </button>
+          )}
+        </div>
+        {isCert && more && (
+          <div className="err-details">
+            <div className="err-meta">
+              <span>Код: {cert?.error || e.desc || `ERR ${e.code}`}</span>
+              {cert?.subject && <span>Кому выдан: {cert.subject}</span>}
+              {cert?.issuer && <span>Кем выдан: {cert.issuer}</span>}
+              {cert?.validExpiry && (
+                <span>Действует до: {new Date(cert.validExpiry * 1000).toLocaleDateString('ru-RU')}</span>
+              )}
+            </div>
+            <p className="err-warn-note">
+              Исключение действует до закрытия Masaki. В адресной строке останется предупреждение, его можно отозвать в «Сведениях о сайте».
+            </p>
+            <div className="err-detail-acts">
+              <button className="err-unsafe" disabled={allowing} onClick={() => void proceedUnsafe()}>
+                <Icon name="shieldAlert" />
+                {allowing ? 'Открываю…' : `Перейти на сайт ${host} (небезопасно)`}
+              </button>
+              <button className="err-sec" onClick={() => reloadOrStop()}>
+                <Icon name="reload" /> Повторить
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   )

@@ -63,9 +63,16 @@ export function SiteInfoSheet(): React.JSX.Element | null {
   if (!open || !t || t.kind !== 'web' || !/^https?:/i.test(t.url)) return null
   const origin = new URL(t.url).origin
   const host = hostOf(t.url)
-  const https = t.url.startsWith('https:')
+  const https = t.url.startsWith('https:') && !t.certBypassed
   const site = siteCookieDomain(t.url)
   const close = (): void => useStore.setState({ siteInfo: null })
+
+  const revokeCert = async (): Promise<void> => {
+    await window.masaki.site.revokeCert(t.url)
+    useStore.getState().updateTab(t.id, { certBypassed: false })
+    close()
+    wv(t.id)?.reloadIgnoringCache()
+  }
 
   const clearCookies = async (): Promise<void> => {
     const view = wv(t.id)
@@ -85,10 +92,21 @@ export function SiteInfoSheet(): React.JSX.Element | null {
           <span className="si-host">{host}</span>
         </div>
         <div className={'si-status' + (https ? '' : ' insecure')}>
-          <b className={'si-security' + (https ? '' : ' insecure')}>{https ? 'Соединение защищено' : 'Соединение не защищено'}</b>
+          <b className={'si-security' + (https ? '' : ' insecure')}>
+            {https ? 'Соединение защищено' : t.certBypassed ? 'Сертификат принят вручную' : 'Соединение не защищено'}
+          </b>
           <p className="si-note">
-            {https ? 'Данные между Masaki и сайтом шифруются.' : 'Без шифрования: не вводите пароли на этом сайте.'}
+            {https
+              ? 'Данные между Masaki и сайтом шифруются.'
+              : t.certBypassed
+                ? 'Вы разрешили открыть этот сайт с недействительным сертификатом в текущей сессии.'
+                : 'Без шифрования: не вводите пароли на этом сайте.'}
           </p>
+          {t.certBypassed && (
+            <button className="si-revoke" onClick={() => void revokeCert()}>
+              Отозвать исключение
+            </button>
+          )}
         </div>
         <div className="si-acts">
           <button className="mi" onClick={() => (close(), useStore.getState().navigate(t.url, { raw: true, target: 'new' }))}>

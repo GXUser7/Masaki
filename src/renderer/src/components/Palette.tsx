@@ -120,6 +120,12 @@ function commands(): PaletteCommand[] {
       hidden: !s.split && (!other || !web)
     },
     { title: s.settings.sidebarCollapsed ? 'Показать боковую панель' : 'Свернуть боковую панель', sub: 'Ctrl+B', icon: 'sidebar', run: () => S().toggleSidebar() },
+    {
+      title: s.cleanView ? 'Вернуть панель и док' : 'Только сайт (скрыть панель и док)',
+      sub: 'Ctrl+Shift+B',
+      icon: 'fullscreen',
+      run: () => S().toggleCleanView()
+    },
     { title: 'Тёмная тема', sub: 'Оформление', icon: 'sparkle', run: () => S().setSettings({ scheme: 'dark' }), hidden: s.settings.scheme === 'dark' },
     { title: 'Светлая тема', sub: 'Оформление', icon: 'sparkle', run: () => S().setSettings({ scheme: 'light' }), hidden: s.settings.scheme === 'light' },
     { title: 'Тема как в Windows', sub: 'Оформление', icon: 'sparkle', run: () => S().setSettings({ scheme: 'system' }), hidden: s.settings.scheme === 'system' },

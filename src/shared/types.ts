@@ -256,7 +256,7 @@ export type PageAction =
   | { type: 'replace'; word: string }
   | { type: 'add-word'; word: string }
   | { type: 'copy-image'; x: number; y: number; srcURL?: string; frameURL?: string }
-  | { type: 'download'; url: string }
+  | { type: 'download'; url: string; saveAs?: boolean }
   | { type: 'download-video'; video: PageVideoHint }
   | { type: 'save-page' }
   | { type: 'print' }
@@ -377,6 +377,12 @@ export interface Settings {
   sleepAfter: number
   /** Порт отладки Chromium для ИИ-агентов (Claude Code через chrome-devtools-mcp). Своё у устройства, работает с перезапуска. */
   aiControl: boolean
+  /** Своя папка для скачивания файлов (пусто — системная папка «Загрузки»). Своё у устройства. */
+  downloadDir: string
+  /** Всегда спрашивать, куда сохранить файл, перед каждой загрузкой. */
+  downloadAskPath: boolean
+  /** Индивидуальный масштаб по хосту сайта (ключ — hostOf(url), значение — zoomLevel Chromium; 0 не хранится). */
+  siteZooms: Record<string, number>
 }
 
 export const defaultSettings: Settings = {
@@ -393,6 +399,9 @@ export const defaultSettings: Settings = {
   archiveAfter: 0,
   sleepAfter: 15,
   aiControl: false,
+  downloadDir: '',
+  downloadAskPath: false,
+  siteZooms: {},
   clock: { style: 'flex', color: 'auto', size: 'dynamic', rounded: true, thickness: 45 },
   shortcuts: [
     { title: 'YouTube', url: 'https://www.youtube.com/' },
@@ -686,6 +695,46 @@ export type Command =
   | { type: 'incognito' }
   /** Настоящий звук во вкладке по сигналу Chromium audio-state-changed (без немых промо-видео). */
   | { type: 'tab-audio'; wcId: number; audible: boolean }
+  /** Чистый экран: скрыть и боковую панель, и док, убрать скруглённые углы — только сайт (Ctrl+Shift+B). */
+  | { type: 'toggle-clean-view' }
+
+export interface CertErrorInfo {
+  url: string
+  host: string
+  error: string
+  issuer?: string
+  subject?: string
+  validExpiry?: number
+}
+
+export interface PrinterInfo {
+  name: string
+  displayName: string
+  isDefault: boolean
+  status: number
+}
+
+export type PrintPaperSize = 'A4' | 'A5' | 'A3' | 'Letter' | 'Legal'
+export type PrintMarginsMode = 'default' | 'minimum' | 'none' | 'custom'
+
+export interface PrintOptions {
+  /** Пусто или '__pdf__' — сохранить как PDF. */
+  deviceName: string
+  landscape: boolean
+  paperSize: PrintPaperSize
+  margins: PrintMarginsMode
+  /** Свои поля в мм (используются при margins === 'custom'). */
+  marginMm?: { top: number; bottom: number; left: number; right: number }
+  /** Масштаб в процентах (10..200). */
+  scale: number
+  /** Пусто — все страницы; иначе диапазон вида «1-3, 5». */
+  pageRanges: string
+  color: boolean
+  printBackground: boolean
+  headersFooters: boolean
+  copies: number
+  duplex: 'simplex' | 'longEdge' | 'shortEdge'
+}
 
 export interface WindowState {
   maximized: boolean
@@ -820,6 +869,10 @@ export interface MasakiApi {
     thumb(id: string): Promise<string | null>
     /** Открыть папку загрузок в проводнике. */
     openFolder(): void
+    /** Системная папка «Загрузки» по умолчанию (для подсказки в настройках). */
+    defaultDir(): Promise<string>
+    /** Выбрать свою папку для скачивания файлов. */
+    pickFolder(): Promise<string | null>
     cancel(id: string): Promise<boolean>
     pause(id: string): Promise<boolean>
     resume(id: string): Promise<boolean>
@@ -828,12 +881,24 @@ export interface MasakiApi {
     /** Начать перетаскивание скачанного файла из списка загрузок в проводник или сайт. */
     drag(path: string): void
   }
-  /** Данные сайтов: очистить для одного адреса или кэш целиком (команды палитры). */
+  /** Данные сайтов: очистить для одного адреса или кэш целиком (команды палитры), плюс исключения SSL-сертификатов. */
   site: {
     /** Только куки сайта открытой вкладки и его поддоменов; хранилища и кэш остаются. */
     clearCookies(wcId: number, expectedOrigin: string): Promise<{ ok: boolean; site?: string; reloaded?: boolean; error?: string }>
     clearData(origin: string): Promise<void>
     clearCache(): Promise<void>
+    certError(wcId: number): Promise<CertErrorInfo | null>
+    allowCert(url: string): Promise<{ ok: boolean }>
+    revokeCert(url: string): Promise<{ ok: boolean }>
+    certAllowed(url: string): Promise<boolean>
+  }
+  /** Стилизованная печать Masaki с живым предпросмотром и настройкой масштаба. */
+  print: {
+    printers(): Promise<PrinterInfo[]>
+    preview(wcId: number, opts: PrintOptions): Promise<{ ok: boolean; pdf?: Uint8Array; pages?: number; error?: string }>
+    run(wcId: number, opts: PrintOptions): Promise<{ ok: boolean; savedPath?: string; canceled?: boolean; error?: string }>
+    system(wcId: number): Promise<void>
+    imageInfo(wcId: number): Promise<{ isImage: boolean; width: number; height: number } | null>
   }
   adblock: {
     /** Включить или выключить блокировку; при первом включении скачиваются фильтры. */

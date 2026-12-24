@@ -59,6 +59,10 @@ export interface Tab {
   audible: boolean
   muted: boolean
   zoom: number
+  /** Из какой вкладки открыли эту (для возврата на исходную при закрытии вкладки-скачки или быстрой ссылки). */
+  openerId?: string
+  /** Пользователь вручную разрешил невалидный сертификат для этого хоста — адресная строка покажет предупреждение. */
+  certBypassed?: boolean
   error?: { code: number; desc: string; url: string }
   /** Аддон «Прозрачные сайты»: исходный цвет фона сайта «r,g,b», если прозрачность включена. */
   glassBg?: string
@@ -220,6 +224,10 @@ interface Store {
   palette: PaletteState
   find: FindState
   htmlFullscreen: boolean
+  /** Режим «Только сайт» (Ctrl+Shift+B): скрыты и боковая панель, и док, убраны скругления углов. */
+  cleanView: boolean
+  /** Стилизованное окно печати Masaki: открыто для активной веб-вкладки. */
+  printTarget: { wcId: number; title: string; url: string } | null
   history: HistoryEntry[]
   downloads: DownloadInfo[]
   liveDownloads: DownloadInfo[]
@@ -300,6 +308,9 @@ interface Store {
   openPalette(withUrl: boolean, target?: 'current' | 'new', typed?: string, ai?: boolean, image?: string): void
   closePalette(): void
   toggleSidebar(): void
+  toggleCleanView(): void
+  openPrint(target: { wcId: number; title: string; url: string }): void
+  closePrint(): void
   setAi(on: boolean): void
   openSettings(): void
   openAddons(): void
@@ -367,6 +378,8 @@ export const useStore = create<Store>((set, get) => ({
   palette: { open: false, anchor: 'side', text: '', select: false, target: 'current', mode: 'all' },
   find: { open: false, text: '', active: 0, matches: 0, focusTick: 0 },
   htmlFullscreen: false,
+  cleanView: false,
+  printTarget: null,
   history: [],
   downloads: [],
   liveDownloads: [],
@@ -445,6 +458,12 @@ export const useStore = create<Store>((set, get) => ({
     set((s) => {
       const at = s.tabs.findIndex((t) => t.id === s.activeId)
       const from = s.tabs[at]
+      // Запоминаем родительскую вкладку: если новая (например, мгновенная скачка) закроется, вернёмся ровно назад.
+      if (from && url !== NEWTAB_URL) tab.openerId = from.id
+      if (tab.kind === 'web') {
+        const host = /^https?:/i.test(url) ? hostOf(url) : url.startsWith('file:') ? 'file:' : ''
+        if (host && typeof s.settings.siteZooms?.[host] === 'number') tab.zoom = s.settings.siteZooms[host]
+      }
       // Как в Chrome: ссылка из вкладки в группе попадает в ту же группу; пустая новая вкладка — нет,
       // она встаёт сразу после группы, чтобы не разрывать её.
       if (from?.group && url !== NEWTAB_URL) tab.group = from.group
@@ -475,7 +494,9 @@ export const useStore = create<Store>((set, get) => ({
     if (!tabs.length) tabs = [blankTab()]
     // Закрыли вкладку из пары «рядом» — вторая встаёт на весь экран.
     const partner = s.split && (s.split.a === target ? s.split.b : s.split.b === target ? s.split.a : null)
-    const activeId = s.activeId === target ? (partner ?? tabs[Math.min(i, tabs.length - 1)].id) : s.activeId
+    // Если вкладку открыли из другой (например, окно скачивания или ссылка) и сразу закрыли — возвращаемся к родителю.
+    const opener = tab.openerId && tabs.some((t) => t.id === tab.openerId) ? tab.openerId : null
+    const activeId = s.activeId === target ? (partner ?? opener ?? tabs[Math.min(i, tabs.length - 1)].id) : s.activeId
     set({ ...retainedTabState(s, tabs), activeId, closed })
   },
 
@@ -507,7 +528,11 @@ export const useStore = create<Store>((set, get) => ({
       preview: null,
       capsuleSmall: false,
       groups,
-      tabs: s.tabs.map((t) => (t.id === prev || t.id === id ? { ...t, lastActive: now } : t)),
+      tabs: s.tabs.map((t) => {
+        if (t.id === prev && prev !== id) return { ...t, lastActive: now, openerId: undefined }
+        if (t.id === id) return { ...t, lastActive: now }
+        return t
+      }),
       ...(tab?.kind === 'downloads' ? { downloadDone: false } : {})
     })
     const f = get().find
@@ -576,7 +601,31 @@ export const useStore = create<Store>((set, get) => ({
   toggleSidebar() {
     // Запоминаем, где была страница, — App доиграет переход сдвигом (FLIP), без пересчёта вёрстки.
     stageBefore = document.querySelector('.stage')?.getBoundingClientRect() ?? null
+    if (get().cleanView) {
+      set({ cleanView: false })
+      return
+    }
     get().setSettings({ sidebarCollapsed: !get().settings.sidebarCollapsed })
+  },
+
+  toggleCleanView() {
+    stageBefore = document.querySelector('.stage')?.getBoundingClientRect() ?? null
+    set((s) => ({
+      cleanView: !s.cleanView,
+      popover: null,
+      menu: null,
+      preview: null,
+      snap: null,
+      siteInfo: null
+    }))
+  },
+
+  openPrint(target) {
+    set({ printTarget: target, popover: null, menu: null, siteInfo: null })
+  },
+
+  closePrint() {
+    set({ printTarget: null })
   },
 
   setAi(on) {

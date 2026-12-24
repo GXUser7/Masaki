@@ -5,14 +5,14 @@
 //   3) перехваченный сетью поток (.m3u8 / .mpd / .mp4), сопоставленный с poster/вкладкой.
 // Загрузка живёт в общем списке загрузок Masaki (кольцо прогресса, отмена, история, «открыть»).
 
-import { app, type WebContents, type WebFrameMain } from 'electron'
+import type { WebContents, WebFrameMain } from 'electron'
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import type { CopiedInfo, PageVideoHint } from '../shared/types'
-import { startCustomDownload, uniqueDownloadPath, type CustomDownloadHandle } from './downloads'
+import { getDownloadDir, startCustomDownload, uniqueDownloadPath, type CustomDownloadHandle } from './downloads'
 import { buildRefererCandidates, fetchWithSession, type SessionFetchResponse } from './sessionFetch'
 import { ensureYtDlp, generalRelayFor, siteCookieFile, ytdlpDir } from './ytdlp'
 
@@ -337,7 +337,7 @@ async function downloadViaYtDlp(
   const ses = contents.session
   const proxy = loopback ? null : await generalRelayFor(ses)
   const cookies = loopback ? null : await siteCookieFile(ses, [targetUrl, referer])
-  const stageDir = path.join(app.getPath('downloads'), `.masaki-video-${crypto.randomBytes(6).toString('hex')}`)
+  const stageDir = path.join(getDownloadDir(), `.masaki-video-${crypto.randomBytes(6).toString('hex')}`)
   fs.mkdirSync(stageDir, { recursive: true })
 
   const ffmpeg = hasFfmpeg()

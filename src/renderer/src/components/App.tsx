@@ -24,6 +24,7 @@ import { AuthSheet, DeviceSheet, DisplaySheet } from './Devices'
 import { openInputMenu, openPageMenu } from '../menus'
 import { NewTab } from './NewTab'
 import { Palette } from './Palette'
+import { PrintModal } from './PrintModal'
 import { SettingsPage } from './SettingsPage'
 import { WebView } from './WebView'
 import { Glance, MorphKeyframes, SnapPicker, SplitDivider, SwipeArrow, TabPreview } from './Extras'
@@ -82,6 +83,8 @@ export function App(): React.JSX.Element {
   const paletteAnchor = useStore((s) => s.palette.anchor)
   const findOpen = useStore((s) => s.find.open)
   const htmlFullscreen = useStore((s) => s.htmlFullscreen)
+  const cleanView = useStore((s) => s.cleanView)
+  const printTarget = useStore((s) => s.printTarget)
   const maximized = useStore((s) => s.winMaximized)
   const split = useStore((s) => s.split)
   // Страница меняет высоту вместе с началом перетекания дока, а не после него (так просил пользователь).
@@ -257,7 +260,7 @@ export function App(): React.JSX.Element {
       easing: 'cubic-bezier(0.38, 1.21, 0.22, 1)'
     })
     anim.onfinish = anim.oncancel = () => app.classList.remove('animating')
-  }, [settings.sidebarCollapsed])
+  }, [settings.sidebarCollapsed, cleanView])
 
   // Аддон «Прозрачные сайты»: включили, выключили или сменили силу — применяем ко всем вкладкам.
   // В режиме «как у панели» шапки сайтов красятся цветом панели — он меняется вместе с темой.
@@ -324,12 +327,25 @@ export function App(): React.JSX.Element {
     active.kind === 'newtab' ? 'on-ntp' : '',
     paletteOpen ? 'pal-open pal-src-' + paletteAnchor : '',
     window.masaki.incognito ? 'incognito' : '',
-    htmlFullscreen ? 'htmlfs' : ''
+    htmlFullscreen ? 'htmlfs' : '',
+    cleanView ? 'clean-view' : ''
   ].join(' ')
 
   // Две вкладки рядом показываются, только когда активна одна из них.
   const sp = split && (split.a === active.id || split.b === active.id) ? split : null
   const clearYouCloud = yc || !!(sp && tabs.some((t) => (t.id === sp.a || t.id === sp.b) && youcloudTransparent(t.url)))
+  // YouCloud в прозрачном режиме подчиняется тем же настройкам стекла и прозрачности, что указал пользователь.
+  const ycMatch = clearYouCloud && settings.addons.glass.match
+  const ycCustom = clearYouCloud && !settings.addons.glass.match
+  const siteGlassy = active.kind === 'web' && !!active.glassBg && !clearYouCloud
+  const siteMatch = active.kind === 'web' && matchesPanel(active.glassBg, dark) && !clearYouCloud
+  const cardGlassy = siteGlassy || clearYouCloud
+  const cardMatch = siteMatch || ycMatch
+  const cardStyle: React.CSSProperties | undefined = ycCustom
+    ? ({ '--page-bg': `color-mix(in srgb, var(--wall) ${100 - settings.addons.glass.opacity}%, transparent)` } as React.CSSProperties)
+    : siteGlassy && !siteMatch
+      ? ({ '--page-bg': `rgba(${active.glassBg}, ${(100 - settings.addons.glass.opacity) / 100})` } as React.CSSProperties)
+      : undefined
   const pane = (id: string): 'a' | 'b' | undefined => (sp ? (sp.a === id ? 'a' : sp.b === id ? 'b' : undefined) : undefined)
   // Новая вкладка с картинкой фона: картинка чёткая, как экран блокировки Pixel, а не серое пятно.
   const photo = active.kind === 'newtab' && settings.background !== 'shapes' && wallpaper
@@ -351,19 +367,14 @@ export function App(): React.JSX.Element {
             className={
               'card' +
               (active.kind === 'web' ? ' page' : ' glass') +
-              (active.kind === 'web' && active.glassBg && !clearYouCloud ? ' glassy' : '') +
-              (active.kind === 'web' && matchesPanel(active.glassBg, dark) && !clearYouCloud ? ' match' : '') +
-              (clearYouCloud ? ' yc-clear' : '') +
+              (cardGlassy ? ' glassy' : '') +
+              (cardMatch ? ' match' : '') +
               (photo ? ' photo' : '') +
               (sp ? ' split' : '')
             }
-            style={
-              active.kind === 'web' && active.glassBg && !matchesPanel(active.glassBg, dark)
-                ? ({ '--page-bg': `rgba(${active.glassBg}, ${(100 - settings.addons.glass.opacity) / 100})` } as React.CSSProperties)
-                : undefined
-            }
+            style={cardStyle}
           >
-            {active.kind === 'web' && matchesPanel(active.glassBg, dark) && !clearYouCloud && <Grain />}
+            {cardMatch && <Grain />}
             {webTabs.map((t) => (
               <WebView key={t.id} tab={t} active={t.id === active.id} pane={pane(t.id)} ratio={sp?.ratio ?? 0.5} />
             ))}
@@ -397,6 +408,7 @@ export function App(): React.JSX.Element {
       {!appMode && <SnapPicker />}
       <AutofillMenu />
       {!appMode && <Popover />}
+      {printTarget && <PrintModal target={printTarget} />}
       <ContextMenu />
     </div>
   )

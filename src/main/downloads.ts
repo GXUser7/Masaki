@@ -24,6 +24,50 @@ const customItems = new Map<string, { cancel(): void }>()
 const sourceTabs = new Map<string, number>()
 let saveTimer: NodeJS.Timeout | undefined
 let dirty = false
+let customDownloadDir = ''
+let askDownloadPath = false
+const pendingSaveAs: { wcId?: number; url?: string; at: number }[] = []
+
+export function setDownloadConfig(dir: string, askPath: boolean): void {
+  customDownloadDir = typeof dir === 'string' ? dir.trim() : ''
+  askDownloadPath = !!askPath
+}
+
+export function getSystemDownloadDir(): string {
+  return app.getPath('downloads')
+}
+
+export function getDownloadDir(): string {
+  if (process.env.MASAKI_DOWNLOADS) return process.env.MASAKI_DOWNLOADS
+  if (customDownloadDir) {
+    try {
+      if (fs.existsSync(customDownloadDir) && fs.statSync(customDownloadDir).isDirectory()) {
+        return customDownloadDir
+      }
+    } catch {
+      // если путь недоступен (например, отмонтированный диск) — тихо падаем на системную папку
+    }
+  }
+  return app.getPath('downloads')
+}
+
+/** Пометить ближайшую загрузку (из «Сохранить как…») для обязательного показа системного диалога. */
+export function markNextSaveAs(wcId?: number, url?: string): void {
+  const now = Date.now()
+  while (pendingSaveAs.length && now - pendingSaveAs[0].at > 15_000) pendingSaveAs.shift()
+  pendingSaveAs.push({ wcId, url, at: now })
+}
+
+function consumeSaveAs(wcId?: number, url?: string): boolean {
+  const now = Date.now()
+  for (let i = pendingSaveAs.length - 1; i >= 0; i--) {
+    if (now - pendingSaveAs[i].at > 15_000) pendingSaveAs.splice(i, 1)
+  }
+  const idx = pendingSaveAs.findIndex((p) => (url && p.url === url) || (wcId != null && p.wcId === wcId))
+  if (idx < 0) return false
+  pendingSaveAs.splice(idx, 1)
+  return true
+}
 
 export function tabHasDownload(wcId: number): boolean {
   return [...sourceTabs.values()].includes(wcId)
@@ -115,28 +159,43 @@ function hostOf(url: string): string | undefined {
 
 export function trackDownload(item: DownloadItem, wc: WebContents | undefined): void {
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  const target = uniquePath(app.getPath('downloads'), item.getFilename())
-  item.setSavePath(target)
+  const dir = getDownloadDir()
+  const rawName = item.getFilename() || 'download'
+  const target = uniquePath(dir, rawName)
+  const saveAs = askDownloadPath || consumeSaveAs(wc?.id, item.getURL())
+  if (saveAs) {
+    // Без setSavePath Chromium сам открывает системный диалог «Сохранить как…» с выбором папки, имени и формата.
+    item.setSaveDialogOptions({
+      title: 'Сохранить как',
+      defaultPath: target
+    })
+  } else {
+    item.setSavePath(target)
+  }
   if (wc && !wc.isDestroyed()) sourceTabs.set(id, wc.id)
   const page = wc && !wc.isDestroyed() ? hostOf(wc.getURL()) : undefined
   let endedAt: number | undefined
-  const info = (state = item.getState()): DownloadInfo => ({
-    id,
-    filename: path.basename(item.getSavePath() || target),
-    url: item.getURL(),
-    path: item.getSavePath() || target,
-    state,
-    canCancel: items.has(id),
-    paused: items.has(id) && item.isPaused(),
-    canResume: items.has(id) && (item.isPaused() || (state === 'interrupted' && item.canResume())),
-    received: item.getReceivedBytes(),
-    total: item.getTotalBytes(),
-    startedAt: item.getStartTime() * 1000,
-    endedAt,
-    page,
-    mime: item.getMimeType() || undefined,
-    exists: state === 'completed' ? true : undefined
-  })
+  let announced = !saveAs
+  const info = (state = item.getState()): DownloadInfo => {
+    const chosen = item.getSavePath()
+    return {
+      id,
+      filename: path.basename(chosen || target),
+      url: item.getURL(),
+      path: chosen || target,
+      state,
+      canCancel: items.has(id),
+      paused: items.has(id) && item.isPaused(),
+      canResume: items.has(id) && (item.isPaused() || (state === 'interrupted' && item.canResume())),
+      received: item.getReceivedBytes(),
+      total: item.getTotalBytes(),
+      startedAt: item.getStartTime() * 1000,
+      endedAt,
+      page,
+      mime: item.getMimeType() || undefined,
+      exists: state === 'completed' ? true : undefined
+    }
+  }
   items.set(id, { item, info })
   const initial = info()
   let lastSentAt = Date.now()
@@ -144,8 +203,19 @@ export function trackDownload(item: DownloadItem, wc: WebContents | undefined): 
   let lastState = initial.state
   let lastPaused = !!initial.paused
   let lastCanResume = !!initial.canResume
-  put(initial, 'lifecycle')
+  if (announced) put(initial, 'lifecycle')
   item.on('updated', (_ev, state) => {
+    if (!announced) {
+      if (!item.getSavePath()) return
+      announced = true
+      put(info(state), 'lifecycle')
+      lastSentAt = Date.now()
+      lastReceived = item.getReceivedBytes()
+      lastState = state
+      lastPaused = item.isPaused()
+      lastCanResume = lastPaused || (state === 'interrupted' && item.canResume())
+      return
+    }
     const received = item.getReceivedBytes()
     const paused = item.isPaused()
     const canResume = paused || (state === 'interrupted' && item.canResume())
@@ -163,6 +233,9 @@ export function trackDownload(item: DownloadItem, wc: WebContents | undefined): 
     items.delete(id)
     sourceTabs.delete(id)
     endedAt = Date.now()
+    // Пользователь нажал «Отмена» в системном диалоге «Сохранить как…» — пустую запись в историю не пишем.
+    if (!announced && state === 'cancelled' && !item.getSavePath()) return
+    announced = true
     put(info(state), 'now')
     if (state === 'completed') completed(item.getSavePath() || target)
   })
@@ -172,7 +245,7 @@ const pathKey = (p: string): string => (process.platform === 'win32' ? p.toLower
 
 /** Вся история, свежие сверху; у завершённых — лежит ли файл на месте сейчас. */
 export async function listDownloads(): Promise<DownloadInfo[]> {
-  const dlDir = app.getPath('downloads')
+  const dlDir = getDownloadDir()
   const resolvedDir = pathKey(path.resolve(dlDir))
   const names = await fs.promises.readdir(dlDir).catch(() => null)
   const dirSet = names ? new Set(names.map((n) => pathKey(n))) : null
@@ -218,7 +291,7 @@ export function isDownloadedFile(p: string): boolean {
 }
 
 export function uniqueDownloadPath(name: string): string {
-  return uniquePath(app.getPath('downloads'), name)
+  return uniquePath(getDownloadDir(), name)
 }
 
 export interface CustomDownloadHandle {
@@ -244,7 +317,7 @@ export function startCustomDownload(opts: {
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   const startedAt = Date.now()
   let filename = opts.filename
-  let filePath = uniquePath(app.getPath('downloads'), filename)
+  let filePath = uniquePath(getDownloadDir(), filename)
   let received = 0
   let total = 0
   let mime = opts.mime

@@ -2,6 +2,7 @@ import { createElement, Fragment, useEffect, useRef, useState, type CSSPropertie
 import type { AutofillRequest } from '../../../shared/types'
 import { finishSwipe } from './Extras'
 import { pickAutofill } from './PasswordUi'
+import { siteZoomFor } from '../actions'
 import { hostOf } from '../lib/url'
 import { captureThumb, markReady, registerWebview, unregisterWebview, useStore, type Tab } from '../store'
 import { syncGlass } from '../lib/glass'
@@ -71,12 +72,17 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
           syncNav()
           if (store().activeId === id) window.masaki.extensions.activeTab(el.getWebContentsId())
           const t = store().tabs.find((x) => x.id === id)
-          if (t?.zoom) el.setZoomLevel(t.zoom)
+          const curUrl = el.getURL()
+          // Масштаб — строго для текущего хоста (при переходе на другой сайт сбрасывается на его собственный).
+          const targetZoom = siteZoomFor(curUrl, store().settings.siteZooms)
+          el.setZoomLevel(targetZoom)
+          if (t?.zoom !== targetZoom) up({ zoom: targetZoom })
           if (t?.muted) el.setAudioMuted(true)
+          void window.masaki.site.certAllowed(curUrl).then((bypassed) => up({ certBypassed: bypassed }))
           // Новая страница — новый документ: прозрачность ставим заново.
           up({ glassBg: undefined })
           void syncGlass(id)
-          if (isYouCloud(el.getURL())) sendYouCloudTheme(id)
+          if (isYouCloud(curUrl)) sendYouCloudTheme(id)
         }
       ],
       [
@@ -173,12 +179,27 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
           paintHostGlass(glassRef.current, null)
           const prev = store().tabs.find((x) => x.id === id)
           const sameHost = prev && hostOf(prev.url) === hostOf(e.url)
+          const targetZoom = siteZoomFor(e.url, store().settings.siteZooms)
+          try {
+            el.setZoomLevel(targetZoom)
+          } catch {
+            // применится в dom-ready
+          }
           // Новый документ — прежний плеер страницы и звук ушли вместе с ним.
-          up({ url: e.url, favicon: sameHost ? prev?.favicon : undefined, media: undefined, audible: false, pausedByUs: false })
+          up({ url: e.url, zoom: targetZoom, favicon: sameHost ? prev?.favicon : undefined, media: undefined, audible: false, pausedByUs: false })
+          void window.masaki.site.certAllowed(e.url).then((bypassed) => up({ certBypassed: bypassed }))
           syncNav()
           store().addHistory(e.url, el.getTitle())
           // После входа или выхода из Google обновляем аватар в панели.
           if (/(^|\.)google\.com$/.test(new URL(e.url).hostname)) store().loadAccounts()
+        }
+      ],
+      [
+        // Если сайт сам закрыл всплывшую вкладку (например, окно скачивания через window.close()),
+        // аккуратно закрываем её с возвратом на родительскую вкладку по openerId.
+        'close',
+        () => {
+          if (!window.masaki.appUrl) store().closeTab(id, false)
         }
       ],
       [

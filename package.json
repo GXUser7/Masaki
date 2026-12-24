@@ -55,6 +55,7 @@
     "electron-builder": "^26.15.3",
     "electron-updater": "^6.8.9",
     "electron-vite": "^5.0.0",
+    "pdfjs-dist": "^6.5.438",
     "playwright": "^1.64.0",
     "pngjs": "5.0.0",
     "qrcode": "^1.5.4",
