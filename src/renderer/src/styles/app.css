@@ -2044,6 +2044,7 @@ input {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  contain: layout style;
 }
 .settings h2 {
   margin: 0;
@@ -2258,9 +2259,26 @@ input {
   padding: 6px 6px 6px 14px;
   border-radius: 16px;
   background: var(--hov);
+  contain: layout style;
   transition:
     translate 0.45s var(--spring),
-    box-shadow 0.3s;
+    box-shadow 0.3s,
+    opacity 0.16s ease-out,
+    transform 0.2s var(--spring);
+}
+.sc-vlist {
+  position: relative;
+}
+.sc-vlist > .sc-item {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 52px;
+  box-sizing: border-box;
+}
+.sc-vlist.rd-on > .sc-item {
+  animation: none;
+  transition: transform 0.45s var(--spring);
 }
 .sc-list {
   position: relative;
@@ -2288,6 +2306,11 @@ input {
   min-width: 0;
   display: flex;
   flex-direction: column;
+}
+.sc-item-t b {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .sc-item-t small {
   color: var(--on-sv);
@@ -7101,7 +7124,8 @@ svg[data-stroke='1'] {
   .dlp-day {
     transition: none;
   }
-  .dlp-row {
+  .dlp-row,
+  .sc-item {
     transition-property: background-color, border-radius, translate, box-shadow;
   }
 }

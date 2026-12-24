@@ -24,6 +24,23 @@ function readJson(file: string): unknown {
   }
 }
 
+async function readJsonAsync(file: string): Promise<unknown> {
+  try {
+    return JSON.parse(await fs.promises.readFile(file, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+async function existsAsync(file: string): Promise<boolean> {
+  try {
+    await fs.promises.access(file)
+    return true
+  } catch {
+    return false
+  }
+}
+
 interface BookmarkNode {
   type?: string
   name?: string
@@ -31,9 +48,7 @@ interface BookmarkNode {
   children?: BookmarkNode[]
 }
 
-/** Все закладки по порядку: панель закладок, «Другие», с телефона. Папки раскрываются. */
-export function chromeBookmarks(dir: string): Shortcut[] {
-  const data = readJson(path.join(root(), dir, 'Bookmarks')) as { roots?: Record<string, BookmarkNode> } | null
+function extractBookmarks(data: { roots?: Record<string, BookmarkNode> } | null): Shortcut[] {
   const out: Shortcut[] = []
   const seen = new Set<string>()
   // Папка закладок сохраняется: у Chrome это «Панель закладок» и «Другие закладки» с подпапками.
@@ -51,32 +66,53 @@ export function chromeBookmarks(dir: string): Shortcut[] {
   return out
 }
 
-/** Ярлыки, которые пользователь сам добавил на новую вкладку Chrome. */
-export function chromeShortcuts(dir: string): Shortcut[] {
-  const prefs = readJson(path.join(root(), dir, 'Preferences')) as { custom_links?: { list?: { title?: string; url?: string }[] } } | null
+function extractShortcuts(prefs: { custom_links?: { list?: { title?: string; url?: string }[] } } | null): Shortcut[] {
   return (prefs?.custom_links?.list ?? []).filter((l) => web(l.url)).map((l) => ({ title: l.title?.trim() || l.url!, url: l.url! }))
 }
 
-/** Профили Chrome с тем, что из них можно перенести. */
-export function chromeProfiles(): ChromeProfile[] {
-  const state = readJson(path.join(root(), 'Local State')) as { profile?: { info_cache?: Record<string, { name?: string }> } } | null
+/** Все закладки по порядку: панель закладок, «Другие», с телефона. Папки раскрываются. */
+export function chromeBookmarks(dir: string): Shortcut[] {
+  const data = readJson(path.join(root(), dir, 'Bookmarks')) as { roots?: Record<string, BookmarkNode> } | null
+  return extractBookmarks(data)
+}
+
+/** Ярлыки, которые пользователь сам добавил на новую вкладку Chrome. */
+export function chromeShortcuts(dir: string): Shortcut[] {
+  const prefs = readJson(path.join(root(), dir, 'Preferences')) as { custom_links?: { list?: { title?: string; url?: string }[] } } | null
+  return extractShortcuts(prefs)
+}
+
+/** Профили Chrome с тем, что из них можно перенести (асинхронно, без блокировки главного процесса). */
+export async function chromeProfiles(): Promise<ChromeProfile[]> {
+  const base = root()
+  const state = (await readJsonAsync(path.join(base, 'Local State'))) as { profile?: { info_cache?: Record<string, { name?: string }> } } | null
   let dirs = Object.keys(state?.profile?.info_cache ?? {})
   if (dirs.length === 0) {
     try {
-      dirs = fs.readdirSync(root()).filter((d) => d === 'Default' || /^Profile \d+$/.test(d))
+      dirs = (await fs.promises.readdir(base)).filter((d) => d === 'Default' || /^Profile \d+$/.test(d))
     } catch {
       return [] // Chrome не установлен
     }
   }
-  return dirs
-    .filter((dir) => fs.existsSync(path.join(root(), dir)))
-    .map((dir) => ({
-      dir,
-      name: state?.profile?.info_cache?.[dir]?.name || dir,
-      bookmarks: chromeBookmarks(dir).length,
-      shortcuts: chromeShortcuts(dir).length,
-      history: fs.existsSync(path.join(root(), dir, 'History'))
-    }))
+  const results = await Promise.all(
+    dirs.map(async (dir): Promise<ChromeProfile | null> => {
+      const profileDir = path.join(base, dir)
+      if (!(await existsAsync(profileDir))) return null
+      const [bmData, prefData, hasHistory] = await Promise.all([
+        readJsonAsync(path.join(profileDir, 'Bookmarks')) as Promise<{ roots?: Record<string, BookmarkNode> } | null>,
+        readJsonAsync(path.join(profileDir, 'Preferences')) as Promise<{ custom_links?: { list?: { title?: string; url?: string }[] } } | null>,
+        existsAsync(path.join(profileDir, 'History'))
+      ])
+      return {
+        dir,
+        name: state?.profile?.info_cache?.[dir]?.name || dir,
+        bookmarks: extractBookmarks(bmData).length,
+        shortcuts: extractShortcuts(prefData).length,
+        history: hasHistory
+      }
+    })
+  )
+  return results.filter((x): x is ChromeProfile => x !== null)
 }
 
 /**

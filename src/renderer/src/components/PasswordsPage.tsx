@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import type { AddressItem, CardItem, PasskeyItem, PasswordAudit, PasswordImportResult, PasswordItem } from '../../../shared/types'
+import { settingsDataCache } from '../lib/settingsCache'
 import { useStore } from '../store'
 import { Icon } from './Icon'
 import { Fav } from './parts'
@@ -609,12 +610,15 @@ export function PasswordsPage(): React.JSX.Element {
 }
 
 /** Раздел «Пароли» в настройках: сколько сохранено и куда идти. */
-export function PasswordsSummary(): React.JSX.Element {
+export const PasswordsSummary = memo(function PasswordsSummary(): React.JSX.Element {
   const rev = useStore((s) => s.pwRev)
-  const [count, setCount] = useState<number | null>(null)
+  const [count, setCount] = useState<number | null>(() => settingsDataCache.passwordCount)
   const [msg, setMsg] = useState<string | null>(null)
   useEffect(() => {
-    void window.masaki.passwords.list().then((l) => setCount(l.length))
+    void window.masaki.passwords.list().then((l) => {
+      settingsDataCache.passwordCount = l.length
+      setCount(l.length)
+    })
   }, [rev])
   return (
     <>
@@ -636,4 +640,4 @@ export function PasswordsSummary(): React.JSX.Element {
       <GoogleHowTo />
     </>
   )
-}
+})

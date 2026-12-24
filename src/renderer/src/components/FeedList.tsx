@@ -269,3 +269,204 @@ export function VirtualDayFeed<T>({
     </div>
   )
 }
+
+/**
+ * Плоский виртуализованный список фиксированной высоты (для длинных разделов настроек —
+ * избранного, ярлыков, разрешений, приложений). Использует тот же движок окна просмотра и
+ * мягкого появления при прокрутке, что и VirtualDayFeed в истории и загрузках.
+ */
+export function VirtualList<T>({
+  scrollRef,
+  items,
+  rowHeight,
+  rowGap = 6,
+  itemKey,
+  renderRow,
+  className,
+  alwaysRenderIndex,
+  boxRef,
+  boxProps
+}: {
+  scrollRef: React.RefObject<HTMLDivElement | null>
+  items: T[]
+  rowHeight: number
+  rowGap?: number
+  itemKey: (item: T, index: number) => string | number
+  renderRow: (item: T, index: number, anim: RowAnim, top: number) => React.ReactNode
+  className?: string
+  alwaysRenderIndex?: number | null
+  boxRef?: React.RefObject<HTMLDivElement | null>
+  boxProps?: React.HTMLAttributes<HTMLDivElement>
+}): React.JSX.Element | null {
+  const localRef = useRef<HTMLDivElement>(null)
+  const listRef = boxRef ?? localRef
+  const [view, setView] = useState({ scrollTop: 0, vh: 0, listTop: 0 })
+  const viewRef = useRef(view)
+  viewRef.current = view
+
+  const visibleKeysRef = useRef<Set<string | number>>(new Set())
+  const enteredAnimRef = useRef<Map<string | number, { dir: 'down' | 'up'; delay: number }>>(new Map())
+  const prevLenRef = useRef(items.length)
+  const prevScrollTopRef = useRef(0)
+  const scrollingRef = useRef<{ active: boolean; dir: 'down' | 'up' }>({ active: false, dir: 'down' })
+  const measureRef = useRef<() => void>(() => {})
+  const attachedScrollRef = useRef<HTMLDivElement | null>(null)
+  const [scrollTick, setScrollTick] = useState(0)
+
+  const step = rowHeight + rowGap
+  const totalHeight = items.length > 0 ? items.length * rowHeight + (items.length - 1) * rowGap : 0
+
+  useLayoutEffect(() => {
+    const scrollEl = scrollRef.current ?? (listRef.current?.closest('.settings') as HTMLDivElement | null)
+    if (!scrollEl) return
+    attachedScrollRef.current = scrollEl
+
+    const measure = (): void => {
+      const el = listRef.current
+      if (!el) return
+      const nextTop = scrollEl.scrollTop
+      const nextVh = scrollEl.clientHeight
+      const nextListTop = offsetInside(el, scrollEl)
+      const prev = viewRef.current
+      if (nextTop !== prev.scrollTop || nextVh !== prev.vh || nextListTop !== prev.listTop) {
+        setView({ scrollTop: nextTop, vh: nextVh, listTop: nextListTop })
+      }
+    }
+    measureRef.current = measure
+    prevScrollTopRef.current = scrollEl.scrollTop
+    measure()
+
+    let raf = 0
+    let idle = 0
+    const onScroll = (): void => {
+      const nowTop = scrollEl.scrollTop
+      const restoring = scrollEl.dataset.restoring === '1'
+      if (restoring) {
+        scrollingRef.current.active = false
+        prevScrollTopRef.current = nowTop
+      } else {
+        const delta = nowTop - prevScrollTopRef.current
+        if (Math.abs(delta) >= 0.5) {
+          scrollingRef.current = { active: true, dir: delta > 0 ? 'down' : 'up' }
+          prevScrollTopRef.current = nowTop
+          window.clearTimeout(idle)
+          idle = window.setTimeout(() => {
+            scrollingRef.current.active = false
+          }, 160)
+        }
+      }
+      if (raf) return
+      raf = window.requestAnimationFrame(() => {
+        raf = 0
+        measure()
+      })
+    }
+
+    const onRestore = (): void => {
+      scrollingRef.current.active = false
+      prevScrollTopRef.current = scrollEl.scrollTop
+      measure()
+    }
+
+    scrollEl.addEventListener('scroll', onScroll, { passive: true })
+    scrollEl.addEventListener('masaki:scroll-restore', onRestore)
+    const ro = new ResizeObserver(measure)
+    ro.observe(scrollEl)
+    // Соседние разделы выше по странице могут менять высоту (например, после загрузки IPC) — следим за обёрткой.
+    if (scrollEl.firstElementChild) ro.observe(scrollEl.firstElementChild)
+
+    return () => {
+      attachedScrollRef.current = null
+      scrollEl.removeEventListener('scroll', onScroll)
+      scrollEl.removeEventListener('masaki:scroll-restore', onRestore)
+      ro.disconnect()
+      if (raf) window.cancelAnimationFrame(raf)
+      window.clearTimeout(idle)
+    }
+  }, [scrollRef, listRef, scrollTick])
+
+  useLayoutEffect(() => {
+    const scrollEl = scrollRef.current
+    if (scrollEl && attachedScrollRef.current !== scrollEl) setScrollTick((n) => n + 1)
+    if (prevLenRef.current !== items.length) {
+      scrollingRef.current.active = false
+      if (scrollEl) prevScrollTopRef.current = scrollEl.scrollTop
+      prevLenRef.current = items.length
+    }
+    measureRef.current()
+  }, [scrollRef, items.length])
+
+  const measured = view.vh > 0
+  const visTop = view.scrollTop - view.listTop
+  const visBottom = visTop + (measured ? view.vh : 900)
+  const rangeTop = visTop - OVERSCAN
+  const rangeBottom = visBottom + OVERSCAN
+
+  const startIdx = items.length > 0 ? Math.max(0, Math.floor(rangeTop / step)) : 0
+  const endIdx = items.length > 0 ? Math.min(items.length, Math.ceil((rangeBottom + rowGap) / step)) : 0
+
+  const nextVisible = new Set<string | number>()
+  const nextEntered = new Map<string | number, { dir: 'down' | 'up'; delay: number }>()
+  const prevVisible = visibleKeysRef.current
+  const prevEntered = enteredAnimRef.current
+  const scrollActive = scrollingRef.current.active && scrollRef.current?.dataset.restoring !== '1'
+  const scrollDir = scrollingRef.current.dir
+
+  let enterBatch = 0
+  const classify = (key: string | number, top: number): RowAnim => {
+    const bottom = top + rowHeight
+    const inView = !measured || (bottom > visTop && top < visBottom)
+    if (!inView) {
+      return { cls: bottom <= visTop ? 'dlp-off dlp-off-top' : 'dlp-off dlp-off-bot', delay: 0 }
+    }
+    nextVisible.add(key)
+    if (prevVisible.has(key)) {
+      const kept = prevEntered.get(key)
+      if (kept) {
+        nextEntered.set(key, kept)
+        return { cls: kept.dir === 'down' ? 'dlp-enter-down' : 'dlp-enter-up', delay: kept.delay }
+      }
+      return { cls: '', delay: 0 }
+    }
+    if (scrollActive) {
+      const delay = Math.min(enterBatch++ * 14, 64)
+      nextEntered.set(key, { dir: scrollDir, delay })
+      return { cls: scrollDir === 'down' ? 'dlp-enter-down' : 'dlp-enter-up', delay }
+    }
+    return { cls: '', delay: 0 }
+  }
+
+  const indices: number[] = []
+  if (alwaysRenderIndex != null && alwaysRenderIndex >= 0 && alwaysRenderIndex < items.length && alwaysRenderIndex < startIdx) {
+    indices.push(alwaysRenderIndex)
+  }
+  for (let i = startIdx; i < endIdx; i++) indices.push(i)
+  if (alwaysRenderIndex != null && alwaysRenderIndex >= 0 && alwaysRenderIndex < items.length && alwaysRenderIndex >= endIdx) {
+    indices.push(alwaysRenderIndex)
+  }
+
+  const rendered: React.ReactNode[] = []
+  for (const i of indices) {
+    const item = items[i]
+    const key = itemKey(item, i)
+    const top = i * step
+    rendered.push(renderRow(item, i, classify(key, top), top))
+  }
+
+  useLayoutEffect(() => {
+    visibleKeysRef.current = nextVisible
+    enteredAnimRef.current = nextEntered
+  })
+
+  if (!items.length) return null
+  return (
+    <div
+      ref={listRef}
+      {...boxProps}
+      className={'sc-vlist' + (className ? ' ' + className : '')}
+      style={{ ...boxProps?.style, height: totalHeight }}
+    >
+      {rendered}
+    </div>
+  )
+}

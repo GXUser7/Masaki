@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { memo, useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { ClockSettings, ClockStyle } from '../../../shared/types'
 import { shapes } from '../lib/shapes'
 
@@ -29,7 +29,12 @@ const BLOCKS: Record<string, string[]> = {
   '9': ['###', '#.#', '###', '..#', '###']
 }
 
+const blockCellsCache = new Map<string, { d: string; tone: number }[]>()
+
 function blockCells(ch: string, seed: number): { d: string; tone: number }[] {
+  const key = `${ch}:${seed % 3}`
+  const cached = blockCellsCache.get(key)
+  if (cached) return cached
   const g = BLOCKS[ch] ?? BLOCKS['0']
   const on = (x: number, y: number): boolean => g[y]?.[x] === '#'
   const out: { d: string; tone: number }[] = []
@@ -52,6 +57,7 @@ function blockCells(ch: string, seed: number): { d: string; tone: number }[] {
       out.push({ d, tone: (band + seed) % 3 })
     }
   }
+  blockCellsCache.set(key, out)
   return out
 }
 
@@ -67,12 +73,65 @@ function BlockDigit({ ch, seed, cls }: { ch: string; seed: number; cls: string }
 
 const pad = (n: number): string => String(n).padStart(2, '0')
 
-function useNow(): Date {
+// Общие таймеры времени: один секундный (только пока видны стрелочные часы) и один минутный
+// (для цифровых, которым секунды не нужны). Вместо 9 отдельных setInterval в настройках — 0–1 таймер.
+const secListeners = new Set<(d: Date) => void>()
+const minListeners = new Set<(d: Date) => void>()
+let secTimer: number | null = null
+let minTimer: number | null = null
+
+function startSecTicker(): void {
+  if (secTimer !== null) return
+  secTimer = window.setInterval(() => {
+    const d = new Date()
+    secListeners.forEach((fn) => fn(d))
+  }, 1000)
+}
+function stopSecTickerIfIdle(): void {
+  if (secListeners.size === 0 && secTimer !== null) {
+    window.clearInterval(secTimer)
+    secTimer = null
+  }
+}
+function scheduleMinTick(): void {
+  if (minTimer !== null) window.clearTimeout(minTimer)
+  if (minListeners.size === 0) {
+    minTimer = null
+    return
+  }
+  const now = Date.now()
+  const wait = 60_000 - (now % 60_000) + 40
+  minTimer = window.setTimeout(() => {
+    minTimer = null
+    const d = new Date()
+    minListeners.forEach((fn) => fn(d))
+    scheduleMinTick()
+  }, wait)
+}
+
+function useNow(needsSeconds: boolean, paused: boolean): Date {
   const [now, setNow] = useState(() => new Date())
   useEffect(() => {
-    const t = window.setInterval(() => setNow(new Date()), 1000)
-    return () => window.clearInterval(t)
-  }, [])
+    if (paused) return
+    setNow(new Date())
+    if (needsSeconds) {
+      secListeners.add(setNow)
+      startSecTicker()
+      return () => {
+        secListeners.delete(setNow)
+        stopSecTickerIfIdle()
+      }
+    }
+    minListeners.add(setNow)
+    if (minTimer === null) scheduleMinTick()
+    return () => {
+      minListeners.delete(setNow)
+      if (minListeners.size === 0 && minTimer !== null) {
+        window.clearTimeout(minTimer)
+        minTimer = null
+      }
+    }
+  }, [needsSeconds, paused])
   return now
 }
 
@@ -90,23 +149,42 @@ interface Props {
   cfg: ClockSettings
   compact?: boolean
   preview?: boolean
+  paused?: boolean
 }
 
-export function Clock({ cfg, compact = false, preview = false }: Props): React.JSX.Element {
-  const now = useNow()
+function sameClockProps(a: Props, b: Props): boolean {
+  return (
+    a.compact === b.compact &&
+    a.preview === b.preview &&
+    a.paused === b.paused &&
+    a.cfg.style === b.cfg.style &&
+    a.cfg.color === b.cfg.color &&
+    a.cfg.size === b.cfg.size &&
+    a.cfg.rounded === b.cfg.rounded &&
+    a.cfg.thickness === b.cfg.thickness
+  )
+}
+
+export const Clock = memo(function Clock({ cfg, compact = false, preview = false, paused = false }: Props): React.JSX.Element {
+  const needsSeconds = cfg.style === 'analog' || cfg.style === 'numerals'
+  const now = useNow(needsSeconds, paused)
   const minuteKey = now.getHours() * 60 + now.getMinutes()
   const [beat, setBeat] = useState(1)
   const lastMinute = useRef(minuteKey)
   useEffect(() => {
+    if (preview) {
+      lastMinute.current = minuteKey
+      return
+    }
     if (lastMinute.current !== minuteKey) {
       lastMinute.current = minuteKey
       setBeat((b) => b + 1)
     }
-  }, [minuteKey])
+  }, [minuteKey, preview])
 
   const hh = pad(now.getHours())
   const mm = pad(now.getMinutes())
-  const dance = beat % 2 ? 'da' : 'db'
+  const dance = preview ? '' : beat % 2 ? 'da' : 'db'
   const dg = (ch: string, i: number): React.JSX.Element => (
     <span key={i} className={`dg d${i} ${dance}`}>
       {ch}
@@ -256,4 +334,4 @@ export function Clock({ cfg, compact = false, preview = false }: Props): React.J
       {body}
     </button>
   )
-}
+}, sameClockProps)

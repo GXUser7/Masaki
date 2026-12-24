@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type { JsDialog, PermissionPrompt, SitePermission } from '../../../shared/types'
 import { shapes } from '../lib/shapes'
+import { settingsDataCache } from '../lib/settingsCache'
 import { tabIdOfWebContents, useStore } from '../store'
+import { VirtualList, type RowAnim } from './FeedList'
 import { Icon, type IconName } from './Icon'
 import { Grain } from './parts'
 
@@ -59,38 +61,98 @@ export function PermissionBar(): React.JSX.Element | null {
   )
 }
 
-/** Раздел настроек: запомненные решения по сайтам. */
-export function PermissionList(): React.JSX.Element {
-  const [items, setItems] = useState<SitePermission[] | null>(null)
-  const reload = (): void => void window.masaki.permissions.list().then(setItems)
-  useEffect(reload, [])
+const PermissionRow = memo(function PermissionRow({
+  it,
+  onForget,
+  animCls,
+  animDelay,
+  top
+}: {
+  it: SitePermission
+  onForget: (origin: string, permission: string) => void
+  animCls?: string
+  animDelay?: number
+  top?: number
+}): React.JSX.Element {
+  return (
+    <div
+      className={'sc-item' + (animCls ? ' ' + animCls : '')}
+      style={{
+        ...(top !== undefined ? { top } : undefined),
+        ...(animDelay ? { animationDelay: `${animDelay}ms` } : undefined)
+      }}
+    >
+      <span className="sc-item-t">
+        <b>{it.site}</b>
+        <small>{it.label}</small>
+      </span>
+      <span className={'perm-state' + (it.allow ? ' ok' : '')}>{it.allow ? 'Разрешено' : 'Запрещено'}</span>
+      <button
+        className="ib"
+        aria-label={`Сбросить решение для ${it.site}`}
+        title="Сбросить — сайт спросит снова"
+        onClick={() => onForget(it.origin, it.permission)}
+      >
+        <Icon name="delete" />
+      </button>
+    </div>
+  )
+})
+
+const permKey = (it: SitePermission): string => it.origin + '\0' + it.permission
+
+/** Раздел настроек: запомненные решения по сайтам (с виртуализацией для длинных списков). */
+export const PermissionList = memo(function PermissionList({
+  scrollRef
+}: {
+  scrollRef?: React.RefObject<HTMLDivElement | null>
+}): React.JSX.Element {
+  const [items, setItems] = useState<SitePermission[] | null>(() => settingsDataCache.permissions)
+  const reload = useCallback((): void => {
+    void window.masaki.permissions.list().then((next) => {
+      settingsDataCache.permissions = next
+      setItems(next)
+    })
+  }, [])
+  useEffect(reload, [reload])
+
+  const forget = useCallback(
+    (origin: string, permission: string): void => {
+      window.masaki.permissions.forget(origin, permission)
+      setItems((prev) => {
+        const next = prev ? prev.filter((x) => !(x.origin === origin && x.permission === permission)) : prev
+        settingsDataCache.permissions = next
+        return next
+      })
+      reload()
+    },
+    [reload]
+  )
+
+  const renderRow = useCallback(
+    (it: SitePermission, _i: number, anim: RowAnim, top: number) => (
+      <PermissionRow key={permKey(it)} it={it} onForget={forget} animCls={anim.cls} animDelay={anim.delay} top={top} />
+    ),
+    [forget]
+  )
+
   if (!items) return <p className="hint">Загружаю…</p>
   if (!items.length) return <p className="hint">Вы ещё ничего не разрешали и не запрещали сайтам.</p>
+  if (scrollRef) {
+    return (
+      <div className="sc-edit">
+        <VirtualList scrollRef={scrollRef} items={items} rowHeight={52} rowGap={6} itemKey={permKey} renderRow={renderRow} />
+      </div>
+    )
+  }
   return (
     <div className="sc-edit">
       {items.map((it) => (
-        <div key={it.origin + it.permission} className="sc-item">
-          <span className="sc-item-t">
-            <b>{it.site}</b>
-            <small>{it.label}</small>
-          </span>
-          <span className={'perm-state' + (it.allow ? ' ok' : '')}>{it.allow ? 'Разрешено' : 'Запрещено'}</span>
-          <button
-            className="ib"
-            aria-label={`Сбросить решение для ${it.site}`}
-            title="Сбросить — сайт спросит снова"
-            onClick={() => {
-              window.masaki.permissions.forget(it.origin, it.permission)
-              reload()
-            }}
-          >
-            <Icon name="delete" />
-          </button>
-        </div>
+        <PermissionRow key={permKey(it)} it={it} onForget={forget} />
       ))}
     </div>
   )
-}
+})
 
 const dialogIcons: Record<JsDialog['type'], IconName> = { alert: 'bell', confirm: 'check', prompt: 'edit' }
 const dialogVerbs: Record<JsDialog['type'], string> = { alert: 'сообщает', confirm: 'спрашивает', prompt: 'просит ввести' }

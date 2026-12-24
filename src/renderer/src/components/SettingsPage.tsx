@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AI_PORT,
   type AiControlState,
+  type AppInfo,
   type BackgroundMode,
   type ChromeProfile,
   type ClockColor,
@@ -10,17 +11,31 @@ import {
   type GlassLevel,
   type Scheme,
   type Shortcut,
-  type UpdateState
+  type UpdateState,
+  type WebHandler
 } from '../../../shared/types'
 import { handmadeIds, handmadeNames, hueOf, seedFromHue, seedPresets, swatchOf } from '../lib/theme'
+import { moveTiles, tileKeys } from '../lib/reorder'
+import { getSettingsProgress, patchSettingsProgress, pruneSettingsProgress, settingsDataCache } from '../lib/settingsCache'
 import { useStore } from '../store'
-import { moveTiles, tileKeys, useReorder } from '../lib/reorder'
 import { Clock, clockStyles } from './Clock'
+import { VirtualList, type RowAnim } from './FeedList'
 import { Icon } from './Icon'
-import { PermissionList } from './Permissions'
-import type { AppInfo, WebHandler } from '../../../shared/types'
-import { SyncSection } from './SyncSection'
 import { PasswordsSummary } from './PasswordsPage'
+import { PermissionList } from './Permissions'
+import { SyncSection } from './SyncSection'
+
+// Строки списков настроек (.sc-item) фиксированной высоты — для O(1)-виртуализации и перетаскивания.
+const SC_ROW_H = 52
+const SC_ROW_GAP = 6
+const SC_ROW_STEP = SC_ROW_H + SC_ROW_GAP
+
+/** Предвычисленные трио-образцы всех палитр — не считаются заново при каждом рендере. */
+const SWATCH_LIST = [...handmadeIds, ...Object.keys(seedPresets)].map((id) => ({
+  id,
+  name: handmadeNames[id as keyof typeof handmadeNames] ?? seedPresets[id].name,
+  colors: swatchOf(id)
+}))
 
 function Seg<T extends string>({
   value,
@@ -53,12 +68,98 @@ function Switch({ on, onChange, label }: { on: boolean; onChange: (v: boolean) =
   )
 }
 
+// ---------- Виртуализованные списки приложений и обработчиков ----------
+
+const AppRow = memo(function AppRow({
+  app: a,
+  onShortcut,
+  onRemove,
+  animCls,
+  animDelay,
+  top
+}: {
+  app: AppInfo
+  onShortcut: (id: string) => void
+  onRemove: (id: string) => void
+  animCls: string
+  animDelay: number
+  top: number
+}): React.JSX.Element {
+  return (
+    <div
+      className={'sc-item' + (animCls ? ' ' + animCls : '')}
+      style={{ top, ...(animDelay ? { animationDelay: `${animDelay}ms` } : undefined) }}
+    >
+      {a.icon ? <img className="sc-ic" src={a.icon} alt="" draggable={false} /> : <Icon name="globe" />}
+      <span className="sc-item-t">
+        <b>{a.name}</b>
+        <small>{a.url}</small>
+      </span>
+      <button
+        className="ib"
+        aria-label={`Открыть «${a.name}»`}
+        title="Открыть окно приложения"
+        onClick={() => void window.masaki.apps.install(a.url, a.name)}
+      >
+        <Icon name="openInNew" />
+      </button>
+      <button
+        className="ib"
+        aria-label={`Ярлык «${a.name}» на рабочем столе`}
+        title="Ярлык на рабочем столе"
+        onClick={() => onShortcut(a.id)}
+      >
+        <Icon name="download" />
+      </button>
+      <button className="ib" aria-label={`Удалить «${a.name}»`} title="Удалить приложение" onClick={() => onRemove(a.id)}>
+        <Icon name="delete" />
+      </button>
+    </div>
+  )
+})
+
+const appKey = (a: AppInfo): string => a.id
+
 /** Установленные приложения-сайты: окно без интерфейса Masaki, свои куки и входы. */
-function AppsSection(): React.JSX.Element {
-  const [apps, setApps] = useState<AppInfo[] | null>(null)
+const AppsSection = memo(function AppsSection({
+  scrollRef
+}: {
+  scrollRef: React.RefObject<HTMLDivElement | null>
+}): React.JSX.Element {
+  const [apps, setApps] = useState<AppInfo[] | null>(() => settingsDataCache.apps)
   const [msg, setMsg] = useState<string | null>(null)
-  const reload = (): void => void window.masaki.apps.list().then(setApps)
-  useEffect(reload, [])
+  const reload = useCallback((): void => {
+    void window.masaki.apps.list().then((next) => {
+      settingsDataCache.apps = next
+      setApps(next)
+    })
+  }, [])
+  useEffect(reload, [reload])
+
+  const makeShortcut = useCallback((id: string): void => {
+    void window.masaki.apps.shortcut(id).then((r) => setMsg(r.ok ? 'Ярлык создан на рабочем столе.' : (r.error ?? null)))
+  }, [])
+
+  const removeApp = useCallback(
+    (id: string): void => {
+      window.masaki.apps.remove(id)
+      setApps((prev) => {
+        const next = prev ? prev.filter((x) => x.id !== id) : prev
+        settingsDataCache.apps = next
+        return next
+      })
+      reload()
+    },
+    [reload]
+  )
+
+  const renderRow = useCallback(
+    (a: AppInfo, _i: number, anim: RowAnim, top: number) => (
+      <AppRow key={a.id} app={a} onShortcut={makeShortcut} onRemove={removeApp} animCls={anim.cls} animDelay={anim.delay} top={top} />
+    ),
+    [makeShortcut, removeApp]
+  )
+
   return (
     <section>
       <h2>Приложения</h2>
@@ -73,47 +174,88 @@ function AppsSection(): React.JSX.Element {
         <p className="hint">Пока ничего не установлено.</p>
       ) : (
         <div className="sc-edit">
-          {apps.map((a) => (
-            <div key={a.id} className="sc-item">
-              {a.icon ? <img className="sc-ic" src={a.icon} alt="" draggable={false} /> : <Icon name="globe" />}
-              <span className="sc-item-t">
-                <b>{a.name}</b>
-                <small>{a.url}</small>
-              </span>
-              <button
-                className="ib"
-                aria-label={`Открыть «${a.name}»`}
-                title="Открыть окно приложения"
-                onClick={() => void window.masaki.apps.install(a.url, a.name)}
-              >
-                <Icon name="openInNew" />
-              </button>
-              <button
-                className="ib"
-                aria-label={`Ярлык «${a.name}» на рабочем столе`}
-                title="Ярлык на рабочем столе"
-                onClick={() =>
-                  void window.masaki.apps.shortcut(a.id).then((r) => setMsg(r.ok ? 'Ярлык создан на рабочем столе.' : r.error ?? null))
-                }
-              >
-                <Icon name="download" />
-              </button>
-              <button className="ib" aria-label={`Удалить «${a.name}»`} title="Удалить приложение" onClick={() => (window.masaki.apps.remove(a.id), reload())}>
-                <Icon name="delete" />
-              </button>
-            </div>
-          ))}
+          <VirtualList scrollRef={scrollRef} items={apps} rowHeight={SC_ROW_H} rowGap={SC_ROW_GAP} itemKey={appKey} renderRow={renderRow} />
         </div>
       )}
     </section>
   )
-}
+})
+
+const HandlerRow = memo(function HandlerRow({
+  h,
+  onRemove,
+  animCls,
+  animDelay,
+  top
+}: {
+  h: WebHandler
+  onRemove: (scheme: string, origin: string) => void
+  animCls: string
+  animDelay: number
+  top: number
+}): React.JSX.Element {
+  return (
+    <div
+      className={'sc-item' + (animCls ? ' ' + animCls : '')}
+      style={{ top, ...(animDelay ? { animationDelay: `${animDelay}ms` } : undefined) }}
+    >
+      <Icon name="globe" />
+      <span className="sc-item-t">
+        <b>{h.scheme}</b>
+        <small>
+          {h.origin}
+          {h.name ? ` · ${h.name}` : ''}
+        </small>
+      </span>
+      <button
+        className="ib"
+        aria-label={`Убрать обработчик ${h.scheme}`}
+        title="Убрать обработчик"
+        onClick={() => onRemove(h.scheme, h.origin)}
+      >
+        <Icon name="delete" />
+      </button>
+    </div>
+  )
+})
+
+const handlerKey = (h: WebHandler): string => h.scheme + '\0' + h.origin
 
 /** Схемы web+…, обработчиками которых сайты себя назначили (navigator.registerProtocolHandler). */
-function HandlersSection(): React.JSX.Element {
-  const [list, setList] = useState<WebHandler[] | null>(null)
-  const reload = (): void => void window.masaki.handlers.list().then(setList)
-  useEffect(reload, [])
+const HandlersSection = memo(function HandlersSection({
+  scrollRef
+}: {
+  scrollRef: React.RefObject<HTMLDivElement | null>
+}): React.JSX.Element {
+  const [list, setList] = useState<WebHandler[] | null>(() => settingsDataCache.handlers)
+  const reload = useCallback((): void => {
+    void window.masaki.handlers.list().then((next) => {
+      settingsDataCache.handlers = next
+      setList(next)
+    })
+  }, [])
+  useEffect(reload, [reload])
+
+  const removeHandler = useCallback(
+    (scheme: string, origin: string): void => {
+      window.masaki.handlers.remove(scheme, origin)
+      setList((prev) => {
+        const next = prev ? prev.filter((x) => !(x.scheme === scheme && x.origin === origin)) : prev
+        settingsDataCache.handlers = next
+        return next
+      })
+      reload()
+    },
+    [reload]
+  )
+
+  const renderRow = useCallback(
+    (h: WebHandler, _i: number, anim: RowAnim, top: number) => (
+      <HandlerRow key={handlerKey(h)} h={h} onRemove={removeHandler} animCls={anim.cls} animDelay={anim.delay} top={top} />
+    ),
+    [removeHandler]
+  )
+
   return (
     <section>
       <h2>Обработчики протоколов</h2>
@@ -127,88 +269,272 @@ function HandlersSection(): React.JSX.Element {
         <p className="hint">Пока ни один сайт не зарегистрировался.</p>
       ) : (
         <div className="sc-edit">
-          {list.map((h) => (
-            <div key={h.scheme + h.origin} className="sc-item">
-              <Icon name="globe" />
-              <span className="sc-item-t">
-                <b>{h.scheme}</b>
-                <small>
-                  {h.origin}
-                  {h.name ? ` · ${h.name}` : ''}
-                </small>
-              </span>
-              <button
-                className="ib"
-                aria-label={`Убрать обработчик ${h.scheme}`}
-                title="Убрать обработчик"
-                onClick={() => (window.masaki.handlers.remove(h.scheme, h.origin), reload())}
-              >
-                <Icon name="delete" />
-              </button>
-            </div>
-          ))}
+          <VirtualList scrollRef={scrollRef} items={list} rowHeight={SC_ROW_H} rowGap={SC_ROW_GAP} itemKey={handlerKey} renderRow={renderRow} />
         </div>
       )}
     </section>
   )
+})
+
+// ---------- Виртуализованный редактор ярлыков и избранного с O(1)-перетаскиванием ----------
+
+type Drag = { from: number; to: number }
+
+function slotOf(i: number, { from, to }: Drag): number {
+  if (i === from) return to
+  const j = i - (i > from ? 1 : 0)
+  return j + (j >= to ? 1 : 0)
 }
 
-function ShortcutEditor({
+const ShortcutRow = memo(function ShortcutRow({
+  item,
+  index,
+  rowKey,
+  top,
+  animCls,
+  animDelay,
+  dragging,
+  dragShift,
+  onDragStart,
+  onDragEnd,
+  onFolderChange,
+  onRemove
+}: {
+  item: Shortcut
+  index: number
+  rowKey: string
+  top: number
+  animCls: string
+  animDelay: number
+  dragging: boolean
+  dragShift: number | null
+  onDragStart: (e: React.DragEvent<HTMLDivElement>, index: number, url: string) => void
+  onDragEnd: () => void
+  onFolderChange: (index: number, value: string) => void
+  onRemove: (index: number) => void
+}): React.JSX.Element {
+  const style: React.CSSProperties = {
+    top,
+    ...(animDelay && dragShift === null ? { animationDelay: `${animDelay}ms` } : undefined),
+    ...(dragShift !== null ? { transform: dragShift ? `translate3d(0, ${dragShift}px, 0)` : '' } : undefined)
+  }
+  return (
+    <div
+      draggable
+      data-rk={rowKey}
+      className={'sc-item' + (dragging ? ' rd-drag' : '') + (dragShift === null && animCls ? ' ' + animCls : '')}
+      style={style}
+      title="Тяните, чтобы переставить"
+      onDragStart={(e) => onDragStart(e, index, item.url)}
+      onDragEnd={onDragEnd}
+    >
+      <Icon name="drag" />
+      <span className="sc-item-t">
+        <b>{item.title}</b>
+        <small>{item.url}</small>
+      </span>
+      {/* Папка закладок: плитки одной папки стоят в панели под её заголовком. */}
+      <input
+        className="sc-folder"
+        placeholder="Папка"
+        value={item.folder ?? ''}
+        aria-label={`Папка закладки «${item.title}»`}
+        onChange={(e) => onFolderChange(index, e.target.value)}
+      />
+      <button className="ib" aria-label={`Удалить «${item.title}»`} onClick={() => onRemove(index)}>
+        <Icon name="delete" />
+      </button>
+    </div>
+  )
+})
+
+const ShortcutEditor = memo(function ShortcutEditor({
+  scrollRef,
+  tabId,
+  draftKey,
   items,
   onChange,
   addLabel
 }: {
+  scrollRef: React.RefObject<HTMLDivElement | null>
+  tabId: string
+  draftKey: 'shortcutsDraft' | 'favoritesDraft'
   items: Shortcut[]
   onChange: (v: Shortcut[]) => void
   addLabel: string
 }): React.JSX.Element {
-  const [title, setTitle] = useState('')
-  const [url, setUrl] = useState('')
+  const initialDraft = getSettingsProgress(tabId)[draftKey]
+  const [title, setTitle] = useState(() => initialDraft?.title ?? '')
+  const [url, setUrl] = useState(() => initialDraft?.url ?? '')
+  const boxRef = useRef<HTMLDivElement>(null)
+  const [drag, setDragState] = useState<Drag | null>(null)
+  const live = useRef<Drag | null>(null)
+  const itemsRef = useRef(items)
+  itemsRef.current = items
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
+
+  const setDrag = useCallback((d: Drag | null): void => {
+    live.current = d
+    setDragState(d)
+  }, [])
+
+  // Страховка от зависшего перетаскивания на Windows (#3): те же события сброса, что в useReorder.
+  useEffect(() => {
+    if (!drag) return
+    const abort = (): void => {
+      if (live.current) setDrag(null)
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') abort()
+    }
+    const onMove = (e: MouseEvent): void => {
+      if (e.buttons === 0) abort()
+    }
+    const onHidden = (): void => {
+      if (document.hidden) abort()
+    }
+    window.addEventListener('dragend', abort)
+    window.addEventListener('blur', abort)
+    window.addEventListener('keydown', onKey, true)
+    window.addEventListener('pointermove', onMove, true)
+    window.addEventListener('mousemove', onMove, true)
+    window.addEventListener('pointerdown', abort, true)
+    window.addEventListener('mousedown', abort, true)
+    window.addEventListener('masaki:drag-end', abort)
+    document.addEventListener('visibilitychange', onHidden)
+    return () => {
+      window.removeEventListener('dragend', abort)
+      window.removeEventListener('blur', abort)
+      window.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('pointermove', onMove, true)
+      window.removeEventListener('mousemove', onMove, true)
+      window.removeEventListener('pointerdown', abort, true)
+      window.removeEventListener('mousedown', abort, true)
+      window.removeEventListener('masaki:drag-end', abort)
+      document.removeEventListener('visibilitychange', onHidden)
+    }
+  }, [drag !== null, setDrag])
+
+  const keys = useMemo(() => tileKeys(items), [items])
+  const keysRef = useRef(keys)
+  keysRef.current = keys
+
+  const itemKey = useCallback((_it: Shortcut, i: number) => keysRef.current[i] ?? String(i), [])
+
+  const updateDraft = (nextTitle: string, nextUrl: string): void => {
+    setTitle(nextTitle)
+    setUrl(nextUrl)
+    patchSettingsProgress(tabId, { [draftKey]: { title: nextTitle, url: nextUrl } })
+  }
+
   const add = (): void => {
     const u = url.trim()
     if (!u) return
     const full = /^[a-z]+:/i.test(u) ? u : 'https://' + u
-    onChange([...items, { title: title.trim() || u, url: full }])
-    setTitle('')
-    setUrl('')
+    onChangeRef.current([...itemsRef.current, { title: title.trim() || u, url: full }])
+    updateDraft('', '')
   }
-  const rd = useReorder(tileKeys(items), (from, to) => onChange(moveTiles(items, from, to)))
+
+  const handleDragStart = useCallback(
+    (e: React.DragEvent<HTMLDivElement>, i: number, itemUrl: string): void => {
+      e.dataTransfer.effectAllowed = 'copyMove'
+      e.dataTransfer.setData('application/x-masaki-reorder', 'tile')
+      e.dataTransfer.setData('text/uri-list', itemUrl)
+      e.dataTransfer.setData('text/plain', itemUrl)
+      setDrag({ from: i, to: i })
+    },
+    [setDrag]
+  )
+
+  const handleDragEnd = useCallback((): void => {
+    if (live.current) setDrag(null)
+  }, [setDrag])
+
+  const handleFolderChange = useCallback((i: number, raw: string): void => {
+    const v = raw.trim()
+    const cur = itemsRef.current
+    onChangeRef.current(
+      cur.map((x, j) => (j === i ? (v ? { ...x, folder: v } : (({ folder: _f, ...rest }) => rest)(x)) : x))
+    )
+  }, [])
+
+  const handleRemove = useCallback((i: number): void => {
+    onChangeRef.current(itemsRef.current.filter((_, j) => j !== i))
+  }, [])
+
+  const boxProps = useMemo<React.HTMLAttributes<HTMLDivElement>>(
+    () => ({
+      onDragEnter: (e) => {
+        if (live.current) e.preventDefault()
+      },
+      onDragOver: (e) => {
+        const d = live.current
+        const box = boxRef.current
+        if (!d || !box) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'move'
+        const py = e.clientY - box.getBoundingClientRect().top
+        const max = itemsRef.current.length - 1
+        if (max < 0) return
+        const to = Math.max(0, Math.min(max, Math.floor(py / SC_ROW_STEP)))
+        if (to !== d.to) setDrag({ ...d, to })
+      },
+      onDrop: (e) => {
+        const d = live.current
+        if (!d) return
+        e.preventDefault()
+        setDrag(null)
+        if (d.from !== d.to) onChangeRef.current(moveTiles(itemsRef.current, d.from, d.to))
+      }
+    }),
+    [setDrag]
+  )
+
+  const renderRow = useCallback(
+    (it: Shortcut, i: number, anim: RowAnim, top: number) => {
+      const shift = drag ? (slotOf(i, drag) - i) * SC_ROW_STEP : null
+      return (
+        <ShortcutRow
+          key={keys[i]}
+          item={it}
+          index={i}
+          rowKey={keys[i]}
+          top={top}
+          animCls={anim.cls}
+          animDelay={anim.delay}
+          dragging={drag?.from === i}
+          dragShift={shift}
+          onDragStart={handleDragStart}
+          onDragEnd={handleDragEnd}
+          onFolderChange={handleFolderChange}
+          onRemove={handleRemove}
+        />
+      )
+    },
+    [drag, keys, handleDragStart, handleDragEnd, handleFolderChange, handleRemove]
+  )
+
   return (
     <div className="sc-edit">
-      <div ref={rd.box} className={'sc-list' + (rd.dragging !== null ? ' rd-on' : '')} {...rd.boxProps}>
-        {items.map((it, i) => {
-          const drag = rd.item(i, it.url)
-          return (
-            <div key={drag['data-rk']} {...drag} className={'sc-item' + (rd.dragging === i ? ' rd-drag' : '')} title="Тяните, чтобы переставить">
-              <Icon name="drag" />
-              <span className="sc-item-t">
-                <b>{it.title}</b>
-                <small>{it.url}</small>
-              </span>
-              {/* Папка закладок: плитки одной папки стоят в панели под её заголовком. */}
-              <input
-                className="sc-folder"
-                placeholder="Папка"
-                value={it.folder ?? ''}
-                aria-label={`Папка закладки «${it.title}»`}
-                onChange={(e) => {
-                  const v = e.target.value.trim()
-                  onChange(items.map((x, j) => (j === i ? (v ? { ...x, folder: v } : (({ folder: _f, ...rest }) => rest)(x)) : x)))
-                }}
-              />
-              <button className="ib" aria-label={`Удалить «${it.title}»`} onClick={() => onChange(items.filter((_, j) => j !== i))}>
-                <Icon name="delete" />
-              </button>
-            </div>
-          )
-        })}
-      </div>
+      <VirtualList
+        scrollRef={scrollRef}
+        items={items}
+        rowHeight={SC_ROW_H}
+        rowGap={SC_ROW_GAP}
+        itemKey={itemKey}
+        renderRow={renderRow}
+        className={'sc-list' + (drag !== null ? ' rd-on' : '')}
+        alwaysRenderIndex={drag?.from ?? null}
+        boxRef={boxRef}
+        boxProps={boxProps}
+      />
       <div className="sc-add">
-        <input placeholder="Название" value={title} onChange={(e) => setTitle(e.target.value)} aria-label="Название" />
+        <input placeholder="Название" value={title} onChange={(e) => updateDraft(e.target.value, url)} aria-label="Название" />
         <input
           placeholder="Адрес, например github.com"
           value={url}
-          onChange={(e) => setUrl(e.target.value)}
+          onChange={(e) => updateDraft(title, e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && add()}
           aria-label="Адрес"
         />
@@ -219,7 +545,7 @@ function ShortcutEditor({
       </div>
     </div>
   )
-}
+})
 
 const urlKey = (u: string): string => u.replace(/#.*$/, '').replace(/\/$/, '').replace(/^https?:\/\/(www\.)?/i, '').toLowerCase()
 
@@ -236,20 +562,41 @@ function mergeSites(have: Shortcut[], add: Shortcut[]): { list: Shortcut[]; adde
 }
 
 /** Перенос из Chrome: закладки → избранное, ярлыки новой вкладки, история для подсказок палитры. */
-function ChromeImport(): React.JSX.Element {
-  const [profiles, setProfiles] = useState<ChromeProfile[] | null>(null)
-  const [dir, setDir] = useState('')
-  const [what, setWhat] = useState({ bookmarks: true, shortcuts: true, history: true })
+const ChromeImport = memo(function ChromeImport({ tabId }: { tabId: string }): React.JSX.Element {
+  const saved = getSettingsProgress(tabId)
+  const [profiles, setProfiles] = useState<ChromeProfile[] | null>(() => settingsDataCache.chromeProfiles)
+  const [dir, setDirState] = useState(() => saved.chromeDir ?? settingsDataCache.chromeProfiles?.[0]?.dir ?? '')
+  const [what, setWhatState] = useState(() => saved.chromeWhat ?? { bookmarks: true, shortcuts: true, history: true })
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  const setDir = (next: string): void => {
+    setDirState(next)
+    patchSettingsProgress(tabId, { chromeDir: next })
+  }
+  const setWhat = (next: { bookmarks: boolean; shortcuts: boolean; history: boolean }): void => {
+    setWhatState(next)
+    patchSettingsProgress(tabId, { chromeWhat: next })
+  }
+
   useEffect(() => {
+    let alive = true
     void window.masaki.chrome.profiles().then((list) => {
+      if (!alive) return
+      settingsDataCache.chromeProfiles = list
       setProfiles(list)
-      if (list[0]) setDir(list[0].dir)
+      setDirState((prev) => {
+        if (prev && list.some((x) => x.dir === prev)) return prev
+        const first = list[0]?.dir ?? ''
+        patchSettingsProgress(tabId, { chromeDir: first })
+        return first
+      })
     })
-  }, [])
+    return () => {
+      alive = false
+    }
+  }, [tabId])
 
   if (!profiles) return <p className="hint">Ищу Chrome…</p>
   if (profiles.length === 0) return <p className="hint">Chrome на этом компьютере не найден.</p>
@@ -328,7 +675,7 @@ function ChromeImport(): React.JSX.Element {
       {error && <p className="err-text">{error}</p>}
     </>
   )
-}
+})
 
 /** Своя картинка фона: выбрать файл и сразу включить её фоном. */
 async function pickWallpaper(): Promise<void> {
@@ -340,7 +687,7 @@ async function pickWallpaper(): Promise<void> {
 }
 
 /** «Свой цвет»: ползунок оттенка по радуге и поле для точного HEX. */
-function CustomColor({ value, onChange }: { value: string; onChange: (hex: string) => void }): React.JSX.Element {
+const CustomColor = memo(function CustomColor({ value, onChange }: { value: string; onChange: (hex: string) => void }): React.JSX.Element {
   const [text, setText] = useState(value)
   return (
     <div className="own-color">
@@ -372,328 +719,605 @@ function CustomColor({ value, onChange }: { value: string; onChange: (hex: strin
       />
     </div>
   )
+})
+
+// ---------- Изолированные разделы настроек (каждый подписан строго на свой срез состояния) ----------
+
+const SyncSettingsSection = memo(function SyncSettingsSection(): React.JSX.Element {
+  return (
+    <section className="sy-section">
+      <h2>Синхронизация</h2>
+      {window.masaki.incognito ? (
+        <p className="hint">В окне инкогнито синхронизации нет: ничего отсюда не уходит на Диск. Настройки, изменённые здесь, действуют, пока окно открыто.</p>
+      ) : (
+        <SyncSection />
+      )}
+    </section>
+  )
+})
+
+const PasswordsSettingsSection = memo(function PasswordsSettingsSection(): React.JSX.Element {
+  return (
+    <section>
+      <h2>Пароли</h2>
+      <PasswordsSummary />
+    </section>
+  )
+})
+
+const ClockSection = memo(function ClockSection({
+  scrollRef
+}: {
+  scrollRef: React.RefObject<HTMLDivElement | null>
+}): React.JSX.Element {
+  const clock = useStore((s) => s.settings.clock)
+  const setClock = (patch: Partial<ClockSettings>): void => {
+    const cur = useStore.getState().settings.clock
+    useStore.getState().setSettings({ clock: { ...cur, ...patch } })
+  }
+
+  // Когда раздел часов прокручен за пределы экрана, ставим стрелочные превью на паузу (0 тиков в фоне).
+  const gridRef = useRef<HTMLDivElement>(null)
+  const [visible, setVisible] = useState(true)
+  useEffect(() => {
+    const el = gridRef.current
+    if (!el) return
+    const io = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0]
+        if (entry) setVisible(entry.isIntersecting)
+      },
+      { root: scrollRef.current, rootMargin: '120px 0px' }
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [scrollRef])
+
+  return (
+    <section>
+      <h2>Часы на новой вкладке</h2>
+      <p className="hint">Стили по мотивам экрана блокировки Pixel. Нажмите на часы на новой вкладке, чтобы цифры «станцевали».</p>
+      <div ref={gridRef} className="clock-grid">
+        {clockStyles.map((st) => (
+          <button
+            key={st.id}
+            className={'clock-card' + (clock.style === st.id ? ' on' : '')}
+            aria-pressed={clock.style === st.id}
+            onClick={() => setClock({ style: st.id })}
+          >
+            <span className="clock-prev">
+              <Clock cfg={{ ...clock, style: st.id, size: 'dynamic' }} preview paused={!visible} />
+            </span>
+            <span className="clock-name">{st.name}</span>
+            <span className="clock-hint">{st.hint}</span>
+          </button>
+        ))}
+      </div>
+      <div className="set-row">
+        <span>Цвет</span>
+        <Seg<ClockColor>
+          label="Цвет часов"
+          value={clock.color}
+          onChange={(c) => setClock({ color: c })}
+          options={[
+            ['auto', 'Двухцветные'],
+            ['primary', 'Основной'],
+            ['tertiary', 'Дополнительный'],
+            ['neutral', 'Нейтральный']
+          ]}
+        />
+      </div>
+      <div className="set-row">
+        <span>Размер</span>
+        <Seg
+          label="Размер часов"
+          value={clock.size}
+          onChange={(size) => setClock({ size })}
+          options={[
+            ['dynamic', 'Крупные'],
+            ['small', 'Компактные']
+          ]}
+        />
+      </div>
+      {clock.style === 'flex' && (
+        <>
+          <div className="set-row">
+            <span>Форма цифр</span>
+            <Seg
+              label="Форма цифр"
+              value={clock.rounded ? 'r' : 's'}
+              onChange={(x) => setClock({ rounded: x === 'r' })}
+              options={[
+                ['r', 'Скруглённые'],
+                ['s', 'Острые']
+              ]}
+            />
+          </div>
+          <div className="set-row">
+            <span>Толщина</span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={clock.thickness}
+              aria-label="Толщина цифр"
+              onChange={(e) => setClock({ thickness: Number(e.target.value) })}
+            />
+          </div>
+        </>
+      )}
+    </section>
+  )
+})
+
+const AppearanceSection = memo(function AppearanceSection(): React.JSX.Element {
+  const scheme = useStore((s) => s.settings.scheme)
+  const palette = useStore((s) => s.settings.palette)
+  const customColor = useStore((s) => s.settings.customColor)
+  const glass = useStore((s) => s.settings.glass)
+  const background = useStore((s) => s.settings.background)
+  const set = useStore.getState().setSettings
+
+  return (
+    <section>
+      <h2>Оформление</h2>
+      <div className="set-row">
+        <span>Тема</span>
+        <Seg<Scheme>
+          label="Тема"
+          value={scheme}
+          onChange={(next) => set({ scheme: next })}
+          options={[
+            ['system', 'Как в Windows'],
+            ['light', 'Светлая'],
+            ['dark', 'Тёмная']
+          ]}
+        />
+      </div>
+      <div className="set-col">
+        <span className="set-l">Цвета</span>
+        <div className="swatches" role="radiogroup" aria-label="Палитра">
+          {SWATCH_LIST.map((sw) => (
+            <button
+              key={sw.id}
+              role="radio"
+              aria-checked={palette === sw.id}
+              className={'swatch' + (palette === sw.id ? ' on' : '')}
+              title={sw.name}
+              onClick={() => set({ palette: sw.id })}
+            >
+              <span style={{ background: sw.colors[0] }} />
+              <span style={{ background: sw.colors[1] }} />
+              <span style={{ background: sw.colors[2] }} />
+            </button>
+          ))}
+          <button
+            role="radio"
+            aria-checked={palette === 'wallpaper'}
+            className={'swatch wp' + (palette === 'wallpaper' ? ' on' : '')}
+            title="Из обоев: главный цвет фоновой картинки, как Material You на Pixel"
+            onClick={() => set({ palette: 'wallpaper' })}
+          >
+            <Icon name="image" />
+          </button>
+          <button
+            role="radio"
+            aria-checked={palette === 'custom'}
+            className={'swatch own' + (palette === 'custom' ? ' on' : '')}
+            title="Свой цвет"
+            style={{ background: customColor }}
+            onClick={() => set({ palette: 'custom' })}
+          >
+            <Icon name="add" />
+          </button>
+        </div>
+        <span className="swatch-name">
+          {palette === 'wallpaper'
+            ? 'Из обоев'
+            : palette === 'custom'
+              ? 'Свой цвет'
+              : (handmadeNames[palette as keyof typeof handmadeNames] ?? seedPresets[palette]?.name ?? '')}
+        </span>
+        {palette === 'custom' && <CustomColor value={customColor} onChange={(next) => set({ customColor: next })} />}
+      </div>
+      <div className="set-row">
+        <span>Стекло</span>
+        <Seg<GlassLevel>
+          label="Сила размытия"
+          value={glass}
+          onChange={(next) => set({ glass: next })}
+          options={[
+            ['s', 'Лёгкое'],
+            ['m', 'Среднее'],
+            ['l', 'Сильное']
+          ]}
+        />
+      </div>
+      <div className="set-row">
+        <span>Фон окна</span>
+        <Seg
+          label="Фон окна"
+          value={background}
+          onChange={(next) => {
+            if (next === 'custom') void pickWallpaper()
+            else set({ background: next })
+          }}
+          options={[
+            ['shapes', 'Фигуры'],
+            // Обои системы Masaki берёт только у Windows.
+            ...(window.masaki.platform === 'win32' ? [['wallpaper', 'Обои Windows'] as [BackgroundMode, string]] : []),
+            ['custom', 'Своя картинка']
+          ]}
+        />
+        {background === 'custom' && (
+          <button className="tonal" onClick={() => void pickWallpaper()}>
+            <Icon name="image" />
+            Другая картинка…
+          </button>
+        )}
+      </div>
+    </section>
+  )
+})
+
+const TabsSection = memo(function TabsSection(): React.JSX.Element {
+  const sleepAfter = useStore((s) => s.settings.sleepAfter)
+  const archiveAfter = useStore((s) => s.settings.archiveAfter)
+  const set = useStore.getState().setSettings
+  return (
+    <section>
+      <h2>Вкладки</h2>
+      <p className="hint">При запуске и открытии ссылки в фоне страница загружается только после выбора вкладки.</p>
+      <div className="set-row">
+        <span>
+          Выгружать неактивные вкладки из памяти
+          <small>Вкладка остаётся в списке и загружается при выборе. Музыка, звонки и страницы с несохранённым вводом продолжают работать.</small>
+        </span>
+        <Seg
+          label="Выгружать неактивные вкладки из памяти"
+          value={String(sleepAfter)}
+          onChange={(v) => set({ sleepAfter: Number(v) })}
+          options={[
+            ['0', 'Никогда'],
+            ['5', '5 мин'],
+            ['15', '15 мин'],
+            ['30', '30 мин'],
+            ['60', '1 ч']
+          ]}
+        />
+      </div>
+      <div className="set-row">
+        <span>
+          Убирать в архив неактивные вкладки
+          <small>Незакреплённые вкладки, которые давно не открывали, уходят в архив и ищутся в палитре (Ctrl+Shift+A). Группы и играющие вкладки не трогаются.</small>
+        </span>
+        <Seg
+          label="Убирать в архив"
+          value={String(archiveAfter)}
+          onChange={(v) => set({ archiveAfter: Number(v) })}
+          options={[
+            ['0', 'Никогда'],
+            ['12', 'Через 12 ч'],
+            ['24', 'Через сутки'],
+            ['168', 'Через неделю']
+          ]}
+        />
+      </div>
+    </section>
+  )
+})
+
+const SearchAiSection = memo(function SearchAiSection(): React.JSX.Element {
+  const aiDefault = useStore((s) => s.settings.aiDefault)
+  const set = useStore.getState().setSettings
+  return (
+    <section>
+      <h2>Поиск и AI Mode</h2>
+      <div className="set-row">
+        <span>
+          AI Mode включён при запуске
+          <small>Запросы из палитры сразу уходят в AI Mode Google</small>
+        </span>
+        <Switch label="AI Mode при запуске" on={aiDefault} onChange={(next) => set({ aiDefault: next })} />
+      </div>
+    </section>
+  )
+})
+
+const ChromeImportSection = memo(function ChromeImportSection({ tabId }: { tabId: string }): React.JSX.Element {
+  return (
+    <section>
+      <h2>Перенос из Chrome</h2>
+      <ChromeImport tabId={tabId} />
+    </section>
+  )
+})
+
+const ShortcutsSection = memo(function ShortcutsSection({
+  scrollRef,
+  tabId
+}: {
+  scrollRef: React.RefObject<HTMLDivElement | null>
+  tabId: string
+}): React.JSX.Element {
+  const scThemed = useStore((s) => s.settings.scThemed)
+  const shortcuts = useStore((s) => s.settings.shortcuts)
+  const onChange = useCallback((next: Shortcut[]) => useStore.getState().setSettings({ shortcuts: next }), [])
+  return (
+    <section>
+      <h2>Ярлыки новой вкладки</h2>
+      <p className="hint">Порядок меняется перетаскиванием — здесь или прямо на новой вкладке.</p>
+      <div className="set-row">
+        <span>
+          Плитки в цвете темы
+          <small>Все ярлыки — в цвете палитры Masaki, а не в цветах значков сайтов. Цвет, выбранный для плитки вручную, остаётся.</small>
+        </span>
+        <Switch label="Ярлыки в цвете темы" on={scThemed} onChange={(next) => useStore.getState().setSettings({ scThemed: next })} />
+      </div>
+      <ShortcutEditor scrollRef={scrollRef} tabId={tabId} draftKey="shortcutsDraft" items={shortcuts} onChange={onChange} addLabel="Добавить" />
+    </section>
+  )
+})
+
+const FavoritesSection = memo(function FavoritesSection({
+  scrollRef,
+  tabId
+}: {
+  scrollRef: React.RefObject<HTMLDivElement | null>
+  tabId: string
+}): React.JSX.Element {
+  const favThemed = useStore((s) => s.settings.favThemed)
+  const favorites = useStore((s) => s.settings.favorites)
+  const onChange = useCallback((next: Shortcut[]) => useStore.getState().setSettings({ favorites: next }), [])
+  return (
+    <section>
+      <h2>Избранное в боковой панели</h2>
+      <p className="hint">
+        Звёздочка рядом с кнопками навигации добавляет текущую страницу. Если избранного много, в панели оно
+        раскрывается плиткой «+N», а в палитре ищется по названию. Порядок меняется перетаскиванием — здесь или
+        прямо в панели.
+      </p>
+      <div className="set-row">
+        <span>
+          Плитки в цвете темы
+          <small>Все плитки избранного — в цвете палитры Masaki, а не в цветах значков сайтов. Цвет, выбранный для плитки вручную, остаётся.</small>
+        </span>
+        <Switch label="Плитки в цвете темы" on={favThemed} onChange={(next) => useStore.getState().setSettings({ favThemed: next })} />
+      </div>
+      <ShortcutEditor scrollRef={scrollRef} tabId={tabId} draftKey="favoritesDraft" items={favorites} onChange={onChange} addLabel="Добавить" />
+    </section>
+  )
+})
+
+const PermissionsSection = memo(function PermissionsSection({
+  scrollRef
+}: {
+  scrollRef: React.RefObject<HTMLDivElement | null>
+}): React.JSX.Element {
+  return (
+    <section>
+      <h2>Разрешения сайтов</h2>
+      <p className="hint">Что вы разрешили или запретили сайтам. Сбросьте решение — сайт спросит снова.</p>
+      <PermissionList scrollRef={scrollRef} />
+    </section>
+  )
+})
+
+const HistoryClearSection = memo(function HistoryClearSection(): React.JSX.Element {
+  return (
+    <section>
+      <h2>История</h2>
+      <div className="set-row">
+        <span>
+          Очистить историю посещений
+          <small>Подсказки палитры перестанут предлагать посещённые страницы</small>
+        </span>
+        <button
+          className="tonal"
+          onClick={() => {
+            window.masaki.history.clear()
+            useStore.setState({ history: [] })
+          }}
+        >
+          <Icon name="delete" />
+          Очистить
+        </button>
+      </div>
+    </section>
+  )
+})
+
+/**
+ * Плавное появление разделов настроек при прокрутке (как в истории и загрузках):
+ * работает напрямую через DOM-классы без лишних перерисовок React; при первом открытии
+ * и мгновенном восстановлении позиции вкладки анимация не срабатывает.
+ */
+function useSectionReveal(scrollRef: React.RefObject<HTMLDivElement | null>, tabId: string): void {
+  useLayoutEffect(() => {
+    const scrollEl = scrollRef.current
+    if (!scrollEl || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+
+    let prevTop = scrollEl.scrollTop
+    let scrolling = false
+    let dir: 'down' | 'up' = 'down'
+    let raf = 0
+    let idle = 0
+    const visible = new WeakSet<Element>()
+
+    const update = (animate: boolean): void => {
+      const inner = scrollEl.firstElementChild
+      if (!inner) return
+      const visTop = scrollEl.scrollTop
+      const visBottom = visTop + scrollEl.clientHeight
+      const sections = inner.children
+      for (let i = 0; i < sections.length; i++) {
+        const sec = sections[i] as HTMLElement
+        if (sec.tagName !== 'SECTION') continue
+        // Высокие разделы с виртуализованными списками анимируют сами строки — не поднимаем весь раздел в GPU-слой.
+        if (sec.offsetHeight > 1200) {
+          visible.add(sec)
+          sec.classList.remove('dlp-off', 'dlp-off-top', 'dlp-off-bot', 'dlp-enter-down', 'dlp-enter-up')
+          continue
+        }
+        const top = sec.offsetTop
+        const bottom = top + sec.offsetHeight
+        const inView = bottom > visTop && top < visBottom
+        if (!inView) {
+          visible.delete(sec)
+          sec.classList.remove('dlp-enter-down', 'dlp-enter-up')
+          sec.classList.add('dlp-off', bottom <= visTop ? 'dlp-off-top' : 'dlp-off-bot')
+          sec.classList.remove(bottom <= visTop ? 'dlp-off-bot' : 'dlp-off-top')
+        } else if (!visible.has(sec)) {
+          visible.add(sec)
+          sec.classList.remove('dlp-off', 'dlp-off-top', 'dlp-off-bot')
+          if (animate && scrolling && scrollEl.dataset.restoring !== '1') {
+            sec.classList.remove('dlp-enter-down', 'dlp-enter-up')
+            sec.classList.add(dir === 'down' ? 'dlp-enter-down' : 'dlp-enter-up')
+          } else {
+            sec.classList.remove('dlp-enter-down', 'dlp-enter-up')
+          }
+        }
+      }
+    }
+
+    update(false)
+
+    const onScroll = (): void => {
+      const nowTop = scrollEl.scrollTop
+      if (scrollEl.dataset.restoring === '1') {
+        scrolling = false
+        prevTop = nowTop
+      } else {
+        const delta = nowTop - prevTop
+        if (Math.abs(delta) >= 0.5) {
+          scrolling = true
+          dir = delta > 0 ? 'down' : 'up'
+          prevTop = nowTop
+          window.clearTimeout(idle)
+          idle = window.setTimeout(() => {
+            scrolling = false
+          }, 160)
+        }
+      }
+      if (raf) return
+      raf = window.requestAnimationFrame(() => {
+        raf = 0
+        update(true)
+      })
+    }
+
+    const onAnimEnd = (e: AnimationEvent): void => {
+      const target = e.target
+      if (target instanceof HTMLElement && target.tagName === 'SECTION') {
+        target.classList.remove('dlp-enter-down', 'dlp-enter-up')
+      }
+    }
+
+    scrollEl.addEventListener('scroll', onScroll, { passive: true })
+    scrollEl.addEventListener('animationend', onAnimEnd)
+    const ro = new ResizeObserver(() => update(false))
+    ro.observe(scrollEl)
+    if (scrollEl.firstElementChild) ro.observe(scrollEl.firstElementChild)
+
+    return () => {
+      scrollEl.removeEventListener('scroll', onScroll)
+      scrollEl.removeEventListener('animationend', onAnimEnd)
+      ro.disconnect()
+      if (raf) window.cancelAnimationFrame(raf)
+      window.clearTimeout(idle)
+    }
+  }, [scrollRef, tabId])
 }
 
 export function SettingsPage(): React.JSX.Element {
-  const settings = useStore((s) => s.settings)
-  const set = useStore.getState().setSettings
-  const clock = settings.clock
-  const setClock = (patch: Partial<ClockSettings>): void => set({ clock: { ...clock, ...patch } })
+  const tabId = useStore((s) => s.activeId)
+  const scrollRef = useRef<HTMLDivElement>(null)
   const v = window.masaki.versions
 
+  // Сохранение и мгновенное (до первого кадра) восстановление позиции прокрутки при возврате на вкладку.
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    pruneSettingsProgress(new Set(useStore.getState().tabs.map((t) => t.id)))
+
+    const savedTop = getSettingsProgress(tabId).scrollTop
+    let userScrolled = false
+    let settleTimer = 0
+    let restoreRaf = 0
+
+    if (savedTop > 0) {
+      el.dataset.restoring = '1'
+      el.scrollTop = savedTop
+      el.dispatchEvent(new Event('masaki:scroll-restore'))
+      restoreRaf = window.requestAnimationFrame(() => {
+        restoreRaf = 0
+        delete el.dataset.restoring
+      })
+    }
+
+    const onScroll = (): void => {
+      if (el.dataset.restoring === '1') return
+      userScrolled = true
+      patchSettingsProgress(tabId, { scrollTop: el.scrollTop })
+    }
+
+    // Если при возврате какой-то фоновый раздел успел дорасти в первые 300 мс, удерживаем сохранённую позицию.
+    let ro: ResizeObserver | null = null
+    if (savedTop > 0 && el.firstElementChild) {
+      ro = new ResizeObserver(() => {
+        if (userScrolled) return
+        if (Math.abs(el.scrollTop - savedTop) > 2 && el.scrollHeight >= savedTop + el.clientHeight * 0.25) {
+          el.dataset.restoring = '1'
+          el.scrollTop = savedTop
+          el.dispatchEvent(new Event('masaki:scroll-restore'))
+          window.requestAnimationFrame(() => {
+            delete el.dataset.restoring
+          })
+        }
+      })
+      ro.observe(el.firstElementChild)
+      settleTimer = window.setTimeout(() => {
+        ro?.disconnect()
+        ro = null
+      }, 320)
+    }
+
+    el.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      el.removeEventListener('scroll', onScroll)
+      ro?.disconnect()
+      if (restoreRaf) window.cancelAnimationFrame(restoreRaf)
+      window.clearTimeout(settleTimer)
+      delete el.dataset.restoring
+      if (userScrolled || el.scrollTop > 0) {
+        patchSettingsProgress(tabId, { scrollTop: el.scrollTop })
+      }
+      pruneSettingsProgress(new Set(useStore.getState().tabs.map((t) => t.id)))
+    }
+  }, [tabId])
+
+  useSectionReveal(scrollRef, tabId)
+
   return (
-    <div className="settings">
+    <div className="settings" ref={scrollRef}>
       <div className="set-inner">
         <h1>Настройки</h1>
 
-        <section className="sy-section">
-          <h2>Синхронизация</h2>
-          {window.masaki.incognito ? (
-            <p className="hint">В окне инкогнито синхронизации нет: ничего отсюда не уходит на Диск. Настройки, изменённые здесь, действуют, пока окно открыто.</p>
-          ) : (
-            <SyncSection />
-          )}
-        </section>
-
-        <section>
-          <h2>Пароли</h2>
-          <PasswordsSummary />
-        </section>
-
-        <section>
-          <h2>Часы на новой вкладке</h2>
-          <p className="hint">Стили по мотивам экрана блокировки Pixel. Нажмите на часы на новой вкладке, чтобы цифры «станцевали».</p>
-          <div className="clock-grid">
-            {clockStyles.map((st) => (
-              <button
-                key={st.id}
-                className={'clock-card' + (clock.style === st.id ? ' on' : '')}
-                aria-pressed={clock.style === st.id}
-                onClick={() => setClock({ style: st.id })}
-              >
-                <span className="clock-prev">
-                  <Clock cfg={{ ...clock, style: st.id, size: 'dynamic' }} preview />
-                </span>
-                <span className="clock-name">{st.name}</span>
-                <span className="clock-hint">{st.hint}</span>
-              </button>
-            ))}
-          </div>
-          <div className="set-row">
-            <span>Цвет</span>
-            <Seg<ClockColor>
-              label="Цвет часов"
-              value={clock.color}
-              onChange={(c) => setClock({ color: c })}
-              options={[
-                ['auto', 'Двухцветные'],
-                ['primary', 'Основной'],
-                ['tertiary', 'Дополнительный'],
-                ['neutral', 'Нейтральный']
-              ]}
-            />
-          </div>
-          <div className="set-row">
-            <span>Размер</span>
-            <Seg
-              label="Размер часов"
-              value={clock.size}
-              onChange={(size) => setClock({ size })}
-              options={[
-                ['dynamic', 'Крупные'],
-                ['small', 'Компактные']
-              ]}
-            />
-          </div>
-          {clock.style === 'flex' && (
-            <>
-              <div className="set-row">
-                <span>Форма цифр</span>
-                <Seg
-                  label="Форма цифр"
-                  value={clock.rounded ? 'r' : 's'}
-                  onChange={(x) => setClock({ rounded: x === 'r' })}
-                  options={[
-                    ['r', 'Скруглённые'],
-                    ['s', 'Острые']
-                  ]}
-                />
-              </div>
-              <div className="set-row">
-                <span>Толщина</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={clock.thickness}
-                  aria-label="Толщина цифр"
-                  onChange={(e) => setClock({ thickness: Number(e.target.value) })}
-                />
-              </div>
-            </>
-          )}
-        </section>
-
-        <section>
-          <h2>Оформление</h2>
-          <div className="set-row">
-            <span>Тема</span>
-            <Seg<Scheme>
-              label="Тема"
-              value={settings.scheme}
-              onChange={(scheme) => set({ scheme })}
-              options={[
-                ['system', 'Как в Windows'],
-                ['light', 'Светлая'],
-                ['dark', 'Тёмная']
-              ]}
-            />
-          </div>
-          <div className="set-col">
-            <span className="set-l">Цвета</span>
-            <div className="swatches" role="radiogroup" aria-label="Палитра">
-              {[...handmadeIds, ...Object.keys(seedPresets)].map((id) => {
-                const sw = swatchOf(id)
-                return (
-                  <button
-                    key={id}
-                    role="radio"
-                    aria-checked={settings.palette === id}
-                    className={'swatch' + (settings.palette === id ? ' on' : '')}
-                    title={handmadeNames[id as keyof typeof handmadeNames] ?? seedPresets[id].name}
-                    onClick={() => set({ palette: id })}
-                  >
-                    <span style={{ background: sw[0] }} />
-                    <span style={{ background: sw[1] }} />
-                    <span style={{ background: sw[2] }} />
-                  </button>
-                )
-              })}
-              <button
-                role="radio"
-                aria-checked={settings.palette === 'wallpaper'}
-                className={'swatch wp' + (settings.palette === 'wallpaper' ? ' on' : '')}
-                title="Из обоев: главный цвет фоновой картинки, как Material You на Pixel"
-                onClick={() => set({ palette: 'wallpaper' })}
-              >
-                <Icon name="image" />
-              </button>
-              <button
-                role="radio"
-                aria-checked={settings.palette === 'custom'}
-                className={'swatch own' + (settings.palette === 'custom' ? ' on' : '')}
-                title="Свой цвет"
-                style={{ background: settings.customColor }}
-                onClick={() => set({ palette: 'custom' })}
-              >
-                <Icon name="add" />
-              </button>
-            </div>
-            <span className="swatch-name">
-              {settings.palette === 'wallpaper'
-                ? 'Из обоев'
-                : settings.palette === 'custom'
-                  ? 'Свой цвет'
-                  : (handmadeNames[settings.palette as keyof typeof handmadeNames] ?? seedPresets[settings.palette]?.name ?? '')}
-            </span>
-            {settings.palette === 'custom' && <CustomColor value={settings.customColor} onChange={(customColor) => set({ customColor })} />}
-          </div>
-          <div className="set-row">
-            <span>Стекло</span>
-            <Seg<GlassLevel>
-              label="Сила размытия"
-              value={settings.glass}
-              onChange={(glass) => set({ glass })}
-              options={[
-                ['s', 'Лёгкое'],
-                ['m', 'Среднее'],
-                ['l', 'Сильное']
-              ]}
-            />
-          </div>
-          <div className="set-row">
-            <span>Фон окна</span>
-            <Seg
-              label="Фон окна"
-              value={settings.background}
-              onChange={(background) => {
-                if (background === 'custom') void pickWallpaper()
-                else set({ background })
-              }}
-              options={[
-                ['shapes', 'Фигуры'],
-                // Обои системы Masaki берёт только у Windows.
-                ...(window.masaki.platform === 'win32' ? [['wallpaper', 'Обои Windows'] as [BackgroundMode, string]] : []),
-                ['custom', 'Своя картинка']
-              ]}
-            />
-            {settings.background === 'custom' && (
-              <button className="tonal" onClick={() => void pickWallpaper()}>
-                <Icon name="image" />
-                Другая картинка…
-              </button>
-            )}
-          </div>
-        </section>
-
-        <section>
-          <h2>Вкладки</h2>
-          <p className="hint">При запуске и открытии ссылки в фоне страница загружается только после выбора вкладки.</p>
-          <div className="set-row">
-            <span>
-              Выгружать неактивные вкладки из памяти
-              <small>Вкладка остаётся в списке и загружается при выборе. Музыка, звонки и страницы с несохранённым вводом продолжают работать.</small>
-            </span>
-            <Seg
-              label="Выгружать неактивные вкладки из памяти"
-              value={String(settings.sleepAfter)}
-              onChange={(v) => set({ sleepAfter: Number(v) })}
-              options={[
-                ['0', 'Никогда'],
-                ['5', '5 мин'],
-                ['15', '15 мин'],
-                ['30', '30 мин'],
-                ['60', '1 ч']
-              ]}
-            />
-          </div>
-          <div className="set-row">
-            <span>
-              Убирать в архив неактивные вкладки
-              <small>Незакреплённые вкладки, которые давно не открывали, уходят в архив и ищутся в палитре (Ctrl+Shift+A). Группы и играющие вкладки не трогаются.</small>
-            </span>
-            <Seg
-              label="Убирать в архив"
-              value={String(settings.archiveAfter)}
-              onChange={(v) => set({ archiveAfter: Number(v) })}
-              options={[
-                ['0', 'Никогда'],
-                ['12', 'Через 12 ч'],
-                ['24', 'Через сутки'],
-                ['168', 'Через неделю']
-              ]}
-            />
-          </div>
-        </section>
-
-        <section>
-          <h2>Поиск и AI Mode</h2>
-          <div className="set-row">
-            <span>
-              AI Mode включён при запуске
-              <small>Запросы из палитры сразу уходят в AI Mode Google</small>
-            </span>
-            <Switch label="AI Mode при запуске" on={settings.aiDefault} onChange={(aiDefault) => set({ aiDefault })} />
-          </div>
-        </section>
-
-        <section>
-          <h2>Перенос из Chrome</h2>
-          <ChromeImport />
-        </section>
-
-        <section>
-          <h2>Ярлыки новой вкладки</h2>
-          <p className="hint">Порядок меняется перетаскиванием — здесь или прямо на новой вкладке.</p>
-          <div className="set-row">
-            <span>
-              Плитки в цвете темы
-              <small>Все ярлыки — в цвете палитры Masaki, а не в цветах значков сайтов. Цвет, выбранный для плитки вручную, остаётся.</small>
-            </span>
-            <Switch label="Ярлыки в цвете темы" on={settings.scThemed} onChange={(scThemed) => set({ scThemed })} />
-          </div>
-          <ShortcutEditor items={settings.shortcuts} onChange={(shortcuts) => set({ shortcuts })} addLabel="Добавить" />
-        </section>
-
-        <section>
-          <h2>Избранное в боковой панели</h2>
-          <p className="hint">
-            Звёздочка рядом с кнопками навигации добавляет текущую страницу. Если избранного много, в панели оно
-            раскрывается плиткой «+N», а в палитре ищется по названию. Порядок меняется перетаскиванием — здесь или
-            прямо в панели.
-          </p>
-          <div className="set-row">
-            <span>
-              Плитки в цвете темы
-              <small>Все плитки избранного — в цвете палитры Masaki, а не в цветах значков сайтов. Цвет, выбранный для плитки вручную, остаётся.</small>
-            </span>
-            <Switch label="Плитки в цвете темы" on={settings.favThemed} onChange={(favThemed) => set({ favThemed })} />
-          </div>
-          <ShortcutEditor items={settings.favorites} onChange={(favorites) => set({ favorites })} addLabel="Добавить" />
-        </section>
-
-        <section>
-          <h2>Разрешения сайтов</h2>
-          <p className="hint">Что вы разрешили или запретили сайтам. Сбросьте решение — сайт спросит снова.</p>
-          <PermissionList />
-        </section>
-
-        <AppsSection />
-        <HandlersSection />
-
-        <section>
-          <h2>История</h2>
-          <div className="set-row">
-            <span>
-              Очистить историю посещений
-              <small>Подсказки палитры перестанут предлагать посещённые страницы</small>
-            </span>
-            <button
-              className="tonal"
-              onClick={() => {
-                window.masaki.history.clear()
-                useStore.setState({ history: [] })
-              }}
-            >
-              <Icon name="delete" />
-              Очистить
-            </button>
-          </div>
-        </section>
-
+        <SyncSettingsSection />
+        <PasswordsSettingsSection />
+        <ClockSection scrollRef={scrollRef} />
+        <AppearanceSection />
+        <TabsSection />
+        <SearchAiSection />
+        <ChromeImportSection tabId={tabId} />
+        <ShortcutsSection scrollRef={scrollRef} tabId={tabId} />
+        <FavoritesSection scrollRef={scrollRef} tabId={tabId} />
+        <PermissionsSection scrollRef={scrollRef} />
+        <AppsSection scrollRef={scrollRef} />
+        <HandlersSection scrollRef={scrollRef} />
+        <HistoryClearSection />
         <DefaultBrowser />
-        <AiControl on={settings.aiControl} onChange={(aiControl) => set({ aiControl })} />
-
+        <AiControlSection />
         <About versions={v} />
       </div>
     </div>
@@ -722,7 +1346,7 @@ export function updateText(u: UpdateState | null): string {
 }
 
 /** Версия Masaki и его обновления: проверить, скачанное — поставить, что нового — на странице выпуска. */
-function About({ versions: v }: { versions: { chrome: string; electron: string; node: string } }): React.JSX.Element {
+const About = memo(function About({ versions: v }: { versions: { chrome: string; electron: string; node: string } }): React.JSX.Element {
   const u = useStore((s) => s.update)
   const busy = u?.status === 'checking' || u?.status === 'downloading'
   return (
@@ -768,14 +1392,19 @@ function About({ versions: v }: { versions: { chrome: string; electron: string; 
       </p>
     </section>
   )
-}
+})
 
 /** Masaki среди браузеров Windows. Последний шаг — «Установить по умолчанию» в Параметрах: его Windows оставляет пользователю. */
-function DefaultBrowser(): React.JSX.Element | null {
-  const [st, setSt] = useState<DefaultBrowserState | null>(null)
+const DefaultBrowser = memo(function DefaultBrowser(): React.JSX.Element | null {
+  const [st, setSt] = useState<DefaultBrowserState | null>(() => settingsDataCache.defaultBrowser)
   const [err, setErr] = useState<string | null>(null)
   useEffect(() => {
-    const check = (): void => void window.masaki.system.defaultBrowser().then(setSt)
+    const check = (): void => {
+      void window.masaki.system.defaultBrowser().then((next) => {
+        settingsDataCache.defaultBrowser = next
+        setSt(next)
+      })
+    }
     check()
     // Выбирают в Параметрах Windows: вернулись в окно — смотрим снова.
     window.addEventListener('focus', check)
@@ -809,13 +1438,17 @@ function DefaultBrowser(): React.JSX.Element | null {
       {err && <p className="err-text">{err}</p>}
     </section>
   )
-}
+})
 
 /** Порт отладки для ИИ-агентов: ключ Chromium, поэтому включается и выключается с перезапуска. */
-function AiControl({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }): React.JSX.Element {
-  const [st, setSt] = useState<AiControlState | null>(null)
+const AiControlSection = memo(function AiControlSection(): React.JSX.Element {
+  const on = useStore((s) => s.settings.aiControl)
+  const [st, setSt] = useState<AiControlState | null>(() => settingsDataCache.aiControl)
   useEffect(() => {
-    void window.masaki.system.aiControl().then(setSt)
+    void window.masaki.system.aiControl().then((next) => {
+      settingsDataCache.aiControl = next
+      setSt(next)
+    })
   }, [])
   const active = !!st?.port
   return (
@@ -830,7 +1463,7 @@ function AiControl({ on, onChange }: { on: boolean; onChange: (v: boolean) => vo
             компьютере, поэтому включайте, когда нужно.
           </small>
         </span>
-        <Switch label="Управление для ИИ" on={on} onChange={onChange} />
+        <Switch label="Управление для ИИ" on={on} onChange={(next) => useStore.getState().setSettings({ aiControl: next })} />
       </div>
       {st && on !== active && (
         <div className="sy-warn">
@@ -846,4 +1479,4 @@ function AiControl({ on, onChange }: { on: boolean; onChange: (v: boolean) => vo
       {st && on && active && st.listening && <p className="hint">Агент подключается к http://127.0.0.1:{st.port}</p>}
     </section>
   )
-}
+})
