@@ -1127,7 +1127,9 @@ input {
   text-align: left;
   transition:
     background-color 0.15s,
-    border-radius 0.4s var(--spring);
+    color 0.15s,
+    border-radius 0.4s var(--spring),
+    transform 0.35s var(--snap);
 }
 .mi:not(:disabled):not(.zoom-row):hover {
   background: var(--pc);
@@ -4203,13 +4205,16 @@ svg[data-stroke='1'] {
 .abar-nav .ib:not(:disabled):hover {
   background: var(--pc);
   color: var(--on-pc);
+  border-radius: 34%;
+  transform: scale(1.07);
 }
 /* Нажатая кнопка группы растягивается и скругляется — как в M3 Expressive. */
-.can-back .an-b:not(:disabled):active,
-.can-fwd .an-f:not(:disabled):active {
+.can-back .abar-nav .an-b:not(:disabled):active,
+.can-fwd .abar-nav .an-f:not(:disabled):active {
   width: 52px;
   border-radius: 20px;
   transform: none;
+  transition-duration: 0.12s;
 }
 
 /* Поле адреса: фавикон / щит HTTP + текст ссылки + звезда при наведении или в избранном. */
@@ -4255,13 +4260,13 @@ svg[data-stroke='1'] {
     transform 0.35s var(--snap),
     color 0.2s;
 }
-.abar .a-lead:hover {
-  background: var(--hov);
+.abar .a-lead:not(:disabled):hover {
+  background: var(--hov-hi);
   color: var(--on-surface);
   border-radius: 34%;
   transform: scale(1.08);
 }
-.abar .a-lead:active {
+.abar .a-lead:not(:disabled):active {
   border-radius: 26%;
   transform: scale(0.86);
   transition-duration: 0.12s;
@@ -4329,6 +4334,17 @@ svg[data-stroke='1'] {
   width: 18px;
   height: 18px;
 }
+.abar .a-star:not(:disabled):hover {
+  background: var(--pc);
+  color: var(--on-pc);
+  border-radius: 34%;
+  transform: scale(1.08);
+}
+.abar .a-star:not(:disabled):active {
+  border-radius: 26%;
+  transform: scale(0.86);
+  transition-duration: 0.12s;
+}
 
 /* Сплит «Эта страница» (⟳ | ▾) — примитив M3 Expressive Split Button. */
 .a-split {
@@ -4361,17 +4377,6 @@ svg[data-stroke='1'] {
     transform 0.35s var(--snap),
     width 0.45s var(--spring);
 }
-.sp-btn:not(:disabled):hover {
-  background: var(--pc);
-  color: var(--on-pc);
-  border-radius: 14px;
-  transform: scale(1.03);
-}
-.sp-btn:not(:disabled):active {
-  border-radius: 10px;
-  transform: scale(0.91);
-  transition-duration: 0.12s;
-}
 .sp-btn svg {
   width: 19px;
   height: 19px;
@@ -4403,33 +4408,12 @@ svg[data-stroke='1'] {
   width: 36px;
   border-radius: 18px;
 }
-.abar.menu-open .a-split .sp-more {
-  background: var(--sc);
-  color: var(--on-sc);
-  border-radius: 20px;
-}
-.abar.menu-open:not(.two-floor) .a-split .sp-more {
-  width: 36px;
-}
-.abar.menu-open .a-split .sp-more:hover {
-  background: var(--pc);
-  color: var(--on-pc);
-}
-.abar.menu-open .a-split .sp-more .chev {
-  transform: rotate(180deg);
-}
-.abar.menu-open .a-split .sp-more:hover .chev {
-  transform: rotate(180deg) translateY(1.5px);
-}
 
 /* Автопереход в 2 этажа (3a) при нехватке места под ссылку (< 96 px). */
 .abar-side.two-floor .ad-wrap {
   order: 1;
   flex: 0 0 100%;
   margin-bottom: 4px;
-}
-.abar-side.two-floor .ad-wrap:hover {
-  background: transparent;
 }
 .abar-side.two-floor .abar-nav {
   order: 2;
@@ -4464,6 +4448,33 @@ svg[data-stroke='1'] {
 }
 .abar-side.two-floor.f2-tight .a-split .sp-more {
   padding: 0;
+}
+/* Открытое состояние сплита — полная пилюля 20 px поверх раскладок 1/2 этажей (как в M3 Expressive). */
+.abar.menu-open .a-split .sp-more {
+  background: var(--sc);
+  color: var(--on-sc);
+  border-radius: 20px;
+}
+.abar.menu-open:not(.two-floor) .a-split .sp-more {
+  width: 36px;
+}
+.abar.menu-open .a-split .sp-more .chev {
+  transform: rotate(180deg);
+}
+.abar.menu-open .a-split .sp-more:not(:disabled):hover .chev {
+  transform: rotate(180deg) translateY(1.5px);
+}
+/* Ховер и нажатие сплита (0,5,0) — выше всех раскладок 1/2 этажей, nonweb и menu-open. */
+.app .abar .a-split .sp-btn:not(:disabled):hover {
+  background: var(--pc);
+  color: var(--on-pc);
+  border-radius: 14px;
+  transform: scale(1.03);
+}
+.app .abar .a-split .sp-btn:not(:disabled):active {
+  border-radius: 10px;
+  transform: scale(0.91);
+  transition-duration: 0.12s;
 }
 
 /* ---------- Избранное: формы M3 остаются, цвет спокойнее; при наведении «оживает» ---------- */
@@ -6457,6 +6468,7 @@ svg[data-stroke='1'] {
 }
 .ib.ext-act:not(:disabled):hover {
   background: var(--pc);
+  color: var(--on-pc);
   border-radius: 34%;
   transform: scale(1.07);
 }
@@ -6497,12 +6509,6 @@ svg[data-stroke='1'] {
 .pop.page-pop {
   transition: top 0.42s var(--spring);
 }
-.dark .pop.page-pop {
-  background: color-mix(in srgb, var(--wall) 74%, rgba(255, 255, 255, 0.05));
-}
-.light .pop.page-pop {
-  background: color-mix(in srgb, #ffffff 68%, color-mix(in srgb, var(--wall) 52%, transparent));
-}
 .page-qa {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -6537,21 +6543,25 @@ svg[data-stroke='1'] {
 .page-qa button:last-child {
   border-radius: 4px 16px 16px 4px;
 }
+.page-qa button.on,
+.page-qa button.copied {
+  background: var(--pc);
+  color: var(--on-pc);
+}
 .page-qa button:not(:disabled):hover {
   background: var(--pc);
   color: var(--on-pc);
   border-radius: 14px;
   transform: translateY(-2px);
 }
+.page-qa button:is(.on, .copied):not(:disabled):hover {
+  background: color-mix(in srgb, var(--primary) 22%, var(--pc));
+  color: var(--on-pc);
+}
 .page-qa button:not(:disabled):active {
   border-radius: 10px;
   transform: scale(0.91);
   transition-duration: 0.12s;
-}
-.page-qa button.on,
-.page-qa button.copied {
-  background: var(--pc);
-  color: var(--on-pc);
 }
 .page-qa svg {
   width: 20px;
@@ -6594,11 +6604,16 @@ svg[data-stroke='1'] {
   align-items: center;
   transition:
     background-color 0.2s,
-    border-radius 0.45s var(--spring);
+    border-radius 0.45s var(--spring),
+    transform 0.35s var(--snap);
 }
 .ext-row:hover {
-  background: var(--hov);
+  background: var(--hov-hi);
   border-radius: 12px;
+}
+.ext-row:has(.ext-row-main:active) {
+  transform: scale(0.97);
+  transition-duration: 0.12s;
 }
 .ext-row-main {
   flex: 1;
@@ -6654,6 +6669,22 @@ svg[data-stroke='1'] {
   opacity: 1;
   background: var(--pc);
   color: var(--on-pc);
+}
+.ib.ext-pin:not(:disabled):hover {
+  opacity: 1;
+  background: var(--pc);
+  color: var(--on-pc);
+  border-radius: 34%;
+  transform: scale(1.07);
+}
+.ib.ext-pin.on:not(:disabled):hover {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+.ib.ext-pin:not(:disabled):active {
+  border-radius: 26%;
+  transform: scale(0.86);
+  transition-duration: 0.12s;
 }
 .ext-card-ic {
   width: 56px;
@@ -7516,8 +7547,11 @@ svg[data-ic='history'] > :is(path, .ic-p) {
 :is(.ib, .ext-pin):not(:disabled):hover svg:is([data-ic='pin'], [data-ic='pinFilled']) > :is(path, .ic-p) {
   transform: rotate(-18deg) scale(1.08);
 }
-:is(.page-qa button, .mi):not(:disabled):hover svg:is([data-ic='qr'], [data-ic='translate'], [data-ic='tune'], [data-ic='extension']) > :is(path, .ic-p) {
+:is(.page-qa button, .mi, .a-lead):not(:disabled):hover svg:is([data-ic='qr'], [data-ic='translate'], [data-ic='tune'], [data-ic='extension'], [data-ic='shieldAlert'], [data-ic='check']) > :is(path, .ic-p) {
   transform: scale(1.12);
+}
+:is(.page-qa button, .mi):not(:disabled):hover svg[data-ic='openInNew'] > :is(path, .ic-p) {
+  transform: translate(1.5px, -1.5px) scale(1.08);
 }
 @keyframes ic-wiggle {
   30% {
@@ -7834,6 +7868,12 @@ svg[data-ic='history'] > :is(path, .ic-p) {
   border-radius: 34%;
   transform: scale(1.08);
   opacity: 1;
+}
+.abar .a-lead.insecure:not(:disabled):active,
+.a-lock.insecure:not(:disabled):active {
+  border-radius: 26%;
+  transform: scale(0.86);
+  transition-duration: 0.12s;
 }
 .si-head.insecure { color: var(--err); }
 
