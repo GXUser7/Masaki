@@ -4394,19 +4394,19 @@ svg[data-stroke='1'] {
 .a-split .sp-main {
   width: 36px;
   padding: 0;
-  border-radius: 18px 4px 4px 18px;
+  border-radius: 20px 4px 4px 20px;
 }
 .a-split .sp-more {
   width: 26px;
   padding: 0;
-  border-radius: 4px 18px 18px 4px;
+  border-radius: 4px 20px 20px 4px;
 }
 .a-split .sp-lbl {
   display: none;
 }
 .abar.nonweb .a-split .sp-more {
-  width: 36px;
-  border-radius: 18px;
+  width: 40px;
+  border-radius: 20px;
 }
 
 /* Автопереход в 2 этажа (3a) при нехватке места под ссылку (< 96 px). */
@@ -4456,13 +4456,26 @@ svg[data-stroke='1'] {
   border-radius: 20px;
 }
 .abar.menu-open:not(.two-floor) .a-split .sp-more {
-  width: 36px;
+  width: 40px;
 }
 .abar.menu-open .a-split .sp-more .chev {
   transform: rotate(180deg);
 }
 .abar.menu-open .a-split .sp-more:not(:disabled):hover .chev {
   transform: rotate(180deg) translateY(1.5px);
+}
+/* В нижнем доке меню раскрывается вверх — стрелка смотрит вверх в покое и вниз при открытом меню. */
+.abar-cap .a-split .sp-more .chev {
+  transform: rotate(180deg);
+}
+.abar-cap .a-split .sp-more:not(:disabled):hover .chev {
+  transform: rotate(180deg) translateY(1.5px);
+}
+.abar-cap.menu-open .a-split .sp-more .chev {
+  transform: none;
+}
+.abar-cap.menu-open .a-split .sp-more:not(:disabled):hover .chev {
+  transform: translateY(1.5px);
 }
 /* Ховер и нажатие сплита (0,5,0) — выше всех раскладок 1/2 этажей, nonweb и menu-open. */
 .app .abar .a-split .sp-btn:not(:disabled):hover {
