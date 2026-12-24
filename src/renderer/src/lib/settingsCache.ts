@@ -9,7 +9,8 @@ export interface SettingsTabProgress {
   chromeDir?: string
   chromeWhat?: { bookmarks: boolean; shortcuts: boolean; history: boolean }
   shortcutsDraft?: { title: string; url: string }
-  favoritesDraft?: { title: string; url: string }
+  favoritesDraft?: { title: string; url: string; folder?: string }
+  favoritesFilter?: string
 }
 
 const tabProgress = new Map<string, SettingsTabProgress>()

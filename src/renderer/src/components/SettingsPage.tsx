@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   AI_PORT,
   type AiControlState,
@@ -14,13 +15,15 @@ import {
   type UpdateState,
   type WebHandler
 } from '../../../shared/types'
-import { handmadeIds, handmadeNames, hueOf, seedFromHue, seedPresets, swatchOf } from '../lib/theme'
+import { handmadeIds, handmadeNames, pairFromSeed, seedPresets, swatchOf } from '../lib/theme'
+import { assignFavoriteFolder, deleteFavoriteFolder, folderNames, renameFavoriteFolder, ungroupFavoriteFolder } from '../lib/favoriteFolders'
 import { moveTiles, tileKeys } from '../lib/reorder'
 import { getSettingsProgress, patchSettingsProgress, pruneSettingsProgress, settingsDataCache } from '../lib/settingsCache'
 import { useStore } from '../store'
 import { Clock, clockStyles } from './Clock'
 import { VirtualList, type RowAnim } from './FeedList'
 import { Icon } from './Icon'
+import type { MenuEntry } from './Menu'
 import { PasswordsSummary } from './PasswordsPage'
 import { PermissionList } from './Permissions'
 import { SyncSection } from './SyncSection'
@@ -72,6 +75,7 @@ function Switch({ on, onChange, label }: { on: boolean; onChange: (v: boolean) =
 
 const AppRow = memo(function AppRow({
   app: a,
+  onOpen,
   onShortcut,
   onRemove,
   animCls,
@@ -79,7 +83,8 @@ const AppRow = memo(function AppRow({
   top
 }: {
   app: AppInfo
-  onShortcut: (id: string) => void
+  onOpen: (id: string) => void
+  onShortcut: (a: AppInfo) => void
   onRemove: (id: string) => void
   animCls: string
   animDelay: number
@@ -87,7 +92,7 @@ const AppRow = memo(function AppRow({
 }): React.JSX.Element {
   return (
     <div
-      className={'sc-item' + (animCls ? ' ' + animCls : '')}
+      className={'sc-item app-row' + (animCls ? ' ' + animCls : '')}
       style={{ top, ...(animDelay ? { animationDelay: `${animDelay}ms` } : undefined) }}
     >
       {a.icon ? <img className="sc-ic" src={a.icon} alt="" draggable={false} /> : <Icon name="globe" />}
@@ -96,20 +101,22 @@ const AppRow = memo(function AppRow({
         <small>{a.url}</small>
       </span>
       <button
-        className="ib"
+        className="app-btn"
         aria-label={`Открыть «${a.name}»`}
-        title="Открыть окно приложения"
-        onClick={() => void window.masaki.apps.install(a.url, a.name)}
+        title="Открыть в отдельном окне"
+        onClick={() => onOpen(a.id)}
       >
         <Icon name="openInNew" />
+        <span>Открыть</span>
       </button>
       <button
-        className="ib"
+        className={'app-btn' + (a.hasShortcut ? ' on' : '')}
         aria-label={`Ярлык «${a.name}» на рабочем столе`}
-        title="Ярлык на рабочем столе"
-        onClick={() => onShortcut(a.id)}
+        title={a.hasShortcut ? 'Ярлык есть на рабочем столе — нажмите, чтобы обновить' : 'Создать ярлык на рабочем столе'}
+        onClick={() => onShortcut(a)}
       >
-        <Icon name="download" />
+        <Icon name={a.hasShortcut ? 'check' : 'computer'} />
+        <span>{a.hasShortcut ? 'На рабочем столе' : 'На рабочий стол'}</span>
       </button>
       <button className="ib" aria-label={`Удалить «${a.name}»`} title="Удалить приложение" onClick={() => onRemove(a.id)}>
         <Icon name="delete" />
@@ -127,7 +134,7 @@ const AppsSection = memo(function AppsSection({
   scrollRef: React.RefObject<HTMLDivElement | null>
 }): React.JSX.Element {
   const [apps, setApps] = useState<AppInfo[] | null>(() => settingsDataCache.apps)
-  const [msg, setMsg] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
   const reload = useCallback((): void => {
     void window.masaki.apps.list().then((next) => {
       settingsDataCache.apps = next
@@ -136,9 +143,27 @@ const AppsSection = memo(function AppsSection({
   }, [])
   useEffect(reload, [reload])
 
-  const makeShortcut = useCallback((id: string): void => {
-    void window.masaki.apps.shortcut(id).then((r) => setMsg(r.ok ? 'Ярлык создан на рабочем столе.' : (r.error ?? null)))
+  const openApp = useCallback((id: string): void => {
+    setErr(null)
+    void window.masaki.apps.open(id).then((r) => {
+      if (!r.ok && r.error) setErr(r.error)
+    })
   }, [])
+
+  const makeShortcut = useCallback(
+    (a: AppInfo): void => {
+      setErr(null)
+      void window.masaki.apps.shortcut(a.id).then((r) => {
+        if (r.ok) {
+          useStore.getState().showCopied({ title: 'Ярлык создан на рабочем столе', text: `${a.name} (Masaki)` })
+          reload()
+        } else {
+          setErr(r.error ?? 'Не удалось создать ярлык')
+        }
+      })
+    },
+    [reload]
+  )
 
   const removeApp = useCallback(
     (id: string): void => {
@@ -155,19 +180,28 @@ const AppsSection = memo(function AppsSection({
 
   const renderRow = useCallback(
     (a: AppInfo, _i: number, anim: RowAnim, top: number) => (
-      <AppRow key={a.id} app={a} onShortcut={makeShortcut} onRemove={removeApp} animCls={anim.cls} animDelay={anim.delay} top={top} />
+      <AppRow
+        key={a.id}
+        app={a}
+        onOpen={openApp}
+        onShortcut={makeShortcut}
+        onRemove={removeApp}
+        animCls={anim.cls}
+        animDelay={anim.delay}
+        top={top}
+      />
     ),
-    [makeShortcut, removeApp]
+    [openApp, makeShortcut, removeApp]
   )
 
   return (
     <section>
       <h2>Приложения</h2>
       <p className="hint">
-        Сайты в собственных окнах — как «Установить приложение» в Chrome: без панели и вкладок, но с общими куками
-        и входами. Ставятся из меню страницы: правый клик → «Установить как приложение…».
+        Сайты в собственных окнах — без панели и вкладок, но с общими куками и входами. Ставятся из меню страницы
+        (правый клик → «Установить как приложение…») и сразу получают ярлык на рабочем столе.
       </p>
-      {msg && <p className="hint ci-done">{msg}</p>}
+      {err && <p className="err-text">{err}</p>}
       {apps === null ? (
         <p className="hint">Читаю…</p>
       ) : apps.length === 0 ? (
@@ -286,6 +320,14 @@ function slotOf(i: number, { from, to }: Drag): number {
   return j + (j >= to ? 1 : 0)
 }
 
+type FolderPrompt =
+  | { mode: 'assign'; index: number; label: string }
+  | { mode: 'rename'; oldName: string }
+  | { mode: 'draft' }
+
+const FILTER_ALL = '__all__'
+const FILTER_NONE = '__none__'
+
 const ShortcutRow = memo(function ShortcutRow({
   item,
   index,
@@ -293,11 +335,13 @@ const ShortcutRow = memo(function ShortcutRow({
   top,
   animCls,
   animDelay,
+  canDrag,
   dragging,
   dragShift,
+  allowFolders,
   onDragStart,
   onDragEnd,
-  onFolderChange,
+  onFolderMenu,
   onRemove
 }: {
   item: Shortcut
@@ -306,11 +350,13 @@ const ShortcutRow = memo(function ShortcutRow({
   top: number
   animCls: string
   animDelay: number
+  canDrag: boolean
   dragging: boolean
   dragShift: number | null
+  allowFolders: boolean
   onDragStart: (e: React.DragEvent<HTMLDivElement>, index: number, url: string) => void
   onDragEnd: () => void
-  onFolderChange: (index: number, value: string) => void
+  onFolderMenu: (e: React.MouseEvent<HTMLButtonElement>, index: number) => void
   onRemove: (index: number) => void
 }): React.JSX.Element {
   const style: React.CSSProperties = {
@@ -320,27 +366,46 @@ const ShortcutRow = memo(function ShortcutRow({
   }
   return (
     <div
-      draggable
+      draggable={canDrag}
       data-rk={rowKey}
-      className={'sc-item' + (dragging ? ' rd-drag' : '') + (dragShift === null && animCls ? ' ' + animCls : '')}
+      className={
+        'sc-item' +
+        (canDrag ? '' : ' no-drag') +
+        (dragging ? ' rd-drag' : '') +
+        (dragShift === null && animCls ? ' ' + animCls : '')
+      }
       style={style}
-      title="Тяните, чтобы переставить"
-      onDragStart={(e) => onDragStart(e, index, item.url)}
-      onDragEnd={onDragEnd}
+      title={canDrag ? 'Тяните, чтобы переставить' : undefined}
+      onDragStart={canDrag ? (e) => onDragStart(e, index, item.url) : undefined}
+      onDragEnd={canDrag ? onDragEnd : undefined}
     >
-      <Icon name="drag" />
+      {canDrag && <Icon name="drag" />}
       <span className="sc-item-t">
         <b>{item.title}</b>
         <small>{item.url}</small>
       </span>
-      {/* Папка закладок: плитки одной папки стоят в панели под её заголовком. */}
-      <input
-        className="sc-folder"
-        placeholder="Папка"
-        value={item.folder ?? ''}
-        aria-label={`Папка закладки «${item.title}»`}
-        onChange={(e) => onFolderChange(index, e.target.value)}
-      />
+      {allowFolders &&
+        (item.folder ? (
+          <button
+            className="sc-folder-pick"
+            aria-label={`Папка закладки «${item.title}»: ${item.folder}`}
+            title="Сменить или убрать папку"
+            onClick={(e) => onFolderMenu(e, index)}
+          >
+            <Icon name="folderOpen" />
+            <span>{item.folder}</span>
+            <Icon name="down" />
+          </button>
+        ) : (
+          <button
+            className="ib sc-folder-add"
+            aria-label={`Поместить «${item.title}» в папку`}
+            title="Поместить в папку"
+            onClick={(e) => onFolderMenu(e, index)}
+          >
+            <Icon name="folder" />
+          </button>
+        ))}
       <button className="ib" aria-label={`Удалить «${item.title}»`} onClick={() => onRemove(index)}>
         <Icon name="delete" />
       </button>
@@ -354,7 +419,8 @@ const ShortcutEditor = memo(function ShortcutEditor({
   draftKey,
   items,
   onChange,
-  addLabel
+  addLabel,
+  allowFolders = false
 }: {
   scrollRef: React.RefObject<HTMLDivElement | null>
   tabId: string
@@ -362,10 +428,17 @@ const ShortcutEditor = memo(function ShortcutEditor({
   items: Shortcut[]
   onChange: (v: Shortcut[]) => void
   addLabel: string
+  allowFolders?: boolean
 }): React.JSX.Element {
-  const initialDraft = getSettingsProgress(tabId)[draftKey]
+  const saved = getSettingsProgress(tabId)
+  const initialDraft = saved[draftKey]
   const [title, setTitle] = useState(() => initialDraft?.title ?? '')
   const [url, setUrl] = useState(() => initialDraft?.url ?? '')
+  const [draftFolder, setDraftFolder] = useState(() => (draftKey === 'favoritesDraft' ? (saved.favoritesDraft?.folder ?? '') : ''))
+  const [filter, setFilterState] = useState(() => (allowFolders ? (saved.favoritesFilter ?? FILTER_ALL) : FILTER_ALL))
+  const [prompt, setPrompt] = useState<FolderPrompt | null>(null)
+  const [promptVal, setPromptVal] = useState('')
+  const promptInputRef = useRef<HTMLInputElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
   const [drag, setDragState] = useState<Drag | null>(null)
   const live = useRef<Drag | null>(null)
@@ -373,6 +446,40 @@ const ShortcutEditor = memo(function ShortcutEditor({
   itemsRef.current = items
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
+
+  const folders = useMemo(() => (allowFolders ? folderNames(items) : []), [allowFolders, items])
+  const folderCounts = useMemo(() => {
+    const map = new Map<string, number>()
+    let none = 0
+    for (const it of items) {
+      const f = it.folder?.trim()
+      if (f) map.set(f, (map.get(f) ?? 0) + 1)
+      else none++
+    }
+    return { map, none }
+  }, [items])
+
+  const setFilter = useCallback(
+    (next: string): void => {
+      setFilterState(next)
+      if (allowFolders) patchSettingsProgress(tabId, { favoritesFilter: next })
+    },
+    [allowFolders, tabId]
+  )
+
+  // Если выбранная папка-фильтр исчезла после удаления/расформирования — возвращаемся ко всем.
+  const activeFilter =
+    !allowFolders || filter === FILTER_ALL || (filter === FILTER_NONE && folderCounts.none > 0) || folders.includes(filter)
+      ? filter
+      : FILTER_ALL
+
+  useEffect(() => {
+    if (activeFilter !== filter) setFilter(activeFilter)
+  }, [activeFilter, filter, setFilter])
+
+  useEffect(() => {
+    if (prompt) promptInputRef.current?.focus({ preventScroll: true })
+  }, [prompt])
 
   const setDrag = useCallback((d: Drag | null): void => {
     live.current = d
@@ -416,24 +523,47 @@ const ShortcutEditor = memo(function ShortcutEditor({
     }
   }, [drag !== null, setDrag])
 
-  const keys = useMemo(() => tileKeys(items), [items])
-  const keysRef = useRef(keys)
-  keysRef.current = keys
+  const allKeys = useMemo(() => tileKeys(items), [items])
+  const visible = useMemo(() => {
+    const out: { item: Shortcut; realIndex: number; key: string }[] = []
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i]
+      if (activeFilter === FILTER_NONE) {
+        if (it.folder?.trim()) continue
+      } else if (activeFilter !== FILTER_ALL) {
+        if (it.folder !== activeFilter) continue
+      }
+      out.push({ item: it, realIndex: i, key: allKeys[i] })
+    }
+    return out
+  }, [items, allKeys, activeFilter])
 
-  const itemKey = useCallback((_it: Shortcut, i: number) => keysRef.current[i] ?? String(i), [])
+  const canDrag = activeFilter === FILTER_ALL
+  const itemKey = useCallback((entry: { key: string }) => entry.key, [])
 
-  const updateDraft = (nextTitle: string, nextUrl: string): void => {
+  const updateDraft = (nextTitle: string, nextUrl: string, nextFolder = draftFolder): void => {
     setTitle(nextTitle)
     setUrl(nextUrl)
-    patchSettingsProgress(tabId, { [draftKey]: { title: nextTitle, url: nextUrl } })
+    setDraftFolder(nextFolder)
+    if (draftKey === 'favoritesDraft') {
+      patchSettingsProgress(tabId, { favoritesDraft: { title: nextTitle, url: nextUrl, folder: nextFolder } })
+    } else {
+      patchSettingsProgress(tabId, { shortcutsDraft: { title: nextTitle, url: nextUrl } })
+    }
   }
+
+  const effectiveDraftFolder =
+    allowFolders ? (draftFolder || (activeFilter !== FILTER_ALL && activeFilter !== FILTER_NONE ? activeFilter : '')) : ''
 
   const add = (): void => {
     const u = url.trim()
     if (!u) return
     const full = /^[a-z]+:/i.test(u) ? u : 'https://' + u
-    onChangeRef.current([...itemsRef.current, { title: title.trim() || u, url: full }])
-    updateDraft('', '')
+    const nextItem: Shortcut = effectiveDraftFolder
+      ? { title: title.trim() || u, url: full, folder: effectiveDraftFolder }
+      : { title: title.trim() || u, url: full }
+    onChangeRef.current([...itemsRef.current, nextItem])
+    updateDraft('', '', draftFolder)
   }
 
   const handleDragStart = useCallback(
@@ -451,16 +581,145 @@ const ShortcutEditor = memo(function ShortcutEditor({
     if (live.current) setDrag(null)
   }, [setDrag])
 
-  const handleFolderChange = useCallback((i: number, raw: string): void => {
-    const v = raw.trim()
+  const openFolderMenuForItem = useCallback((e: React.MouseEvent<HTMLButtonElement>, realIndex: number): void => {
+    e.stopPropagation()
     const cur = itemsRef.current
-    onChangeRef.current(
-      cur.map((x, j) => (j === i ? (v ? { ...x, folder: v } : (({ folder: _f, ...rest }) => rest)(x)) : x))
-    )
+    const it = cur[realIndex]
+    if (!it) return
+    const r = e.currentTarget.getBoundingClientRect()
+    const names = folderNames(cur)
+    const entries: MenuEntry[] = [
+      { kind: 'header', label: it.title, sub: 'Папка избранного' },
+      ...names.map(
+        (name): MenuEntry => ({
+          kind: 'item',
+          icon: it.folder === name ? 'check' : 'folderOpen',
+          label: name,
+          run: () => onChangeRef.current(assignFavoriteFolder(itemsRef.current, realIndex, name))
+        })
+      ),
+      ...(it.folder
+        ? [
+            {
+              kind: 'item' as const,
+              icon: 'close' as const,
+              label: 'Убрать из папки',
+              run: () => onChangeRef.current(assignFavoriteFolder(itemsRef.current, realIndex, undefined))
+            }
+          ]
+        : []),
+      ...(names.length > 0 || it.folder ? [{ kind: 'sep' as const }] : []),
+      {
+        kind: 'item',
+        icon: 'add',
+        label: 'Новая папка…',
+        run: () => {
+          setPromptVal('')
+          setPrompt({ mode: 'assign', index: realIndex, label: it.title })
+        }
+      }
+    ]
+    useStore.getState().openMenu(Math.max(12, r.right - 224), r.bottom + 6, entries)
   }, [])
 
-  const handleRemove = useCallback((i: number): void => {
-    onChangeRef.current(itemsRef.current.filter((_, j) => j !== i))
+  const openDraftFolderMenu = (e: React.MouseEvent<HTMLButtonElement>): void => {
+    const r = e.currentTarget.getBoundingClientRect()
+    const names = folderNames(itemsRef.current)
+    const current = effectiveDraftFolder
+    const entries: MenuEntry[] = [
+      { kind: 'header', label: 'Папка для новой закладки' },
+      {
+        kind: 'item',
+        icon: !current ? 'check' : 'close',
+        label: 'Без папки',
+        run: () => {
+          setDraftFolder('')
+          patchSettingsProgress(tabId, { favoritesDraft: { title, url, folder: '' } })
+          if (activeFilter !== FILTER_ALL && activeFilter !== FILTER_NONE) setFilter(FILTER_ALL)
+        }
+      },
+      ...(names.length ? [{ kind: 'sep' as const }] : []),
+      ...names.map(
+        (name): MenuEntry => ({
+          kind: 'item',
+          icon: current === name ? 'check' : 'folderOpen',
+          label: name,
+          run: () => updateDraft(title, url, name)
+        })
+      ),
+      { kind: 'sep' },
+      {
+        kind: 'item',
+        icon: 'add',
+        label: 'Новая папка…',
+        run: () => {
+          setPromptVal('')
+          setPrompt({ mode: 'draft' })
+        }
+      }
+    ]
+    useStore.getState().openMenu(Math.max(12, r.left), r.bottom + 6, entries)
+  }
+
+  const openChipMenu = (e: React.MouseEvent<HTMLButtonElement>, name: string): void => {
+    e.preventDefault()
+    const count = folderCounts.map.get(name) ?? 0
+    const entries: MenuEntry[] = [
+      { kind: 'header', label: name, sub: `Папка · ${count}` },
+      {
+        kind: 'item',
+        icon: 'edit',
+        label: 'Переименовать…',
+        run: () => {
+          setPromptVal(name)
+          setPrompt({ mode: 'rename', oldName: name })
+        }
+      },
+      { kind: 'sep' },
+      {
+        kind: 'item',
+        icon: 'tab',
+        label: 'Расформировать папку',
+        run: () => {
+          onChangeRef.current(ungroupFavoriteFolder(itemsRef.current, name))
+          if (activeFilter === name) setFilter(FILTER_ALL)
+        }
+      },
+      {
+        kind: 'item',
+        icon: 'delete',
+        danger: true,
+        label: 'Удалить папку с закладками',
+        run: () => {
+          onChangeRef.current(deleteFavoriteFolder(itemsRef.current, name))
+          if (activeFilter === name) setFilter(FILTER_ALL)
+        }
+      }
+    ]
+    useStore.getState().openMenu(e.clientX, e.clientY, entries)
+  }
+
+  const submitPrompt = (): void => {
+    const clean = promptVal.trim()
+    if (!clean || !prompt) {
+      setPrompt(null)
+      return
+    }
+    if (prompt.mode === 'assign') {
+      onChangeRef.current(assignFavoriteFolder(itemsRef.current, prompt.index, clean))
+    } else if (prompt.mode === 'rename') {
+      onChangeRef.current(renameFavoriteFolder(itemsRef.current, prompt.oldName, clean))
+      if (activeFilter === prompt.oldName) setFilter(clean)
+      if (draftFolder === prompt.oldName) updateDraft(title, url, clean)
+    } else {
+      updateDraft(title, url, clean)
+    }
+    setPrompt(null)
+    setPromptVal('')
+  }
+
+  const handleRemove = useCallback((realIndex: number): void => {
+    onChangeRef.current(itemsRef.current.filter((_, j) => j !== realIndex))
   }, [])
 
   const boxProps = useMemo<React.HTMLAttributes<HTMLDivElement>>(
@@ -492,40 +751,117 @@ const ShortcutEditor = memo(function ShortcutEditor({
   )
 
   const renderRow = useCallback(
-    (it: Shortcut, i: number, anim: RowAnim, top: number) => {
-      const shift = drag ? (slotOf(i, drag) - i) * SC_ROW_STEP : null
+    (entry: { item: Shortcut; realIndex: number; key: string }, i: number, anim: RowAnim, top: number) => {
+      const shift = canDrag && drag ? (slotOf(i, drag) - i) * SC_ROW_STEP : null
       return (
         <ShortcutRow
-          key={keys[i]}
-          item={it}
-          index={i}
-          rowKey={keys[i]}
+          key={entry.key}
+          item={entry.item}
+          index={entry.realIndex}
+          rowKey={entry.key}
           top={top}
           animCls={anim.cls}
           animDelay={anim.delay}
-          dragging={drag?.from === i}
+          canDrag={canDrag}
+          dragging={canDrag && drag?.from === i}
           dragShift={shift}
+          allowFolders={allowFolders}
           onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
-          onFolderChange={handleFolderChange}
+          onFolderMenu={openFolderMenuForItem}
           onRemove={handleRemove}
         />
       )
     },
-    [drag, keys, handleDragStart, handleDragEnd, handleFolderChange, handleRemove]
+    [canDrag, drag, allowFolders, handleDragStart, handleDragEnd, openFolderMenuForItem, handleRemove]
   )
 
   return (
     <div className="sc-edit">
+      {allowFolders && folders.length > 0 && (
+        <div className="sc-fchips" role="toolbar" aria-label="Фильтр по папкам">
+          <button
+            className={'sc-fchip' + (activeFilter === FILTER_ALL ? ' on' : '')}
+            aria-pressed={activeFilter === FILTER_ALL}
+            onClick={() => setFilter(FILTER_ALL)}
+          >
+            {activeFilter === FILTER_ALL && <Icon name="check" />}
+            Все <i>{items.length}</i>
+          </button>
+          {folders.map((name) => (
+            <button
+              key={name}
+              className={'sc-fchip' + (activeFilter === name ? ' on' : '')}
+              aria-pressed={activeFilter === name}
+              title="Клик — показать папку · правый клик — переименовать или убрать"
+              onClick={() => setFilter(activeFilter === name ? FILTER_ALL : name)}
+              onContextMenu={(e) => openChipMenu(e, name)}
+            >
+              <Icon name={activeFilter === name ? 'check' : 'folderOpen'} />
+              <span>{name}</span> <i>{folderCounts.map.get(name) ?? 0}</i>
+            </button>
+          ))}
+          {folderCounts.none > 0 && (
+            <button
+              className={'sc-fchip' + (activeFilter === FILTER_NONE ? ' on' : '')}
+              aria-pressed={activeFilter === FILTER_NONE}
+              onClick={() => setFilter(activeFilter === FILTER_NONE ? FILTER_ALL : FILTER_NONE)}
+            >
+              {activeFilter === FILTER_NONE && <Icon name="check" />}
+              Без папки <i>{folderCounts.none}</i>
+            </button>
+          )}
+        </div>
+      )}
+      {prompt &&
+        createPortal(
+          <>
+            <div className="sc-folder-scrim" onClick={() => setPrompt(null)} />
+            <div
+              className="sc-folder-pop"
+              role="dialog"
+              aria-modal="true"
+              aria-label={prompt.mode === 'rename' ? 'Переименовать папку' : 'Новая папка'}
+            >
+              <div className="sc-folder-pop-h">
+                <Icon name="folderOpen" />
+                <div>
+                  <b>{prompt.mode === 'rename' ? 'Переименовать папку' : 'Новая папка'}</b>
+                  {prompt.mode === 'assign' && <small>{prompt.label}</small>}
+                </div>
+              </div>
+              <input
+                ref={promptInputRef}
+                value={promptVal}
+                placeholder="Название папки"
+                aria-label="Название папки"
+                onChange={(e) => setPromptVal(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') submitPrompt()
+                  else if (e.key === 'Escape') setPrompt(null)
+                }}
+              />
+              <div className="sc-folder-pop-acts">
+                <button className="sc-folder-cancel" onClick={() => setPrompt(null)}>
+                  Отмена
+                </button>
+                <button className="app-btn on" disabled={!promptVal.trim()} onClick={submitPrompt}>
+                  {prompt.mode === 'rename' ? 'Сохранить' : 'Создать'}
+                </button>
+              </div>
+            </div>
+          </>,
+          document.querySelector('.app') ?? document.body
+        )}
       <VirtualList
         scrollRef={scrollRef}
-        items={items}
+        items={visible}
         rowHeight={SC_ROW_H}
         rowGap={SC_ROW_GAP}
         itemKey={itemKey}
         renderRow={renderRow}
         className={'sc-list' + (drag !== null ? ' rd-on' : '')}
-        alwaysRenderIndex={drag?.from ?? null}
+        alwaysRenderIndex={canDrag ? (drag?.from ?? null) : null}
         boxRef={boxRef}
         boxProps={boxProps}
       />
@@ -538,6 +874,18 @@ const ShortcutEditor = memo(function ShortcutEditor({
           onKeyDown={(e) => e.key === 'Enter' && add()}
           aria-label="Адрес"
         />
+        {allowFolders && (
+          <button
+            className={'sc-add-folder' + (effectiveDraftFolder ? ' on' : '')}
+            title="Выбрать папку для новой закладки"
+            aria-label={effectiveDraftFolder ? `Папка: ${effectiveDraftFolder}` : 'Выбрать папку'}
+            onClick={openDraftFolderMenu}
+          >
+            <Icon name={effectiveDraftFolder ? 'folderOpen' : 'folder'} />
+            <span>{effectiveDraftFolder || 'Без папки'}</span>
+            <Icon name="down" />
+          </button>
+        )}
         <button className="tonal" onClick={add}>
           <Icon name="add" />
           {addLabel}
@@ -686,37 +1034,317 @@ async function pickWallpaper(): Promise<void> {
   useStore.setState({ wallpaperRev: st.wallpaperRev + 1 })
 }
 
-/** «Свой цвет»: ползунок оттенка по радуге и поле для точного HEX. */
-const CustomColor = memo(function CustomColor({ value, onChange }: { value: string; onChange: (hex: string) => void }): React.JSX.Element {
-  const [text, setText] = useState(value)
+// ---------- Полноценный 2D-пикер цвета (HSV: поле насыщенности/яркости + оттенок + тоны M3 + HEX + пипетка) ----------
+
+interface Hsv {
+  h: number
+  s: number
+  v: number
+}
+
+function normalizeHex(raw: string): string | null {
+  const s = raw.trim().replace(/^#/, '')
+  if (/^[0-9a-f]{3}$/i.test(s)) {
+    return (
+      '#' +
+      s
+        .split('')
+        .map((c) => c + c)
+        .join('')
+        .toUpperCase()
+    )
+  }
+  if (/^[0-9a-f]{6}$/i.test(s)) return '#' + s.toUpperCase()
+  return null
+}
+
+function hexToHsv(hex: string, fallbackHue = 265): Hsv {
+  const norm = normalizeHex(hex) ?? '#7E57C2'
+  const r = parseInt(norm.slice(1, 3), 16) / 255
+  const g = parseInt(norm.slice(3, 5), 16) / 255
+  const b = parseInt(norm.slice(5, 7), 16) / 255
+  const max = Math.max(r, g, b)
+  const min = Math.min(r, g, b)
+  const d = max - min
+  let h = fallbackHue
+  if (d > 1e-6) {
+    if (max === r) h = 60 * (((g - b) / d) % 6)
+    else if (max === g) h = 60 * ((b - r) / d + 2)
+    else h = 60 * ((r - g) / d + 4)
+    if (h < 0) h += 360
+  }
+  const s = max === 0 ? 0 : d / max
+  return { h, s, v: max }
+}
+
+function hsvToHex(h: number, s: number, v: number): string {
+  const hh = ((h % 360) + 360) % 360
+  const c = v * s
+  const x = c * (1 - Math.abs(((hh / 60) % 2) - 1))
+  const m = v - c
+  let r = 0
+  let g = 0
+  let b = 0
+  if (hh < 60) [r, g, b] = [c, x, 0]
+  else if (hh < 120) [r, g, b] = [x, c, 0]
+  else if (hh < 180) [r, g, b] = [0, c, x]
+  else if (hh < 240) [r, g, b] = [0, x, c]
+  else if (hh < 300) [r, g, b] = [x, 0, c]
+  else [r, g, b] = [c, 0, x]
+  const byte = (n: number): string =>
+    Math.round(Math.max(0, Math.min(1, n + m)) * 255)
+      .toString(16)
+      .padStart(2, '0')
+  return `#${byte(r)}${byte(g)}${byte(b)}`.toUpperCase()
+}
+
+interface EyeDropperApi {
+  open(): Promise<{ sRGBHex: string }>
+}
+
+/** «Свой цвет»: 2D-поле насыщенности и яркости, шкала оттенка, предпросмотр тонов Material You, HEX и пипетка. */
+const CustomColor = memo(function CustomColor({
+  value,
+  dark,
+  onChange
+}: {
+  value: string
+  dark: boolean
+  onChange: (hex: string) => void
+}): React.JSX.Element {
+  const normProp = normalizeHex(value) ?? '#7E57C2'
+  const [hsv, setHsv] = useState<Hsv>(() => hexToHsv(normProp))
+  const [text, setText] = useState(normProp)
+  const hsvRef = useRef(hsv)
+  hsvRef.current = hsv
+  const svRef = useRef<HTMLDivElement>(null)
+  const hueRef = useRef<HTMLDivElement>(null)
+  const rafRef = useRef(0)
+  const pendingRef = useRef<string | null>(null)
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
+
+  useEffect(() => {
+    const curHex = hsvToHex(hsvRef.current.h, hsvRef.current.s, hsvRef.current.v)
+    if (normProp !== curHex) {
+      setHsv((prev) => hexToHsv(normProp, prev.h))
+      setText(normProp)
+    }
+  }, [normProp])
+
+  useEffect(
+    () => () => {
+      if (rafRef.current) window.cancelAnimationFrame(rafRef.current)
+    },
+    []
+  )
+
+  const scheduleEmit = useCallback((hex: string, immediate = false): void => {
+    if (immediate) {
+      if (rafRef.current) {
+        window.cancelAnimationFrame(rafRef.current)
+        rafRef.current = 0
+      }
+      pendingRef.current = null
+      onChangeRef.current(hex)
+      return
+    }
+    pendingRef.current = hex
+    if (rafRef.current) return
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = 0
+      if (pendingRef.current) {
+        const next = pendingRef.current
+        pendingRef.current = null
+        onChangeRef.current(next)
+      }
+    })
+  }, [])
+
+  const applyHsv = useCallback(
+    (next: Hsv, immediate = false): void => {
+      const clamped: Hsv = {
+        h: ((next.h % 360) + 360) % 360,
+        s: Math.max(0, Math.min(1, next.s)),
+        v: Math.max(0, Math.min(1, next.v))
+      }
+      hsvRef.current = clamped
+      setHsv(clamped)
+      const hex = hsvToHex(clamped.h, clamped.s, clamped.v)
+      setText(hex)
+      scheduleEmit(hex, immediate)
+    },
+    [scheduleEmit]
+  )
+
+  const pickSv = (clientX: number, clientY: number, immediate = false): void => {
+    const el = svRef.current
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    if (!r.width || !r.height) return
+    const s = Math.max(0, Math.min(1, (clientX - r.left) / r.width))
+    const v = Math.max(0, Math.min(1, 1 - (clientY - r.top) / r.height))
+    applyHsv({ h: hsvRef.current.h, s, v }, immediate)
+  }
+
+  const pickHue = (clientX: number, immediate = false): void => {
+    const el = hueRef.current
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    if (!r.width) return
+    const ratio = Math.max(0, Math.min(1, (clientX - r.left) / r.width))
+    applyHsv({ h: ratio * 360, s: hsvRef.current.s, v: hsvRef.current.v }, immediate)
+  }
+
+  const currentHex = hsvToHex(hsv.h, hsv.s, hsv.v)
+  const hueHex = hsvToHex(hsv.h, 1, 1)
+  const previewTokens = useMemo(() => {
+    const pair = pairFromSeed(currentHex)
+    return dark ? pair.dark : pair.light
+  }, [currentHex, dark])
+
+  const EyeDropperCtor = (window as unknown as { EyeDropper?: new () => EyeDropperApi }).EyeDropper
+  const runPipette = async (): Promise<void> => {
+    if (!EyeDropperCtor) return
+    try {
+      const res = await new EyeDropperCtor().open()
+      const picked = normalizeHex(res.sRGBHex)
+      if (picked) {
+        const nextHsv = hexToHsv(picked, hsvRef.current.h)
+        hsvRef.current = nextHsv
+        setHsv(nextHsv)
+        setText(picked)
+        scheduleEmit(picked, true)
+      }
+    } catch {
+      // Пользователь отменил пипетку по Esc.
+    }
+  }
+
   return (
-    <div className="own-color">
-      <input
-        type="range"
-        className="hue"
-        min={0}
-        max={359}
-        value={hueOf(value)}
+    <div className="own-picker">
+      <div
+        ref={svRef}
+        className="own-sv"
+        role="slider"
+        tabIndex={0}
+        aria-label="Насыщенность и яркость"
+        aria-valuetext={`${currentHex}, насыщенность ${Math.round(hsv.s * 100)}%, яркость ${Math.round(hsv.v * 100)}%`}
+        style={{ backgroundColor: hueHex }}
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId)
+          pickSv(e.clientX, e.clientY)
+        }}
+        onPointerMove={(e) => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) pickSv(e.clientX, e.clientY)
+        }}
+        onPointerUp={(e) => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            pickSv(e.clientX, e.clientY, true)
+            e.currentTarget.releasePointerCapture(e.pointerId)
+          }
+        }}
+        onKeyDown={(e) => {
+          const step = e.shiftKey ? 0.1 : 0.02
+          if (e.key === 'ArrowRight') {
+            e.preventDefault()
+            applyHsv({ ...hsvRef.current, s: hsvRef.current.s + step }, true)
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault()
+            applyHsv({ ...hsvRef.current, s: hsvRef.current.s - step }, true)
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault()
+            applyHsv({ ...hsvRef.current, v: hsvRef.current.v + step }, true)
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault()
+            applyHsv({ ...hsvRef.current, v: hsvRef.current.v - step }, true)
+          }
+        }}
+      >
+        <span
+          className="own-cursor"
+          style={{
+            left: `${hsv.s * 100}%`,
+            top: `${(1 - hsv.v) * 100}%`,
+            backgroundColor: currentHex
+          }}
+        />
+      </div>
+
+      <div
+        ref={hueRef}
+        className="own-hue"
+        role="slider"
+        tabIndex={0}
         aria-label="Оттенок"
-        onChange={(e) => {
-          const hex = seedFromHue(Number(e.target.value))
-          setText(hex)
-          onChange(hex)
+        aria-valuemin={0}
+        aria-valuemax={360}
+        aria-valuenow={Math.round(hsv.h)}
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId)
+          pickHue(e.clientX)
         }}
-      />
-      <span className="own-preview" style={{ background: value }} />
-      <input
-        className="own-hex"
-        value={text}
-        spellCheck={false}
-        aria-label="Цвет в формате HEX"
-        onChange={(e) => {
-          const v = e.target.value.trim()
-          setText(v)
-          const hex = v.startsWith('#') ? v : '#' + v
-          if (/^#[0-9a-f]{6}$/i.test(hex)) onChange(hex.toUpperCase())
+        onPointerMove={(e) => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) pickHue(e.clientX)
         }}
-      />
+        onPointerUp={(e) => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            pickHue(e.clientX, true)
+            e.currentTarget.releasePointerCapture(e.pointerId)
+          }
+        }}
+        onKeyDown={(e) => {
+          const step = e.shiftKey ? 15 : 3
+          if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+            e.preventDefault()
+            applyHsv({ ...hsvRef.current, h: hsvRef.current.h + step }, true)
+          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+            e.preventDefault()
+            applyHsv({ ...hsvRef.current, h: hsvRef.current.h - step }, true)
+          }
+        }}
+      >
+        <span className="own-hue-thumb" style={{ left: `${(hsv.h / 360) * 100}%`, backgroundColor: hueHex }} />
+      </div>
+
+      <div className="own-bar">
+        <div className="own-tones" title="Базовый цвет и оттенки палитры Material You">
+          <span className="own-tone main" style={{ background: currentHex }} />
+          <span className="own-tone" style={{ background: previewTokens.primary }} />
+          <span className="own-tone" style={{ background: previewTokens.pc }} />
+          <span className="own-tone" style={{ background: previewTokens.tc }} />
+        </div>
+        <input
+          className="own-hex"
+          value={text}
+          spellCheck={false}
+          maxLength={7}
+          aria-label="Цвет в формате HEX"
+          onChange={(e) => {
+            const v = e.target.value.trim()
+            setText(v)
+            const norm = normalizeHex(v)
+            if (norm) {
+              const nextHsv = hexToHsv(norm, hsvRef.current.h)
+              hsvRef.current = nextHsv
+              setHsv(nextHsv)
+              scheduleEmit(norm, true)
+            }
+          }}
+          onBlur={() => setText(currentHex)}
+        />
+        {EyeDropperCtor && (
+          <button
+            type="button"
+            className="own-pipette"
+            aria-label="Выбрать цвет с экрана"
+            title="Пипетка — взять цвет с экрана"
+            onClick={() => void runPipette()}
+          >
+            <Icon name="colorize" />
+          </button>
+        )}
+      </div>
     </div>
   )
 })
@@ -918,7 +1546,13 @@ const AppearanceSection = memo(function AppearanceSection(): React.JSX.Element {
               ? 'Свой цвет'
               : (handmadeNames[palette as keyof typeof handmadeNames] ?? seedPresets[palette]?.name ?? '')}
         </span>
-        {palette === 'custom' && <CustomColor value={customColor} onChange={(next) => set({ customColor: next })} />}
+        {palette === 'custom' && (
+          <CustomColor
+            value={customColor}
+            dark={scheme === 'dark' || (scheme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)}
+            onChange={(next) => set({ customColor: next })}
+          />
+        )}
       </div>
       <div className="set-row">
         <span>Стекло</span>
@@ -1084,7 +1718,15 @@ const FavoritesSection = memo(function FavoritesSection({
         </span>
         <Switch label="Плитки в цвете темы" on={favThemed} onChange={(next) => useStore.getState().setSettings({ favThemed: next })} />
       </div>
-      <ShortcutEditor scrollRef={scrollRef} tabId={tabId} draftKey="favoritesDraft" items={favorites} onChange={onChange} addLabel="Добавить" />
+      <ShortcutEditor
+        scrollRef={scrollRef}
+        tabId={tabId}
+        draftKey="favoritesDraft"
+        items={favorites}
+        onChange={onChange}
+        addLabel="Добавить"
+        allowFolders
+      />
     </section>
   )
 })

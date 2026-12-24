@@ -127,6 +127,7 @@ export interface AppInfo {
   url: string
   name: string
   icon?: string
+  hasShortcut?: boolean
 }
 
 /** Веб-обработчик протокола: сайт открывает ссылки схемы web+… по шаблону с %s. */
@@ -952,9 +953,10 @@ export interface MasakiApi {
   /** Приложения-сайты и обработчики протоколов. */
   apps: {
     list(): Promise<AppInfo[]>
-    install(url: string, name?: string, icon?: string): Promise<{ ok: boolean; error?: string }>
+    install(url: string, name?: string, icon?: string): Promise<{ ok: boolean; shortcut?: boolean; error?: string }>
+    open(id: string): Promise<{ ok: boolean; error?: string }>
     remove(id: string): void
-    /** Ярлык на рабочем столе (создаёт PowerShell). */
+    /** Ярлык на рабочем столе (создаёт Windows Shell API с иконкой сайта). */
     shortcut(id: string): Promise<{ ok: boolean; error?: string }>
   }
   handlers: {

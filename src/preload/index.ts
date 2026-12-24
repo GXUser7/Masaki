@@ -199,6 +199,7 @@ const api: MasakiApi = {
   apps: {
     list: () => ipcRenderer.invoke('apps:list'),
     install: (url, name, icon) => ipcRenderer.invoke('apps:install', url, name, icon),
+    open: (id) => ipcRenderer.invoke('apps:open', id),
     remove: (id) => ipcRenderer.send('apps:remove', id),
     shortcut: (id) => ipcRenderer.invoke('apps:shortcut', id)
   },

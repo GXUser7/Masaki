@@ -334,14 +334,18 @@ export function App(): React.JSX.Element {
   // Новая вкладка с картинкой фона: картинка чёткая, как экран блокировки Pixel, а не серое пятно.
   const photo = active.kind === 'newtab' && settings.background !== 'shapes' && wallpaper
 
+  const appMode = !!window.masaki.appUrl
+
   return (
-    <div className={cls + (window.masaki.appUrl ? ' app-mode' : '')}>
-      <MorphKeyframes />
-      <Background wallpaper={settings.background !== 'shapes' ? wallpaper : null} />
+    <div className={cls + (appMode ? ' app-mode' : '')}>
+      {!appMode && <MorphKeyframes />}
+      {!appMode && <Background wallpaper={settings.background !== 'shapes' ? wallpaper : null} />}
       <div className="lay">
-        <div className="side-wrap">
-          <Sidebar />
-        </div>
+        {!appMode && (
+          <div className="side-wrap">
+            <Sidebar />
+          </div>
+        )}
         <div className="stage">
           <main
             className={
@@ -363,13 +367,13 @@ export function App(): React.JSX.Element {
             {webTabs.map((t) => (
               <WebView key={t.id} tab={t} active={t.id === active.id} pane={pane(t.id)} ratio={sp?.ratio ?? 0.5} />
             ))}
-            <SplitDivider />
-            {active.kind === 'newtab' && <NewTab />}
-            {active.kind === 'settings' && <SettingsPage />}
-            {active.kind === 'addons' && <AddonsPage />}
-            {active.kind === 'passwords' && <PasswordsPage />}
-            {active.kind === 'downloads' && <DownloadsPage />}
-            {active.kind === 'history' && <HistoryPage />}
+            {!appMode && <SplitDivider />}
+            {!appMode && active.kind === 'newtab' && <NewTab />}
+            {!appMode && active.kind === 'settings' && <SettingsPage />}
+            {!appMode && active.kind === 'addons' && <AddonsPage />}
+            {!appMode && active.kind === 'passwords' && <PasswordsPage />}
+            {!appMode && active.kind === 'downloads' && <DownloadsPage />}
+            {!appMode && active.kind === 'history' && <HistoryPage />}
             {active.kind === 'web' && active.error && <ErrorView tab={active} />}
           </main>
           <SwipeArrow />
@@ -381,18 +385,18 @@ export function App(): React.JSX.Element {
           <DisplaySheet />
           <DeviceSheet />
           <AuthSheet />
-          <ExtInstallSheet />
+          {!appMode && <ExtInstallSheet />}
           <CopyToast />
-          <Dock />
+          {!appMode && <Dock />}
         </div>
       </div>
-      {paletteOpen && <Palette />}
-      <Glance />
-      <SiteInfoSheet />
-      <TabPreview />
-      <SnapPicker />
+      {!appMode && paletteOpen && <Palette />}
+      {!appMode && <Glance />}
+      {!appMode && <SiteInfoSheet />}
+      {!appMode && <TabPreview />}
+      {!appMode && <SnapPicker />}
       <AutofillMenu />
-      <Popover />
+      {!appMode && <Popover />}
       <ContextMenu />
     </div>
   )

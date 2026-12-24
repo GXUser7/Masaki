@@ -21,6 +21,7 @@ import {
 import { randomUUID } from 'crypto'
 import fs from 'fs'
 import path from 'path'
+import { getDomain } from 'tldts'
 import { ElectronBlocker } from '@ghostery/adblocker-electron'
 import { JsonFile } from './store'
 import { keepTestWindowHidden, testFakeMedia, testHeadless, testPlainStorage } from './testMode'
@@ -1319,9 +1320,42 @@ function prepareWebviewHost(ui: WebContents): void {
   }))
 }
 
-function createAppWindow(url: string, name: string): BrowserWindow {
+const APP_AUTH_HOST = /^(accounts|consent|myaccount)\.google\.|^login\.microsoftonline\.com$|^login\.live\.com$|^appleid\.apple\.com$|^id\.vk\.|^oauth\.vk\.|^passport\.yandex\.|^(auth|sso|login|oauth|id)\./i
+
+/** Переходы в пределах одного сайта (eTLD+1) и страницы входа/OAuth остаются внутри окна приложения. */
+function isAppInScope(appUrl: string, targetUrl: string): boolean {
+  if (!targetUrl || targetUrl === 'about:blank') return true
+  try {
+    const a = new URL(appUrl)
+    const t = new URL(targetUrl)
+    if (t.protocol !== 'http:' && t.protocol !== 'https:') return false
+    if (a.origin === t.origin) return true
+    const da = getDomain(a.hostname)
+    const dt = getDomain(t.hostname)
+    if (da && dt && da === dt) return true
+    if (APP_AUTH_HOST.test(t.hostname)) return true
+    if (t.hostname === 'github.com' && /^\/(login|sessions?)/i.test(t.pathname)) return true
+    return false
+  } catch {
+    return false
+  }
+}
+
+function createAppWindow(url: string, name: string, iconDataUrl?: string): BrowserWindow {
+  const dark = settings.scheme === 'dark' || (settings.scheme === 'system' && nativeTheme.shouldUseDarkColors)
+  let winIcon: Electron.NativeImage | string | undefined = app.isPackaged ? undefined : path.join(__dirname, '../../build/icon.png')
+  if (iconDataUrl && iconDataUrl.startsWith('data:image/')) {
+    try {
+      const img = nativeImage.createFromDataURL(iconDataUrl)
+      if (!img.isEmpty()) winIcon = img
+    } catch {
+      // оставляем значок по умолчанию
+    }
+  }
   const owner = new BrowserWindow({
     width: 1200, height: 820, minWidth: 420, minHeight: 320, title: name,
+    icon: winIcon,
+    backgroundColor: dark ? '#1b1a1f' : '#ffffff',
     autoHideMenuBar: true, show: false, skipTaskbar: testHeadless,
     webPreferences: { preload: path.join(__dirname, '../preload/index.js'), sandbox: true, contextIsolation: true,
       nodeIntegration: false, webviewTag: true, offscreen: testHeadless, backgroundThrottling: !testHeadless,
@@ -1332,17 +1366,30 @@ function createAppWindow(url: string, name: string): BrowserWindow {
   owner.once('ready-to-show', () => {
     if (testHeadless) return
     if (process.env.MASAKI_TEST_INACTIVE) owner.showInactive()
-    else owner.show()
+    else {
+      owner.show()
+      owner.focus()
+    }
   })
+  for (const ev of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore'] as const) {
+    owner.on(ev as 'maximize', () => {
+      if (!owner.isDestroyed()) owner.webContents.send('win-state', { maximized: owner.isMaximized(), fullscreen: owner.isFullScreen() })
+    })
+  }
   prepareWebviewHost(owner.webContents)
   attachShortcuts(owner.webContents, false)
   watchDndWindow(owner)
   owner.webContents.on('will-navigate', (event, target) => { event.preventDefault(); openBrowserTab(target) })
   owner.webContents.setWindowOpenHandler(({ url: target }) => { openBrowserTab(target); return { action: 'deny' } })
   owner.webContents.on('did-attach-webview', (_e, guest) => {
-    guest.on('page-title-updated', (_e, title) => owner.setTitle(`${title} — ${name}`))
+    guest.on('page-title-updated', (_e, title) => {
+      if (!owner.isDestroyed()) owner.setTitle(title ? `${title} — ${name}` : name)
+    })
     guest.on('will-navigate', (event, target) => {
-      if (new URL(target).origin !== new URL(url).origin) { event.preventDefault(); openBrowserTab(target) }
+      if (!isAppInScope(url, target)) {
+        event.preventDefault()
+        openBrowserTab(target)
+      }
     })
   })
   if (process.env.ELECTRON_RENDERER_URL) void owner.loadURL(process.env.ELECTRON_RENDERER_URL)
@@ -1840,14 +1887,16 @@ function registerPasswordIpc(): void {
 // ---------- IPC ----------
 
 function registerIpc(): void {
-  ipcMain.on('win:minimize', () => win?.minimize())
-  ipcMain.on('win:toggle-max', () => {
-    if (!win) return
-    if (win.isMaximized()) win.unmaximize()
-    else win.maximize()
+  const targetWin = (sender: WebContents): BrowserWindow | null => (trustedUi(sender) ? (BrowserWindow.fromWebContents(sender) ?? win) : null)
+  ipcMain.on('win:minimize', (e) => targetWin(e.sender)?.minimize())
+  ipcMain.on('win:toggle-max', (e) => {
+    const w = targetWin(e.sender)
+    if (!w) return
+    if (w.isMaximized()) w.unmaximize()
+    else w.maximize()
   })
   ipcMain.on('win:close', (e) => { if (trustedUi(e.sender)) BrowserWindow.fromWebContents(e.sender)?.close() })
-  ipcMain.on('win:fullscreen', (_e, on: boolean) => win?.setFullScreen(on))
+  ipcMain.on('win:fullscreen', (e, on: boolean) => targetWin(e.sender)?.setFullScreen(on))
   // Боковая кнопка мыши: от страницы вкладки (назад/вперёд именно в ней — важно при двух вкладках рядом)
   // или от самого интерфейса (тогда в активной). Страница шлёт только из главного фрейма.
   ipcMain.on('nav:mouse', (e, dir: unknown) => {
@@ -1869,7 +1918,10 @@ function registerIpc(): void {
       height: Math.max(420, Math.round(clamp(r.h) * a.height))
     })
   })
-  ipcMain.handle('win:state', () => windowState())
+  ipcMain.handle('win:state', (e) => {
+    const w = targetWin(e.sender)
+    return w ? { maximized: w.isMaximized(), fullscreen: w.isFullScreen() } : windowState()
+  })
 
   ipcMain.handle('system:launch-url', () => {
     const url = launchUrl
@@ -2589,7 +2641,13 @@ if (!app.requestSingleInstanceLock()) {
     )
     setupBrowsingSession()
     initDevices(PARTITION, { ui: sendUi, hasWindow: () => !!win || appWindows.size > 0, isUi: trustedUi })
-    await initApps(PARTITION, { createWindow: createAppWindow, openTab: openBrowserTab, isUi: trustedUi })
+    await initApps(PARTITION, {
+      createWindow: createAppWindow,
+      openTab: openBrowserTab,
+      isUi: trustedUi,
+      profileId: () => profiles.currentProfile(),
+      isIncognito: () => profiles.isIncognito()
+    })
     registerIpc()
     registerPasswordIpc()
     initFormFrames()

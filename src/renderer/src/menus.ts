@@ -205,7 +205,18 @@ export function openPageMenu(p: PageMenuParams): void {
         label: 'Установить как приложение…',
         disabled: !web,
         run: () => {
-          void window.masaki.favicon(p.pageURL).then((icon) => window.masaki.apps.install(p.pageURL, hostOf(p.pageURL), icon ?? undefined))
+          const activeTab = S().active()
+          const tabTitle = activeTab?.kind === 'web' && activeTab.url === p.pageURL ? activeTab.title?.trim() : ''
+          const appName = tabTitle && !/^https?:\/\//i.test(tabTitle) ? tabTitle : hostOf(p.pageURL)
+          void window.masaki.favicon(p.pageURL).then(async (icon) => {
+            const r = await window.masaki.apps.install(p.pageURL, appName, icon ?? undefined)
+            if (r.ok) {
+              S().showCopied({
+                title: `Приложение «${appName}»`,
+                note: r.shortcut ? 'Ярлык добавлен на рабочий стол' : 'Открыто в отдельном окне'
+              })
+            }
+          })
         }
       },
       { kind: 'item', icon: 'download', label: 'Сохранить страницу как…', kbd: 'Ctrl S', run: act({ type: 'save-page' }) },

@@ -2165,6 +2165,7 @@ input {
 .swatches {
   display: flex;
   gap: 10px;
+  padding: 5px 0;
 }
 .swatch {
   width: 52px;
@@ -2177,7 +2178,19 @@ input {
   grid-template-columns: 1fr 1fr;
   grid-template-rows: 1fr 1fr;
   cursor: pointer;
-  transition: border-radius 0.45s var(--spring);
+  transition:
+    border-radius 0.45s var(--spring),
+    transform 0.35s var(--snap),
+    box-shadow 0.25s;
+}
+.swatch:hover {
+  border-radius: 20px;
+  transform: scale(1.06);
+}
+.swatch:active {
+  border-radius: 14px;
+  transform: scale(0.92);
+  transition-duration: 0.12s;
 }
 .swatch span:first-child {
   grid-row: span 2;
@@ -2192,6 +2205,7 @@ input {
   display: grid;
   place-items: center;
   grid-template-columns: 1fr;
+  grid-template-rows: 1fr;
   background: conic-gradient(var(--b1), var(--b2), var(--b3), var(--b4), var(--b1));
 }
 .swatch.wp svg {
@@ -3191,6 +3205,7 @@ input {
   display: grid;
   place-items: center;
   grid-template-columns: 1fr;
+  grid-template-rows: 1fr;
 }
 .swatch.own svg,
 .swatch.wp svg {
@@ -3199,52 +3214,148 @@ input {
   fill: #ffffff;
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
 }
-.own-color {
+/* 2D-пикер «Свой цвет» в эстетике M3 Expressive. */
+.own-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  max-width: 440px;
+  border-radius: 22px;
+  background: var(--hov);
+}
+.own-sv {
+  position: relative;
+  width: 100%;
+  height: 176px;
+  border-radius: 16px;
+  cursor: crosshair;
+  touch-action: none;
+  background-image:
+    linear-gradient(0deg, #000000, transparent),
+    linear-gradient(90deg, #ffffff, transparent);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+.own-sv:focus-visible,
+.own-hue:focus-visible {
+  outline: 3px solid var(--primary);
+  outline-offset: 2px;
+}
+.own-cursor {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 3px solid #ffffff;
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.45),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.18);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  transition: transform 0.15s var(--snap);
+}
+.own-sv:active .own-cursor {
+  transform: translate(-50%, -50%) scale(1.18);
+}
+.own-hue {
+  position: relative;
+  width: 100%;
+  height: 22px;
+  border-radius: 11px;
+  cursor: pointer;
+  touch-action: none;
+  background: linear-gradient(90deg, #ff0000, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+.own-hue-thumb {
+  position: absolute;
+  top: 50%;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 3px solid #ffffff;
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.45),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.2);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  transition: transform 0.15s var(--snap);
+}
+.own-hue:active .own-hue-thumb {
+  transform: translate(-50%, -50%) scale(1.14);
+}
+.own-bar {
   display: flex;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 10px;
 }
-.own-color .hue {
-  -webkit-appearance: none;
-  appearance: none;
-  width: min(360px, 100%);
-  height: 28px;
-  border-radius: 14px;
-  background: linear-gradient(90deg, #e53935, #fb8c00, #fdd835, #43a047, #00acc1, #1e88e5, #8e24aa, #d81b60, #e53935);
-  outline-offset: 3px;
-}
-.own-color .hue::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  width: 14px;
-  height: 36px;
-  border-radius: 7px;
-  background: #ffffff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
-  cursor: grab;
-}
-.own-preview {
-  width: 36px;
-  height: 36px;
+.own-tones {
+  flex: 1;
+  min-width: 112px;
+  height: 40px;
   border-radius: 12px;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+  overflow: hidden;
+  display: flex;
+  gap: 2px;
+}
+.own-tone {
+  flex: 1;
+  height: 100%;
+}
+.own-tone.main {
+  flex: 1.8;
 }
 .own-hex {
-  width: 110px;
+  width: 112px;
   height: 40px;
+  flex: none;
   border: 0;
   border-radius: 12px;
   padding: 0 12px;
-  background: var(--hov);
+  background: var(--glass-hi);
   color: var(--on-surface);
   font: inherit;
   font-size: 14px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   text-transform: uppercase;
   outline: 0;
 }
 .own-hex:focus {
   box-shadow: 0 0 0 2px var(--primary);
+}
+.own-pipette {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border: 0;
+  border-radius: 12px;
+  background: var(--sc);
+  color: var(--on-sc);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition:
+    border-radius 0.35s var(--snap),
+    transform 0.35s var(--snap),
+    background-color 0.2s,
+    color 0.2s;
+}
+.own-pipette:hover {
+  background: var(--pc);
+  color: var(--on-pc);
+  border-radius: 16px;
+  transform: scale(1.05);
+}
+.own-pipette:active {
+  border-radius: 10px;
+  transform: scale(0.92);
+  transition-duration: 0.12s;
+}
+.own-pipette svg {
+  width: 20px;
+  height: 20px;
+  fill: currentColor;
 }
 
 .pal-new {
@@ -6947,21 +7058,21 @@ svg[data-stroke='1'] {
   color: var(--on-sv);
 }
 .dlp-date {
-  height: 40px;
+  height: 38px;
   flex: none;
   border: 0;
-  padding: 0 10px 0 14px;
-  border-radius: 20px;
+  padding: 0 12px 0 14px;
+  border-radius: 18px;
   background: var(--hov);
   color: var(--on-surface);
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
   cursor: pointer;
   transition:
-    border-radius 0.45s var(--spring),
+    border-radius 0.4s var(--spring),
     background-color 0.2s;
 }
 .dlp-date svg {
@@ -6970,7 +7081,8 @@ svg[data-stroke='1'] {
   fill: currentColor;
 }
 .dlp-date:hover {
-  border-radius: 12px;
+  border-radius: 15px;
+  background: var(--hov-hi);
 }
 .dlp-date.on {
   background: var(--sc);
@@ -6984,10 +7096,10 @@ svg[data-stroke='1'] {
   gap: 8px;
 }
 .dlp-chip {
-  height: 36px;
-  border: 1px solid var(--outline);
-  padding: 0 14px;
-  border-radius: 12px;
+  height: 34px;
+  border: 1px solid color-mix(in srgb, var(--outline) 38%, transparent);
+  padding: 0 13px;
+  border-radius: 10px;
   background: transparent;
   color: var(--on-surface);
   display: inline-flex;
@@ -6997,28 +7109,30 @@ svg[data-stroke='1'] {
   font-weight: 600;
   cursor: pointer;
   transition:
-    border-radius 0.45s var(--spring),
-    background-color 0.2s;
+    border-radius 0.35s var(--spring),
+    background-color 0.2s,
+    border-color 0.2s;
 }
 .dlp-chip svg {
-  width: 18px;
-  height: 18px;
+  width: 17px;
+  height: 17px;
   fill: currentColor;
 }
 .dlp-chip i {
   font-style: normal;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   opacity: 0.7;
 }
 .dlp-chip:hover {
-  border-radius: 18px;
+  border-radius: 13px;
   background: var(--hov);
 }
 .dlp-chip.on {
   background: var(--sc);
   color: var(--on-sc);
   border-color: transparent;
-  border-radius: 18px;
+  border-radius: 10px;
 }
 .dlp-sep {
   width: 1px;
@@ -7248,56 +7362,73 @@ svg[data-stroke='1'] {
 .dlp-row.gone .dlp-name {
   color: var(--on-sv);
   text-decoration: line-through;
-  text-decoration-color: color-mix(in srgb, var(--on-sv) 60%, transparent);
-}
-.dlp-pill {
-  height: 28px;
-  flex: none;
-  padding: 0 10px;
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--bad-c) 72%, transparent);
-  color: var(--on-bad-c);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12.5px;
-  font-weight: 650;
-}
-.dlp-pill.soft {
-  background: var(--hov);
-  color: var(--on-sv);
+  text-decoration-color: color-mix(in srgb, var(--on-sv) 45%, transparent);
 }
 .dlp-row.failed .dlp-name {
   color: var(--on-sv);
 }
-.dlp-pill svg {
-  width: 15px;
-  height: 15px;
+.dlp-st {
+  font-weight: 600;
+  color: var(--on-sv);
+}
+.dlp-st.dlp-bad {
+  color: var(--err);
+}
+.dlp-retry {
+  height: 36px;
+  flex: none;
+  border: 0;
+  border-radius: 12px;
+  padding: 0 14px 0 11px;
+  background: var(--hov);
+  color: var(--on-surface);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-radius 0.35s var(--snap),
+    transform 0.35s var(--snap),
+    background-color 0.2s,
+    color 0.2s;
+}
+.dlp-retry svg {
+  width: 17px;
+  height: 17px;
   fill: currentColor;
+  transition: transform 0.38s var(--snap);
 }
-.tonal.dlp-again {
-  height: 40px;
-  padding: 0 16px 0 12px;
+.dlp-retry:hover {
+  background: var(--pc);
+  color: var(--on-pc);
+  border-radius: 16px;
+  transform: translateY(-1px);
 }
-.tonal.dlp-again svg {
-  width: 18px;
-  height: 18px;
-  fill: currentColor;
+.dlp-retry.dlp-r-dl:hover svg {
+  transform: translateY(2px);
 }
-/* Действия строки — по наведению или фокусу, чтобы список оставался спокойным. */
+.dlp-retry.dlp-r-re:hover svg {
+  transform: rotate(150deg);
+}
+.dlp-retry:active {
+  border-radius: 9px;
+  transform: scale(0.95);
+  transition-duration: 0.12s;
+}
+/* Действия строки — приглушены в покое и чётко проявляются при наведении, без «пустой дыры» у правого края. */
 .dlp-acts {
   display: flex;
   align-items: center;
-  opacity: 0;
-  transform: translateX(8px);
-  transition:
-    opacity 0.2s,
-    transform 0.45s var(--spring);
+  gap: 2px;
+  flex: none;
+  opacity: 0.46;
+  transition: opacity 0.2s;
 }
 .dlp-row:hover .dlp-acts,
 .dlp-row:focus-within .dlp-acts {
   opacity: 1;
-  transform: none;
 }
 .dlp-empty {
   margin-top: 56px;
@@ -7845,17 +7976,276 @@ svg[data-ic='history'] > :is(path, .ic-p) {
   color: var(--on-sc);
 }
 
-.sc-folder {
-  width: 110px;
+/* Папки избранного в настройках: чистые M3-контролы вместо текстовых полей в каждой строке. */
+.sc-list .sc-item.no-drag {
+  padding-left: 14px;
+  cursor: default;
+}
+.sc-folder-pick {
+  height: 32px;
+  max-width: 170px;
   flex: none;
-  padding: 5px 8px;
-  border-radius: var(--r-s);
-  border: 1px solid transparent;
+  border: 0;
+  border-radius: 10px;
+  padding: 0 8px 0 10px;
   background: var(--sc);
   color: var(--on-sc);
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-radius 0.35s var(--snap),
+    transform 0.35s var(--snap),
+    background-color 0.2s,
+    color 0.2s;
 }
-.sc-folder:focus { border-color: var(--primary); outline: none; }
+.sc-folder-pick span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sc-folder-pick svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: currentColor;
+}
+.sc-folder-pick:hover {
+  background: var(--pc);
+  color: var(--on-pc);
+  border-radius: 13px;
+}
+.sc-folder-pick:active {
+  border-radius: 8px;
+  transform: scale(0.95);
+  transition-duration: 0.12s;
+}
+.sc-folder-add {
+  opacity: 0.58;
+}
+.sc-item:hover .sc-folder-add,
+.sc-folder-add:focus-visible {
+  opacity: 1;
+}
+.sc-fchips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.sc-fchip {
+  height: 32px;
+  border: 1px solid color-mix(in srgb, var(--outline) 38%, transparent);
+  border-radius: 10px;
+  padding: 0 11px;
+  background: transparent;
+  color: var(--on-surface);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-radius 0.35s var(--spring),
+    background-color 0.2s,
+    border-color 0.2s;
+}
+.sc-fchip svg {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+}
+.sc-fchip i {
+  font-style: normal;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+.sc-fchip:hover {
+  background: var(--hov);
+  border-radius: 12px;
+}
+.sc-fchip.on {
+  background: var(--sc);
+  color: var(--on-sc);
+  border-color: transparent;
+}
+.sc-folder-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 59;
+  background: var(--scrim);
+}
+.sc-folder-pop {
+  position: fixed;
+  left: 50%;
+  top: 26%;
+  transform: translateX(-50%);
+  width: min(380px, calc(100vw - 32px));
+  z-index: 60;
+  padding: 18px;
+  border-radius: 24px;
+  background: var(--glass-pop);
+  backdrop-filter: blur(var(--blur));
+  box-shadow: var(--lift);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.sc-folder-pop-h {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sc-folder-pop-h > svg {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  fill: var(--primary);
+}
+.sc-folder-pop-h > div {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.sc-folder-pop-h b {
+  font-size: 16px;
+  font-weight: 700;
+}
+.sc-folder-pop-h small {
+  font-size: 12.5px;
+  color: var(--on-sv);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sc-folder-pop input {
+  width: 100%;
+  height: 44px;
+  border: 0;
+  border-radius: 12px;
+  padding: 0 14px;
+  background: var(--hov);
+  color: var(--on-surface);
+  font: inherit;
+  font-size: 14.5px;
+  outline: 0;
+}
+.sc-folder-pop input:focus {
+  box-shadow: 0 0 0 2px var(--primary);
+}
+.sc-folder-pop-acts {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+.sc-folder-cancel {
+  height: 34px;
+  border: 0;
+  border-radius: 10px;
+  padding: 0 12px;
+  background: transparent;
+  color: var(--on-sv);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.2s, color 0.2s;
+}
+.sc-folder-cancel:hover {
+  background: var(--hov);
+  color: var(--on-surface);
+}
+.sc-add-folder {
+  height: 44px;
+  max-width: 190px;
+  flex: none;
+  border: 0;
+  border-radius: 14px;
+  padding: 0 10px 0 12px;
+  background: var(--hov);
+  color: var(--on-sv);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-radius 0.35s var(--snap),
+    background-color 0.2s,
+    color 0.2s;
+}
+.sc-add-folder span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sc-add-folder svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  fill: currentColor;
+}
+.sc-add-folder:hover {
+  background: var(--hov-hi);
+  color: var(--on-surface);
+}
+.sc-add-folder.on {
+  background: var(--sc);
+  color: var(--on-sc);
+}
+/* Кнопки приложений: явный глагол вместо неясных иконок. */
+.app-row {
+  gap: 6px;
+}
+.app-btn {
+  height: 34px;
+  flex: none;
+  border: 0;
+  border-radius: 10px;
+  padding: 0 12px 0 10px;
+  background: var(--glass-hi);
+  color: var(--on-surface);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-radius 0.35s var(--snap),
+    transform 0.35s var(--snap),
+    background-color 0.2s,
+    color 0.2s;
+}
+.app-btn svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: currentColor;
+}
+.app-btn:not(:disabled):hover {
+  background: var(--pc);
+  color: var(--on-pc);
+  border-radius: 14px;
+  transform: translateY(-1px);
+}
+.app-btn:not(:disabled):active {
+  border-radius: 8px;
+  transform: scale(0.95);
+  transition-duration: 0.12s;
+}
+.app-btn.on {
+  background: var(--sc);
+  color: var(--on-sc);
+}
 
 /* Панель «О сайте»: та же геометрия всплывающих окон, свой шапка-хост. */
 .site-info {
@@ -7915,8 +8305,8 @@ svg[data-ic='history'] > :is(path, .ic-p) {
 .si-head.insecure { color: var(--err); }
 
 .sc-ic { width: 20px; height: 20px; border-radius: 6px; object-fit: contain; flex: none; }
-/* Незавершённый файл ещё нельзя открыть, но прогресс и состояние паузы должны читаться полностью. */
-.dlp-row.live .dlp-main:disabled { opacity: 1; }
+/* Отключённые строки загрузок (идёт, удалён, отменено) не открываются, но статус и метаданные читаются полностью. */
+.dlp-row .dlp-main:disabled { opacity: 1; }
 .fav-folder-cover { padding: 0; background: transparent; box-shadow: none; }
 .fav-folder-grid { position: relative; z-index: 1; display: grid; grid-template-columns: repeat(2, 16px); grid-template-rows: repeat(2, 16px); gap: 3px; place-items: center; transition: transform .45s var(--spring); }
 .fav-folder-cover .fav { width: 16px; height: 16px; min-width: 0; font-size: 9.5px; }

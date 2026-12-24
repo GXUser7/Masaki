@@ -161,35 +161,38 @@ export function openFavorite(url: string): void {
 
 export function handleCommand(c: Command): void {
   const s = S()
+  const appMode = !!window.masaki.appUrl
   switch (c.type) {
     case 'new-tab':
-      s.newTab()
+      if (!appMode) s.newTab()
       break
     case 'incognito':
       window.masaki.openIncognito()
       break
     case 'close-tab':
-      s.closeTab()
+      if (appMode) window.masaki.win.close()
+      else s.closeTab()
       break
     case 'reopen-tab':
-      s.reopenTab()
+      if (!appMode) s.reopenTab()
       break
     case 'next-tab':
-      s.cycle(1)
+      if (!appMode) s.cycle(1)
       break
     case 'prev-tab':
-      s.cycle(-1)
+      if (!appMode) s.cycle(-1)
       break
     case 'tab-index':
-      s.activateIndex(c.index)
+      if (!appMode) s.activateIndex(c.index)
       break
     case 'palette':
+      if (appMode) break
       // По хоткею результат открывается в новой вкладке; клик по строке поиска заменяет текущую.
       // Пустую новую вкладку новой вкладкой не плодим.
       s.openPalette(c.withUrl, s.active().kind === 'newtab' ? 'current' : 'new')
       break
     case 'toggle-sidebar':
-      s.toggleSidebar()
+      if (!appMode) s.toggleSidebar()
       break
     case 'back':
       navigateHistory('back', c.wcId)

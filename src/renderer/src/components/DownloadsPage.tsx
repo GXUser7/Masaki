@@ -317,29 +317,33 @@ const Row = memo(function Row({
         <span className="dlp-text">
           <b className="dlp-name">{d.filename}</b>
           <span className="dlp-meta">
-            {status === 'live'
-              ? liveMetaOf(d, meta.site, speed)
-              : [meta.sizeBytes ? formatBytes(meta.sizeBytes) : '', meta.site, timeOf(d.startedAt)].filter(Boolean).join(' · ')}
+            {status === 'live' ? (
+              liveMetaOf(d, meta.site, speed)
+            ) : (
+              <>
+                {status === 'gone' && <span className="dlp-st dlp-bad">Удалён с диска</span>}
+                {status === 'failed' && (
+                  // Отменили сами — спокойный тон, не ошибка; оборвалась — мягкий акцент ошибки.
+                  <span className={'dlp-st' + (d.state === 'cancelled' ? '' : ' dlp-bad')}>
+                    {d.state === 'cancelled' ? 'Отменено' : 'Прервано'}
+                  </span>
+                )}
+                {(() => {
+                  const rest = [meta.sizeBytes ? formatBytes(meta.sizeBytes) : '', meta.site, timeOf(d.startedAt)]
+                    .filter(Boolean)
+                    .join(' · ')
+                  if (!rest) return null
+                  return status === 'ok' ? rest : ' · ' + rest
+                })()}
+              </>
+            )}
           </span>
         </span>
       </button>
-      {status === 'gone' && (
-        <span className="dlp-pill">
-          <Icon name="delete" />
-          Удалён с диска
-        </span>
-      )}
-      {status === 'failed' && (
-        // Отменили сами — не ошибка, без красного; оборвалась — да.
-        <span className={'dlp-pill' + (d.state === 'cancelled' ? ' soft' : '')}>
-          <Icon name={d.state === 'cancelled' ? 'close' : 'warn'} />
-          {d.state === 'cancelled' ? 'Отменено' : 'Прервано'}
-        </span>
-      )}
       {(status === 'gone' || status === 'failed') && retryable && !d.canCancel && (
-        <button className="tonal dlp-again" onClick={() => void retryDownload(d.id)}>
+        <button className={'dlp-retry' + (status === 'gone' ? ' dlp-r-dl' : ' dlp-r-re')} onClick={() => void retryDownload(d.id)}>
           <Icon name={status === 'gone' ? 'download' : 'reload'} />
-          {status === 'gone' ? 'Скачать снова' : 'Повторить'}
+          <span>{status === 'gone' ? 'Скачать снова' : 'Повторить'}</span>
         </button>
       )}
       {d.canCancel && ((d.state === 'progressing' && !d.paused) || d.canResume) && (
