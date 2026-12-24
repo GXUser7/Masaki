@@ -12,6 +12,85 @@ const S = useStore.getState
 
 // ---------- Кнопки окна и свои раскладки ----------
 
+export function TopDragHandle(): React.JSX.Element | null {
+  const htmlFullscreen = useStore((s) => s.htmlFullscreen)
+  const paletteOpen = useStore((s) => s.palette.open)
+  const printOpen = useStore((s) => !!s.printTarget)
+  const [open, setOpen] = useState(false)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const barRef = useRef<HTMLDivElement>(null)
+  const intentTimer = useRef<number | undefined>(undefined)
+  const realCursor = useRef(false)
+
+  useEffect(() => {
+    if (htmlFullscreen || paletteOpen || printOpen) {
+      window.clearTimeout(intentTimer.current)
+      setOpen(false)
+    }
+  }, [htmlFullscreen, paletteOpen, printOpen])
+
+  useEffect(() => {
+    if (!open) return
+    let alive = true
+    const onBlur = (): void => setOpen(false)
+    window.addEventListener('blur', onBlur)
+    const timer = window.setInterval(async () => {
+      if (!realCursor.current) return
+      const el = barRef.current ?? wrapRef.current
+      if (!el) return
+      const { x, y } = await window.masaki.cursor()
+      if (!alive) return
+      const r = el.getBoundingClientRect()
+      const inside = x >= r.left - 8 && x <= r.right + 8 && y >= -4 && y <= r.bottom + 8
+      if (!inside) setOpen(false)
+    }, 90)
+    return () => {
+      alive = false
+      window.removeEventListener('blur', onBlur)
+      window.clearInterval(timer)
+    }
+  }, [open])
+
+  useEffect(() => () => window.clearTimeout(intentTimer.current), [])
+
+  if (htmlFullscreen) return null
+
+  const onEnter = (): void => {
+    if (paletteOpen || printOpen || open) return
+    window.clearTimeout(intentTimer.current)
+    intentTimer.current = window.setTimeout(async () => {
+      const wrap = wrapRef.current
+      if (!wrap) return
+      const r = wrap.getBoundingClientRect()
+      const p = await window.masaki.cursor().catch(() => null)
+      const nearOs = !!p && p.x >= r.left - 12 && p.x <= r.right + 12 && p.y >= -4 && p.y <= r.bottom + 14
+      realCursor.current = nearOs
+      setOpen(true)
+    }, 45)
+  }
+
+  const onHitLeave = (): void => {
+    window.clearTimeout(intentTimer.current)
+  }
+
+  return (
+    <div ref={wrapRef} className={'top-drag' + (open ? ' open' : '')} aria-hidden="true">
+      {!open && <div className="top-drag-hit" onPointerEnter={onEnter} onPointerLeave={onHitLeave} />}
+      <div
+        ref={barRef}
+        className="top-drag-bar"
+        title="Потяните, чтобы переместить окно · двойной клик — развернуть"
+        onPointerLeave={() => {
+          if (!realCursor.current) setOpen(false)
+        }}
+      >
+        <Grain />
+        <span className="top-drag-pill" />
+      </div>
+    </div>
+  )
+}
+
 /** Кнопки окна: в шапке боковой панели или в конце капсулы. Задержка на «развернуть» — раскладки. */
 export function WinButtons({ className = '' }: { className?: string }): React.JSX.Element {
   const maximized = useStore((s) => s.winMaximized)

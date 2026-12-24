@@ -28,7 +28,7 @@ import { Palette } from './Palette'
 import { PrintModal } from './PrintModal'
 import { SettingsPage } from './SettingsPage'
 import { WebView } from './WebView'
-import { Glance, MorphKeyframes, SnapPicker, SplitDivider, SwipeArrow, TabPreview } from './Extras'
+import { Glance, MorphKeyframes, SnapPicker, SplitDivider, SwipeArrow, TabPreview, TopDragHandle } from './Extras'
 
 function useSystemDark(): boolean {
   const [dark, setDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches)
@@ -437,6 +437,7 @@ export function App(): React.JSX.Element {
           </div>
         )}
         <div className="stage">
+          {!appMode && <TopDragHandle />}
           <main
             className={
               'card' +
