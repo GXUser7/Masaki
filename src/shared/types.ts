@@ -5,6 +5,18 @@ export type Scheme = 'system' | 'light' | 'dark'
 export type PaletteId = string
 export type GlassLevel = 's' | 'm' | 'l'
 export type BackgroundMode = 'shapes' | 'wallpaper' | 'custom'
+export type MemorySaverMode = 'balanced' | 'aggressive' | 'off'
+export type PowerMode = 'active' | 'minimized' | 'tray'
+
+export interface MemorySummary {
+  totalMb: number
+  privateMb: number
+  browserMb: number
+  gpuMb: number
+  tabsMb: number
+  processes: number
+  liveWebviews: number
+}
 
 export type ClockStyle =
   | 'flex'
@@ -383,6 +395,14 @@ export interface Settings {
   downloadAskPath: boolean
   /** Индивидуальный масштаб по хосту сайта (ключ — hostOf(url), значение — zoomLevel Chromium; 0 не хранится). */
   siteZooms: Record<string, number>
+  /** Режим экономии RAM/VRAM: ограничивает число одновременно живых фоновых вкладок и ускоряет очистку кэшей. */
+  memorySaver: MemorySaverMode
+  /** Показывать иконку Masaki в системном трее Windows. */
+  trayEnabled: boolean
+  /** Сворачивать окно в трей при нажатии крестика вместо полного закрытия. */
+  trayOnClose: boolean
+  /** Глубокий сон в трее: выгружать неактивные (и не играющие) вкладки и GPU-слои для минимального потребления RAM/VRAM. */
+  trayDeepSleep: boolean
 }
 
 export const defaultSettings: Settings = {
@@ -402,6 +422,10 @@ export const defaultSettings: Settings = {
   downloadDir: '',
   downloadAskPath: false,
   siteZooms: {},
+  memorySaver: 'balanced',
+  trayEnabled: true,
+  trayOnClose: false,
+  trayDeepSleep: true,
   clock: { style: 'flex', color: 'auto', size: 'dynamic', rounded: true, thickness: 45 },
   shortcuts: [
     { title: 'YouTube', url: 'https://www.youtube.com/' },
@@ -697,6 +721,8 @@ export type Command =
   | { type: 'tab-audio'; wcId: number; audible: boolean }
   /** Чистый экран: скрыть и боковую панель, и док, убрать скруглённые углы — только сайт (Ctrl+Shift+B). */
   | { type: 'toggle-clean-view' }
+  /** Запрос главного процесса немедленно усыпить безопасные вкладки (из трея, глубокого сна или кнопки в настройках). */
+  | { type: 'sleep-tabs'; includeActive?: boolean }
 
 export interface CertErrorInfo {
   url: string
@@ -899,6 +925,17 @@ export interface MasakiApi {
     run(wcId: number, opts: PrintOptions): Promise<{ ok: boolean; savedPath?: string; canceled?: boolean; error?: string }>
     system(wcId: number): Promise<void>
     imageInfo(wcId: number): Promise<{ isImage: boolean; width: number; height: number } | null>
+  }
+  /** Оптимизация RAM/VRAM и режим системного трея. */
+  memory: {
+    stats(): Promise<MemorySummary>
+    purge(): Promise<{ beforeMb: number; afterMb: number }>
+    clearUiCache(): void
+  }
+  tray: {
+    hide(): void
+    show(): void
+    onPowerMode(cb: (mode: PowerMode) => void): () => void
   }
   adblock: {
     /** Включить или выключить блокировку; при первом включении скачиваются фильтры. */

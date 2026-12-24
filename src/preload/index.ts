@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { contextBridge, ipcRenderer, webFrame, type IpcRendererEvent } from 'electron'
 import type {
   AuthAsk,
   Command,
@@ -14,6 +14,7 @@ import type {
   PasswordCsv,
   PasswordOffer,
   PermissionPrompt,
+  PowerMode,
   JsDialog,
   Settings,
   SyncState,
@@ -119,6 +120,16 @@ const api: MasakiApi = {
     run: (wcId, opts) => ipcRenderer.invoke('print:run', wcId, opts),
     system: (wcId) => ipcRenderer.invoke('print:system', wcId),
     imageInfo: (wcId) => ipcRenderer.invoke('print:image-info', wcId)
+  },
+  memory: {
+    stats: () => ipcRenderer.invoke('memory:stats'),
+    purge: () => ipcRenderer.invoke('memory:purge'),
+    clearUiCache: () => webFrame.clearCache()
+  },
+  tray: {
+    hide: () => ipcRenderer.send('tray:hide'),
+    show: () => ipcRenderer.send('tray:show'),
+    onPowerMode: (cb) => listen<PowerMode>('power-mode', cb)
   },
   adblock: {
     set: (enabled) => ipcRenderer.invoke('adblock:set', enabled)

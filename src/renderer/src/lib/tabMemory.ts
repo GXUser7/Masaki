@@ -2,39 +2,135 @@ import { useStore, wv, type Tab } from '../store'
 
 const visible = (id: string): boolean => {
   const s = useStore.getState()
-  return id === s.activeId || !!(s.split && (s.split.a === s.activeId || s.split.b === s.activeId) &&
-    (s.split.a === id || s.split.b === id))
+  if (s.powerMode === 'tray') return false
+  return (
+    id === s.activeId ||
+    !!(s.split && (s.split.a === s.activeId || s.split.b === s.activeId) && (s.split.a === id || s.split.b === id))
+  )
 }
 
-/** Периодический обход создаёт снимок навигации, а затем удаляет сам webview вместе со страницей. */
-export async function sleepInactiveTabs(now = Date.now()): Promise<void> {
+function isTabProtected(tab: Tab, s: ReturnType<typeof useStore.getState>): boolean {
+  if (tab.kind !== 'web' || tab.sleeping || tab.loading || tab.audible || tab.media?.playing) return true
+  let wcId: number | undefined
+  try {
+    wcId = wv(tab.id)?.getWebContentsId()
+  } catch {
+    return true
+  }
+  if (wcId == null) return true
+  return (
+    s.permissions.some((p) => p.wcId === wcId) ||
+    s.pkPrompts.some((p) => p.wcId === wcId) ||
+    s.jsDialogs.some((p) => p.wcId === wcId)
+  )
+}
+
+/**
+ * Выгружает неактивные (или, при force + includeActive в трее, все безопасные) вкладки из RAM/VRAM:
+ * сохраняет историю навигации и прокрутку в главном процессе, затем удаляет сам webview.
+ * Музыка, звонки, загрузки, диалоги и формы с несохранённым вводом защищены и остаются живыми.
+ */
+export async function sleepInactiveTabs(
+  now = Date.now(),
+  opts?: { force?: boolean; includeActive?: boolean }
+): Promise<number> {
+  const force = !!opts?.force
+  const includeActive = !!opts?.includeActive
+  const s0 = useStore.getState()
+
+  if (!force && s0.settings.sleepAfter <= 0) return 0
+
+  const saver = s0.settings.memorySaver ?? 'balanced'
+  const effectiveTimeoutMs =
+    saver === 'aggressive'
+      ? Math.min(s0.settings.sleepAfter, 3) * 60_000
+      : s0.settings.sleepAfter * 60_000
+
+  // Ограничение одновременно живых фоновых вкладок (не срабатывает, если sleepAfter === 0).
+  const bgCap = saver === 'aggressive' ? 3 : saver === 'balanced' ? 6 : Infinity
+  const capGraceMs = saver === 'aggressive' ? 20_000 : 60_000
+
+  const overCapIds = new Set<string>()
+  if (!force && Number.isFinite(bgCap)) {
+    const liveBg = s0.tabs
+      .filter((t) => t.kind === 'web' && !t.sleeping && !visible(t.id))
+      .sort((a, b) => (b.lastActive ?? 0) - (a.lastActive ?? 0))
+    for (let i = bgCap; i < liveBg.length; i++) {
+      const t = liveBg[i]
+      if (now - (t.lastActive ?? now) >= capGraceMs) overCapIds.add(t.id)
+    }
+  }
+
   const eligible = (tab: Tab): boolean => {
     const s = useStore.getState()
-    const wcId = wv(tab.id)?.getWebContentsId()
-    return s.settings.sleepAfter > 0 && tab.kind === 'web' && !tab.sleeping && !visible(tab.id) &&
-      !tab.loading && !tab.audible && !tab.media?.playing &&
-      now - (tab.lastActive ?? now) >= s.settings.sleepAfter * 60_000 &&
-      !s.permissions.some((p) => p.wcId === wcId) &&
-      !s.pkPrompts.some((p) => p.wcId === wcId) &&
-      !s.jsDialogs.some((p) => p.wcId === wcId)
+    if (isTabProtected(tab, s)) return false
+    if (!includeActive && visible(tab.id)) return false
+    if (includeActive && force && s.powerMode !== 'tray') return false
+    if (force) return true
+    if (s.settings.sleepAfter <= 0) return false
+    const idleMs = now - (tab.lastActive ?? now)
+    return idleMs >= effectiveTimeoutMs || overCapIds.has(tab.id)
   }
-  for (const tab of useStore.getState().tabs) {
-    if (!eligible(tab)) continue
-    const el = wv(tab.id)
-    if (!el) continue
-    const key = await window.masaki.tabMemory.save(el.getWebContentsId()).catch(() => null)
-    if (!key) continue
-    const current = useStore.getState().tabs.find((t) => t.id === tab.id)
-    // Пока главный процесс читал состояние, вкладку могли выбрать, закрыть или перевести на другой адрес.
-    if (!current || !eligible(current) || current.url !== tab.url || wv(tab.id) !== el) {
-      window.masaki.tabMemory.forget(key)
+
+  const candidates = s0.tabs
+    .filter((tab) => eligible(tab))
+    .map((tab) => ({ tab, el: wv(tab.id) }))
+    .filter((x): x is { tab: Tab; el: Electron.WebviewTag } => x.el !== null)
+
+  if (!candidates.length) {
+    if (force) window.masaki.memory.clearUiCache()
+    return 0
+  }
+
+  const results = await Promise.all(
+    candidates.map(async ({ tab, el }) => {
+      let wcId: number
+      try {
+        wcId = el.getWebContentsId()
+      } catch {
+        return null
+      }
+      const key = await window.masaki.tabMemory.save(wcId).catch(() => null)
+      return key ? { tab, el, key } : null
+    })
+  )
+
+  const patches = new Map<string, { resumeKey: string; initialUrl: string }>()
+  for (const r of results) {
+    if (!r) continue
+    const current = useStore.getState().tabs.find((t) => t.id === r.tab.id)
+    // Пока главный процесс читал состояние, вкладку могли выбрать, вернуть из трея, закрыть или перевести на другой адрес.
+    if (!current || !eligible(current) || current.url !== r.tab.url || wv(r.tab.id) !== r.el) {
+      window.masaki.tabMemory.forget(r.key)
       continue
     }
-    useStore.getState().updateTab(tab.id, {
-      sleeping: true, resumeKey: key, initialUrl: current.url,
-      loading: false, audible: false, media: undefined, pausedByUs: false, glassBg: undefined
-    })
+    patches.set(r.tab.id, { resumeKey: r.key, initialUrl: current.url })
   }
+
+  if (patches.size > 0) {
+    useStore.setState((st) => ({
+      tabs: st.tabs.map((t) => {
+        const p = patches.get(t.id)
+        if (!p) return t
+        return {
+          ...t,
+          sleeping: true,
+          resumeKey: p.resumeKey,
+          initialUrl: p.initialUrl,
+          loading: false,
+          audible: false,
+          media: undefined,
+          pausedByUs: false,
+          glassBg: undefined
+        }
+      })
+    }))
+  }
+
+  if (patches.size > 0 || force) {
+    window.masaki.memory.clearUiCache()
+  }
+  return patches.size
 }
 
 export function startTabMemory(): () => void {
@@ -42,7 +138,9 @@ export function startTabMemory(): () => void {
   const timer = window.setInterval(() => {
     if (checking) return
     checking = true
-    void sleepInactiveTabs().finally(() => { checking = false })
+    void sleepInactiveTabs().finally(() => {
+      checking = false
+    })
   }, 30_000)
   return () => window.clearInterval(timer)
 }

@@ -14,6 +14,7 @@ import type {
   PasswordCsv,
   PasswordOffer,
   PermissionPrompt,
+  PowerMode,
   ProfileInfo,
   SavedSession,
   Settings,
@@ -144,14 +145,26 @@ export function tabIdOfWebContents(wcId: number): string | null {
   return null
 }
 
-/** Снимок страницы вкладки для превью при наведении. */
+const THUMB_CAP = 12
+
+/** Снимок страницы вкладки для превью при наведении (ограничен LRU-кэшем, чтобы не раздувать RAM/VRAM). */
 export function captureThumb(id: string): void {
+  if (useStore.getState().powerMode === 'tray') return
   const el = ready.has(id) ? webviews.get(id) : null
   if (!el) return
   void window.masaki
     .captureTab(el.getWebContentsId())
     .then((data) => {
-      if (data) useStore.setState((st) => (st.tabs.some((t) => t.id === id) ? { thumbs: { ...st.thumbs, [id]: data } } : {}))
+      if (!data) return
+      useStore.setState((st) => {
+        if (st.powerMode === 'tray' || !st.tabs.some((t) => t.id === id)) return {}
+        const next: Record<string, string> = {}
+        const entries = Object.entries(st.thumbs).filter(([k]) => k !== id)
+        const trimmed = entries.length >= THUMB_CAP ? entries.slice(entries.length - (THUMB_CAP - 1)) : entries
+        for (const [k, v] of trimmed) next[k] = v
+        next[id] = data
+        return { thumbs: next }
+      })
     })
     .catch(() => undefined)
 }
@@ -289,10 +302,13 @@ interface Store {
   split: { a: string; b: string; ratio: number } | null
   /** Капсула в свёрнутом режиме сжата, пока страницу листают вниз. */
   capsuleSmall: boolean
+  /** Режим энергопотребления окна: активное, свёрнуто в панель задач или скрыто в системный трей. */
+  powerMode: PowerMode
   /** Жест «назад/вперёд» с тачпада: сколько уже протянули. */
   swipe: { tabId: string; dx: number } | null
 
   boot(s: Settings, session: SavedSession | null, history: HistoryEntry[]): void
+  setPowerMode(mode: PowerMode): void
   setSettings(patch: Partial<Settings>): void
   active(): Tab
   updateTab(id: string, patch: Partial<Tab>): void
@@ -414,6 +430,7 @@ export const useStore = create<Store>((set, get) => ({
   glance: null,
   split: null,
   capsuleSmall: false,
+  powerMode: 'active',
   swipe: null,
 
   boot(settings, session, history) {
@@ -431,6 +448,17 @@ export const useStore = create<Store>((set, get) => ({
       : [blankTab()]
     const idx = Math.min(Math.max(session?.active ?? 0, 0), tabs.length - 1)
     set({ booted: true, settings, tabs, groups, archive: session?.archive ?? [], activeId: tabs[idx].id, ai: settings.aiDefault, history })
+  },
+
+  setPowerMode(mode) {
+    if (get().powerMode === mode) return
+    if (mode === 'tray') {
+      // Освобождаем кэш миниатюр, всплывающие окна и декодированный Blink-кэш интерфейса сразу при уходе в трей.
+      set({ powerMode: mode, thumbs: {}, preview: null, popover: null, menu: null, snap: null })
+      window.masaki.memory.clearUiCache()
+    } else {
+      set({ powerMode: mode })
+    }
   },
 
   setSettings(patch) {
@@ -936,18 +964,20 @@ export const useStore = create<Store>((set, get) => ({
   }
 }))
 
-// Все способы смены вкладки (закрытие, расширение, пара «рядом») проходят через одно правило.
+// Все способы смены вкладки (закрытие, расширение, пара «рядом», возврат из трея) проходят через одно правило.
 // Отсчёт простоя начинается при уходе с экрана, а не с момента загрузки страницы.
 useStore.subscribe((s, prev) => {
-  if (s.tabs === prev.tabs && s.activeId === prev.activeId && s.split === prev.split) return
-  const visible = (state: Store, id: string): boolean => id === state.activeId ||
-    !!(state.split && (state.split.a === state.activeId || state.split.b === state.activeId) &&
-      (state.split.a === id || state.split.b === id))
+  if (s.tabs === prev.tabs && s.activeId === prev.activeId && s.split === prev.split && s.powerMode === prev.powerMode) return
+  const visible = (state: Store, id: string): boolean =>
+    state.powerMode !== 'tray' &&
+    (id === state.activeId ||
+      !!(state.split && (state.split.a === state.activeId || state.split.b === state.activeId) &&
+        (state.split.a === id || state.split.b === id)))
   const now = Date.now()
   let changed = false
   const tabs = s.tabs.map((t) => {
     const wake = t.kind === 'web' && t.sleeping && visible(s, t.id)
-    const left = visible(prev, t.id) && !visible(s, t.id)
+    const left = prev.powerMode !== 'tray' && s.powerMode !== 'tray' && visible(prev, t.id) && !visible(s, t.id)
     if (!wake && !left) return t
     changed = true
     return { ...t, ...(wake ? { sleeping: false, loading: true } : {}), lastActive: now }
@@ -962,22 +992,29 @@ useStore.subscribe((s, prev) => {
 // ---------- Сохранение сессии ----------
 
 let saveTimer: number | undefined
+
+/** Немедленно сохраняет текущую сессию в главный процесс (перед глубоким сном и выгрузкой окна в трее). */
+export function flushSessionNow(): void {
+  if (window.masaki.appUrl) return
+  const st = useStore.getState()
+  if (!st.booted) return
+  window.clearTimeout(saveTimer)
+  window.masaki.session.save({
+    tabs: st.tabs.map((t) => ({
+      url: t.kind === 'newtab' ? NEWTAB_URL : t.kind === 'web' ? t.url : internalPages[t.kind].url,
+      title: t.title,
+      favicon: t.favicon,
+      group: t.group
+    })),
+    active: Math.max(0, st.tabs.findIndex((t) => t.id === st.activeId)),
+    groups: st.groups,
+    archive: st.archive
+  })
+}
+
 useStore.subscribe((s, prev) => {
   if (window.masaki.appUrl) return
   if (!s.booted || (s.tabs === prev.tabs && s.activeId === prev.activeId && s.groups === prev.groups && s.archive === prev.archive)) return
   window.clearTimeout(saveTimer)
-  saveTimer = window.setTimeout(() => {
-    const st = useStore.getState()
-    window.masaki.session.save({
-      tabs: st.tabs.map((t) => ({
-        url: t.kind === 'newtab' ? NEWTAB_URL : t.kind === 'web' ? t.url : internalPages[t.kind].url,
-        title: t.title,
-        favicon: t.favicon,
-        group: t.group
-      })),
-      active: Math.max(0, st.tabs.findIndex((t) => t.id === st.activeId)),
-      groups: st.groups,
-      archive: st.archive
-    })
-  }, 600)
+  saveTimer = window.setTimeout(flushSessionNow, 600)
 })

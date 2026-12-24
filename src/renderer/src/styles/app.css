@@ -201,6 +201,9 @@ input {
   pointer-events: none;
   border-radius: inherit;
   overflow: hidden;
+  background-image: var(--grain-tile);
+  background-repeat: repeat;
+  background-size: 96px 96px;
 }
 
 /* ---------- Раскладка ---------- */
@@ -561,7 +564,10 @@ input {
   width: 26px;
   height: 26px;
   fill: var(--primary);
-  animation: spin 40s linear infinite;
+}
+.brand:hover svg,
+.app.tab-loading .brand svg {
+  animation: spin 18s linear infinite;
 }
 .addr {
   min-width: 0;
@@ -4267,6 +4273,12 @@ input {
   width: calc(100% + 120px);
   height: calc(100% + 120px);
   filter: blur(calc(var(--blur) * 0.75)) saturate(1.1);
+}
+.wall-img.preblurred {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  filter: none;
 }
 .wall-tint {
   opacity: 0.14;
@@ -8980,3 +8992,64 @@ svg[data-ic='history'] > :is(path, .ic-p) {
   color: var(--on-pc);
 }
 @media (prefers-reduced-motion: reduce) { .fav-folder-grid, .pr-modal { transition: none; animation: none; } }
+
+/* ---------- Режим трея и свёрнутого окна: 0 Гц анимаций и минимальный GPU ---------- */
+.app.in-tray *,
+.app.win-hidden * {
+  animation-play-state: paused !important;
+}
+
+/* ---------- Настройки: мониторинг памяти и трей ---------- */
+.mem-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border-radius: 18px;
+  background: var(--hov);
+}
+.mem-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 200px;
+  flex: 1;
+}
+.mem-main {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mem-total {
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  color: var(--on-surface);
+}
+.mem-priv {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--on-sv);
+}
+.mem-meta {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--on-sv);
+  line-height: 1.4;
+}
+.mem-note {
+  font-size: 12.5px;
+  color: var(--primary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.mem-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}

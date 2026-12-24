@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import type { GlassLevel } from '../../../shared/types'
 import { sendYouCloudTheme, startDiscordPresence, youcloudTransparent } from '../lib/youcloud'
 import { startTabMemory } from '../lib/tabMemory'
 import { handleCommand } from '../actions'
 import { commandFor } from '../../../shared/shortcuts'
 import { shapes } from '../lib/shapes'
 import { applyTokens, paletteFromImage, tokensFor, type PalettePair } from '../lib/theme'
-import { captureThumb, takeStageBefore, useStore, wv } from '../store'
+import { takeStageBefore, useStore, wv } from '../store'
 import { Dock, ErrorView, FindBar, Popover, Sidebar } from './Chrome'
 import { ContextMenu } from './Menu'
 import { CopyToast } from './CopyToast'
@@ -40,12 +41,72 @@ function useSystemDark(): boolean {
   return dark
 }
 
-function Background({ wallpaper }: { wallpaper: string | null }): React.JSX.Element {
+const blurredWallCache = new Map<string, string>()
+
+/**
+ * Запекаем размытые обои один раз на компактном canvas (320–480px) вместо живого GPU filter: blur(39px)
+ * на 2K-текстуре: экономит ~50–90 МБ видеопамяти и убирает тяжелые FBO-проходы композитора.
+ */
+async function bakeBlurredWallpaper(src: string, glass: GlassLevel): Promise<string | null> {
+  if (!src || src.startsWith('data:image/gif')) return null
+  const key = `${src.length}:${src.slice(0, 48)}:${src.slice(-24)}:${glass}`
+  const hit = blurredWallCache.get(key)
+  if (hit) return hit
+  return await new Promise<string | null>((resolve) => {
+    const img = new Image()
+    img.decoding = 'async'
+    img.onload = () => {
+      try {
+        const spec =
+          glass === 's'
+            ? { width: 480, blur: 3.0 }
+            : glass === 'm'
+              ? { width: 384, blur: 5.2 }
+              : { width: 320, blur: 8.0 }
+        const cw = Math.min(spec.width, Math.max(120, img.naturalWidth || spec.width))
+        const ratio = img.naturalWidth > 0 ? img.naturalHeight / img.naturalWidth : 9 / 16
+        const ch = Math.max(64, Math.min(480, Math.round(cw * ratio)))
+        const pad = Math.ceil(spec.blur * 2.4)
+        const c = document.createElement('canvas')
+        c.width = cw
+        c.height = ch
+        const ctx = c.getContext('2d', { alpha: false })
+        if (!ctx) return resolve(null)
+        ctx.filter = `blur(${spec.blur}px) saturate(1.1)`
+        ctx.drawImage(img, -pad, -pad, cw + pad * 2, ch + pad * 2)
+        const out = c.toDataURL('image/jpeg', 0.9)
+        if (blurredWallCache.size >= 6) {
+          const first = blurredWallCache.keys().next().value
+          if (first) blurredWallCache.delete(first)
+        }
+        blurredWallCache.set(key, out)
+        resolve(out)
+      } catch {
+        resolve(null)
+      }
+    }
+    img.onerror = () => resolve(null)
+    img.src = src
+  })
+}
+
+function Background({
+  wallpaper,
+  preblurred
+}: {
+  wallpaper: string | null
+  preblurred: string | null
+}): React.JSX.Element {
   return (
     <div className="wall" aria-hidden="true">
-      {wallpaper ? (
+      {preblurred ? (
         <>
-          <img className="wall-img" src={wallpaper} alt="" />
+          <img className="wall-img preblurred" src={preblurred} alt="" decoding="async" />
+          <div className="wall-tint" />
+        </>
+      ) : wallpaper ? (
+        <>
+          <img className="wall-img" src={wallpaper} alt="" decoding="async" />
           <div className="wall-tint" />
         </>
       ) : (
@@ -64,12 +125,6 @@ function Background({ wallpaper }: { wallpaper: string | null }): React.JSX.Elem
           </svg>
         </>
       )}
-      <svg width="0" height="0" style={{ position: 'absolute' }}>
-        <filter id="masaki-grain">
-          <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves={2} stitchTiles="stitch" />
-          <feColorMatrix type="saturate" values="0" />
-        </filter>
-      </svg>
     </div>
   )
 }
@@ -87,11 +142,13 @@ export function App(): React.JSX.Element {
   const printTarget = useStore((s) => s.printTarget)
   const maximized = useStore((s) => s.winMaximized)
   const split = useStore((s) => s.split)
+  const powerMode = useStore((s) => s.powerMode)
   // Страница меняет высоту вместе с началом перетекания дока, а не после него (так просил пользователь).
   const capSmall = useStore((s) => s.capsuleSmall)
   const systemDark = useSystemDark()
   const dark = settings.scheme === 'dark' || (settings.scheme === 'system' && systemDark)
   const [wallpaper, setWallpaper] = useState<string | null>(null)
+  const [preblurredWall, setPreblurredWall] = useState<string | null>(null)
   const [dynamic, setDynamic] = useState<PalettePair | null>(null)
 
   useEffect(() => {
@@ -187,6 +244,7 @@ export function App(): React.JSX.Element {
       startMagnet(),
       () => window.removeEventListener('mouseup', onMouseUp),
       window.masaki.onCommand(handleCommand),
+      window.masaki.tray.onPowerMode((mode) => useStore.getState().setPowerMode(mode)),
       window.masaki.downloads.onUpdate((d) => useStore.getState().upsertDownload(d)),
       window.masaki.win.onState((st) => useStore.setState({ winMaximized: st.maximized })),
       // Синхронизация: пришедшие с Диска настройки и история просто встают в состояние (без отправки обратно).
@@ -225,7 +283,11 @@ export function App(): React.JSX.Element {
         ? 'windows'
         : null
   useEffect(() => {
-    if (!imageSource) return
+    if (!imageSource) {
+      setWallpaper(null)
+      setPreblurredWall(null)
+      return
+    }
     let alive = true
     const load = imageSource === 'custom' ? window.masaki.customWallpaper() : window.masaki.wallpaper()
     void load.then(async (w) => {
@@ -237,6 +299,20 @@ export function App(): React.JSX.Element {
       alive = false
     }
   }, [imageSource, wallpaperRev])
+
+  useEffect(() => {
+    if (settings.background === 'shapes' || !wallpaper || powerMode === 'tray') {
+      setPreblurredWall(null)
+      return
+    }
+    let alive = true
+    void bakeBlurredWallpaper(wallpaper, settings.glass).then((baked) => {
+      if (alive) setPreblurredWall(baked)
+    })
+    return () => {
+      alive = false
+    }
+  }, [wallpaper, settings.background, settings.glass, powerMode])
 
   useLayoutEffect(() => {
     applyTokens(document.documentElement, tokensFor(settings.palette, dark, dynamic, settings.customColor))
@@ -292,16 +368,9 @@ export function App(): React.JSX.Element {
   // Архив: раз в 10 минут убираем вкладки, которые давно не открывали (если включено в настройках).
   useEffect(startTabMemory, [])
   useEffect(() => {
-    const t = window.setInterval(() => useStore.getState().archiveStale(), 10 * 60_000)
-    return () => window.clearInterval(t)
-  }, [])
-
-  // Снимок активной вкладки для превью — раз в 15 секунд, пока окно в фокусе.
-  useEffect(() => {
     const t = window.setInterval(() => {
-      const st = useStore.getState()
-      if (document.hasFocus() && st.active()?.kind === 'web') captureThumb(st.activeId)
-    }, 15_000)
+      if (useStore.getState().powerMode !== 'tray') useStore.getState().archiveStale()
+    }, 10 * 60_000)
     return () => window.clearInterval(t)
   }, [])
 
@@ -328,7 +397,10 @@ export function App(): React.JSX.Element {
     paletteOpen ? 'pal-open pal-src-' + paletteAnchor : '',
     window.masaki.incognito ? 'incognito' : '',
     htmlFullscreen ? 'htmlfs' : '',
-    cleanView ? 'clean-view' : ''
+    cleanView ? 'clean-view' : '',
+    active.loading ? 'tab-loading' : '',
+    powerMode === 'tray' ? 'in-tray' : '',
+    powerMode !== 'active' ? 'win-hidden' : ''
   ].join(' ')
 
   // Две вкладки рядом показываются, только когда активна одна из них.
@@ -355,7 +427,9 @@ export function App(): React.JSX.Element {
   return (
     <div className={cls + (appMode ? ' app-mode' : '')}>
       {!appMode && <MorphKeyframes />}
-      {!appMode && <Background wallpaper={settings.background !== 'shapes' ? wallpaper : null} />}
+      {!appMode && powerMode !== 'tray' && (
+        <Background wallpaper={settings.background !== 'shapes' ? wallpaper : null} preblurred={preblurredWall} />
+      )}
       <div className="lay">
         {!appMode && (
           <div className="side-wrap">

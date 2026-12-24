@@ -72,6 +72,10 @@ function consumeSaveAs(wcId?: number, url?: string): boolean {
 export function tabHasDownload(wcId: number): boolean {
   return [...sourceTabs.values()].includes(wcId)
 }
+
+export function hasActiveDownloads(): boolean {
+  return items.size > 0 || customItems.size > 0
+}
 const MAX_THUMBS = 200
 const thumbs = new Map<string, string | null>()
 const pendingThumbs = new Map<string, Promise<string | null>>()

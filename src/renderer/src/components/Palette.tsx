@@ -149,6 +149,27 @@ function commands(): PaletteCommand[] {
       hidden: !web
     },
     { title: 'Очистить кэш', sub: 'Картинки и файлы сайтов; входы останутся', icon: 'delete', run: () => void window.masaki.site.clearCache() },
+    {
+      title: 'Освободить память сейчас',
+      sub: 'Усыпить фоновые вкладки и очистить кэши RAM/VRAM',
+      icon: 'memory',
+      run: () => {
+        void window.masaki.memory.purge().then((r) => {
+          const saved = Math.max(0, r.beforeMb - r.afterMb)
+          S().showCopied({
+            title: saved >= 8 ? `Освобождено ${saved} МБ` : 'Память очищена',
+            text: `Сейчас занято ${r.afterMb} МБ`
+          })
+        })
+      }
+    },
+    {
+      title: 'Свернуть в трей',
+      sub: 'Скрыть окно в область уведомлений с глубоким сном',
+      icon: 'tray',
+      run: () => window.masaki.tray.hide(),
+      hidden: window.masaki.incognito
+    },
     { title: 'Сохранить как PDF', sub: 'Страница целиком', icon: 'pdf', run: page({ type: 'pdf' }), hidden: !web },
     { title: 'Печать', sub: 'Ctrl+P', icon: 'print', run: page({ type: 'print' }), hidden: !web },
     { title: 'QR-код страницы', sub: 'Открыть на телефоне', icon: 'qr', run: () => S().showQr(t.url), hidden: !web },

@@ -38,7 +38,7 @@ import { initDndGuard, watchDndContents, watchDndWindow } from './dndGuard'
 import { searchImage } from './searchImage'
 import { copyPageImage } from './copyImage'
 import { clearTabMedia, downloadPageVideo, noteMediaResponse } from './videoDownload'
-import { initTabMemory, noteTabCreation, prepareTabRestore, restoreAttachedTab } from './tabMemory'
+import { initTabMemory, noteTabCreation, prepareTabRestore, preserveForHibernation, restoreAttachedTab } from './tabMemory'
 import {
   initYouCloud,
   isYouCloudExtension,
@@ -64,6 +64,7 @@ import {
   flushDownloads,
   getDownloadDir,
   getSystemDownloadDir,
+  hasActiveDownloads,
   initDownloads,
   isDownloadedFile,
   listDownloads,
@@ -76,6 +77,21 @@ import {
   trackDownload
 } from './downloads'
 import { registerPrintIpc } from './print'
+import {
+  clearTrayState,
+  destroyTray,
+  emitPowerMode,
+  getMemorySummary,
+  hideToTray,
+  initTray,
+  isInTray,
+  isQuitting,
+  markQuitting,
+  onMainWindowReady,
+  purgeMemoryNow,
+  showFromTray,
+  syncTrayEnabled
+} from './tray'
 import { fileURLToPath, pathToFileURL } from 'url'
 import { commandFor } from '../shared/shortcuts'
 import { siteCookieDomain } from '../shared/site'
@@ -352,6 +368,13 @@ if (testPlainStorage) app.commandLine.appendSwitch('password-store', 'basic')
 // окна нет: запрос доходит до списка аккаунтов и тут же падает с NetworkError, Google считает это отменой,
 // и кнопка «ничего не делает». Без FedCM Google ведёт вход всплывающим окном, как в Firefox и Safari.
 app.commandLine.appendSwitch('disable-features', 'FedCm')
+// Оптимизация RAM/VRAM и фонового потребления: ограничиваем индекс HTTP-кэша и агрессивно замедляем
+// таймеры/скрытые кросс-доменные iframe в фоновых вкладках (аудио и звонки Chromium не трогает).
+app.commandLine.appendSwitch('disk-cache-size', String(128 * 1024 * 1024))
+app.commandLine.appendSwitch(
+  'enable-features',
+  'QuickIntensiveWakeUpThrottlingAfterLoading,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes'
+)
 // Автотесты играют ролики и шум (мини-плеер, YouCloud) — в колонки пользователя звук не идёт.
 // Послушать при отладке: MASAKI_TEST_SOUND=1.
 const testAudioMuted = testFakeMedia && process.env.MASAKI_TEST_SOUND !== '1'
@@ -1282,9 +1305,23 @@ function createWindow(saved: { bounds: Electron.Rectangle; maximized: boolean } 
     if (process.env.MASAKI_TEST_INACTIVE) win?.showInactive()
     else win?.show()
   })
-  win.on('close', () => {
+  win.on('close', (e) => {
     // Размер окна инкогнито взят у профиля и обратно не пишется: папку сотрут при закрытии.
     if (win && !profiles.isIncognito()) windowFile.write({ bounds: win.getNormalBounds(), maximized: win.isMaximized() }, 0)
+    const allowTrayClose = !testHeadless || process.env.MASAKI_TEST_TRAY === '1'
+    if (!isQuitting() && !profiles.isIncognito() && allowTrayClose && settings.trayEnabled && settings.trayOnClose) {
+      e.preventDefault()
+      hideToTray()
+    }
+  })
+  win.on('minimize', () => {
+    if (!isInTray()) emitPowerMode('minimized')
+  })
+  win.on('restore', () => {
+    if (!isInTray()) emitPowerMode('active')
+  })
+  win.on('show', () => {
+    if (!isInTray() && !testHeadless) emitPowerMode('active')
   })
   if (process.env.MASAKI_SELFTEST_URL) runSelfTest()
   for (const ev of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore'] as const) {
@@ -1341,7 +1378,10 @@ function createWindow(saved: { bounds: Electron.Rectangle; maximized: boolean } 
   watchDndWindow(win)
   // Перезагрузка или краш интерфейса: он забыл про ждущие вопросы сайтов — снимаем их (иначе вкладка с
   // открытым alert осталась бы заблокированной навсегда). На первом старте ожидающих нет — не помешает.
-  ui.on('did-finish-load', dropUiPending)
+  ui.on('did-finish-load', () => {
+    dropUiPending()
+    onMainWindowReady()
+  })
   ui.on('render-process-gone', dropUiPending)
   // Сам интерфейс никуда не уходит: ссылки и перетащенные файлы открываются вкладками.
   // Исключение — сорванный перенос собственного скачанного файла обратно в окно интерфейса.
@@ -1463,10 +1503,14 @@ function createAppWindow(url: string, name: string, iconDataUrl?: string): Brows
 
 function openBrowserTab(url: string, opts?: { eager?: boolean; referrer?: string }): void {
   if (win) {
-    if (win.isMinimized()) win.restore()
-    if (!testHeadless && !process.env.MASAKI_TEST_INACTIVE) win.show()
+    if (isInTray()) showFromTray()
+    else {
+      if (win.isMinimized()) win.restore()
+      if (!testHeadless && !process.env.MASAKI_TEST_INACTIVE) win.show()
+    }
     send({ type: 'open-url', url, eager: opts?.eager, referrer: opts?.referrer })
   } else {
+    clearTrayState()
     launchUrl = url
     void windowFile.read().then((saved) => { if (!win) createWindow(saved) })
   }
@@ -1777,6 +1821,7 @@ function applySettings(s: Settings, fromSync = false): void {
   if (settings.addons.adblock.enabled !== adblockWas) void applyAdblock(settings.addons.adblock.enabled)
   setDiscordEnabled(settings.addons.discord.enabled)
   setDownloadConfig(settings.downloadDir, settings.downloadAskPath)
+  syncTrayEnabled(settings.trayEnabled)
   nativeTheme.themeSource = settings.scheme
   settingsFile.write(settings)
   if (fromSync) win?.webContents.send('settings-changed', settings)
@@ -1994,6 +2039,7 @@ function registerIpc(): void {
     return url
   })
   ipcMain.on('system:relaunch', () => {
+    markQuitting()
     // Без ссылки, с которой Masaki когда-то запустили: иначе после перезапуска она открылась бы снова.
     app.relaunch({ args: process.argv.slice(1).filter((a) => urlFromArgv(['', a]) === null) })
     app.quit()
@@ -2001,10 +2047,19 @@ function registerIpc(): void {
   ipcMain.handle('update:state', () => updater.updateState())
   ipcMain.on('update:check', () => void updater.check())
   ipcMain.on('update:install', () => {
+    markQuitting()
     if (updater.install()) return
     // Сам поставить не может (сборка без установщика, Mac): страница выпуска — там установщик и что нового.
     const u = updater.updateState()
     send({ type: 'open-url', url: u.version ? `${updater.RELEASES}/tag/v${u.version}` : updater.RELEASES })
+  })
+  ipcMain.handle('memory:stats', (e) => (trustedUi(e.sender) ? getMemorySummary() : null))
+  ipcMain.handle('memory:purge', (e) => (trustedUi(e.sender) ? purgeMemoryNow(false) : { beforeMb: 0, afterMb: 0 }))
+  ipcMain.on('tray:hide', (e) => {
+    if (trustedUi(e.sender) && !profiles.isIncognito()) hideToTray()
+  })
+  ipcMain.on('tray:show', (e) => {
+    if (trustedUi(e.sender)) showFromTray()
   })
   ipcMain.handle('system:ai-control', () => aiControlState())
   ipcMain.handle('system:default-browser', () => defaultBrowserState())
@@ -2256,7 +2311,9 @@ function registerIpc(): void {
     try {
       // Скрытая/заторможенная вкладка иногда не рисует кадр: без лимита превью ждало бы вечно.
       const img = await Promise.race([wc.capturePage(), new Promise<null>((r) => setTimeout(() => r(null), 3000))])
-      return img && !img.isEmpty() ? img.resize({ width: 480 }).toDataURL() : null
+      if (!img || img.isEmpty()) return null
+      // 320px JPEG вместо 480px PNG: ~18 КБ против ~350 КБ в куче и VRAM.
+      return 'data:image/jpeg;base64,' + img.resize({ width: 320, quality: 'good' }).toJPEG(72).toString('base64')
     } catch {
       return null
     }
@@ -2533,7 +2590,7 @@ function registerIpc(): void {
     const file = path.join(process.env.APPDATA ?? '', 'Microsoft', 'Windows', 'Themes', 'TranscodedWallpaper')
     try {
       const buf = await fs.promises.readFile(file)
-      return 'data:image/jpeg;base64,' + buf.toString('base64')
+      return encodeWallpaperBuffer(buf, 'image/jpeg')
     } catch {
       return null
     }
@@ -2550,10 +2607,36 @@ const imageTypes: Record<string, string> = {
   '.avif': 'image/avif'
 }
 
+const WALLPAPER_MAX_DIM = 1920
+const WALLPAPER_JPEG_QUALITY = 84
+
+/** Сжимаем тяжёлые 2K/4K/PNG-обои до ≤1920px JPEG: экономит десятки МБ в IPC, куче и GPU-текстурах. */
+function encodeWallpaperBuffer(buf: Buffer, fallbackMime = 'image/jpeg', skipReencode = false): string {
+  if (!skipReencode) {
+    const img = nativeImage.createFromBuffer(buf)
+    if (!img.isEmpty()) {
+      const { width, height } = img.getSize()
+      const maxDim = Math.max(width, height)
+      const resized =
+        maxDim > WALLPAPER_MAX_DIM
+          ? img.resize({
+              width: Math.max(1, Math.round((width * WALLPAPER_MAX_DIM) / maxDim)),
+              height: Math.max(1, Math.round((height * WALLPAPER_MAX_DIM) / maxDim)),
+              quality: 'good'
+            })
+          : img
+      return 'data:image/jpeg;base64,' + resized.toJPEG(WALLPAPER_JPEG_QUALITY).toString('base64')
+    }
+  }
+  return `data:${fallbackMime};base64,${buf.toString('base64')}`
+}
+
 async function readImageAsDataUrl(file: string): Promise<string | null> {
   try {
     const buf = await fs.promises.readFile(file)
-    return `data:${imageTypes[path.extname(file).toLowerCase()] ?? 'image/jpeg'};base64,${buf.toString('base64')}`
+    const ext = path.extname(file).toLowerCase()
+    const mime = imageTypes[ext] ?? 'image/jpeg'
+    return encodeWallpaperBuffer(buf, mime, ext === '.gif')
   } catch {
     return null
   }
@@ -2709,9 +2792,11 @@ if (!app.requestSingleInstanceLock()) {
     const url = urlFromArgv(argv)
     const appUrl = appFromArgv(argv)
     if (appUrl && !profiles.isIncognito()) launchApp(appUrl)
-    else if (url || !win) openBrowserTab(url ?? 'masaki://newtab')
+    else if (url) openBrowserTab(url)
+    else if (!win) showFromTray()
     // «Новое окно инкогнито», когда оно уже открыто, — новая вкладка в нём.
     else if (profiles.isIncognito() && argv.includes('--incognito')) send({ type: 'new-tab' })
+    else showFromTray()
   })
 
   app.whenReady().then(async () => {
@@ -2787,12 +2872,45 @@ if (!app.requestSingleInstanceLock()) {
     await loadSavedExtensions()
     syncSessionWebRequest(session.fromPartition(PARTITION))
     if (settings.addons.adblock.enabled) void applyAdblock(true)
+    initTray({
+      partition: PARTITION,
+      win: () => win,
+      settings: () => settings,
+      isIncognito: () => profiles.isIncognito(),
+      hasActiveDownloads,
+      hasAppWindows: () => appWindows.size > 0,
+      send,
+      openIncognito: () => profiles.openIncognito(),
+      prepareHibernate: () => {
+        if (win && !win.isDestroyed() && !profiles.isIncognito()) {
+          windowFile.write({ bounds: win.getNormalBounds(), maximized: win.isMaximized() }, 0)
+        }
+        preserveForHibernation()
+        sessionFile.flushSync()
+        settingsFile.flushSync()
+        historyFile.flushSync()
+        windowFile.flushSync()
+      },
+      destroyMainWindow: () => {
+        if (win && !win.isDestroyed()) {
+          const closing = win
+          win = null
+          closing.destroy()
+        }
+      },
+      createMainWindow: () => {
+        void windowFile.read().then((saved) => {
+          if (!win) createWindow(saved)
+        })
+      }
+    })
     const appUrl = appFromArgv(process.argv)
     if (appUrl && !profiles.isIncognito()) {
       // Ярлык приложения: окно сайта, главный интерфейс не открываем (как Chrome с PWA).
       launchApp(appUrl)
     } else {
       createWindow(await windowFile.read())
+      syncTrayEnabled(settings.trayEnabled)
     }
     if (!profiles.isIncognito()) void refreshRegistration()
     updater.initUpdater((st) => win?.webContents.send('update-state', st))
@@ -2811,9 +2929,13 @@ if (!app.requestSingleInstanceLock()) {
       .catch(() => {})
       .finally(() => app.quit())
   })
-  app.on('will-quit', () => profiles.wipeIncognitoFiles())
+  app.on('will-quit', () => {
+    destroyTray()
+    profiles.wipeIncognitoFiles()
+  })
 
   app.on('before-quit', () => {
+    markQuitting()
     settingsFile.flushSync()
     sessionFile.flushSync()
     historyFile.flushSync()
@@ -2830,5 +2952,8 @@ if (!app.requestSingleInstanceLock()) {
     extNet.flushExtNet()
   })
 
-  app.on('window-all-closed', () => app.quit())
+  app.on('window-all-closed', () => {
+    if (isInTray() && !isQuitting()) return
+    app.quit()
+  })
 }

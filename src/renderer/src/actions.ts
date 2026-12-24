@@ -1,6 +1,7 @@
 import type { Command } from '../../shared/types'
 import { aiModeUrl, hostOf, searchUrl } from './lib/url'
-import { tabIdOfWebContents, useStore, wv, type Tab } from './store'
+import { sleepInactiveTabs } from './lib/tabMemory'
+import { flushSessionNow, tabIdOfWebContents, useStore, wv, type Tab } from './store'
 
 const S = useStore.getState
 
@@ -355,6 +356,14 @@ export function handleCommand(c: Command): void {
     case 'tab-audio': {
       const id = tabIdOfWebContents(c.wcId)
       if (id) s.updateTab(id, c.audible ? { audible: true, pausedByUs: false } : { audible: false })
+      break
+    }
+    case 'sleep-tabs': {
+      useStore.setState({ thumbs: {} })
+      flushSessionNow()
+      void sleepInactiveTabs(Date.now(), { force: true, includeActive: c.includeActive }).finally(() => {
+        flushSessionNow()
+      })
       break
     }
   }

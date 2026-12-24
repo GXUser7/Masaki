@@ -1814,6 +1814,11 @@ export function Popover(): React.JSX.Element | null {
             <button className="mi" onClick={run(() => s().openSettings())}>
               <Icon name="settings" /> Настройки <span className="kbd">Ctrl ,</span>
             </button>
+            {!window.masaki.incognito && (
+              <button className="mi" onClick={run(() => window.masaki.tray.hide())}>
+                <Icon name="tray" /> Свернуть в трей
+              </button>
+            )}
           </>
         )}
       </div>

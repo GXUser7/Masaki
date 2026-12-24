@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { Shortcut } from '../../../shared/types'
 import { isTileColor, useLightGlyph, useSiteIcon } from '../lib/iconColor'
 import { isShape, shapeCycle, shapes } from '../lib/shapes'
@@ -10,45 +10,45 @@ import { Icon } from './Icon'
 
 const internalIcon = { settings: 'settings', addons: 'extension', passwords: 'key', downloads: 'download', history: 'history' } as const
 
+let grainTileUrl: string | null = null
+
+/** Генерирует один 96×96 тайловый шумовой PNG один раз за сессию (~3 КБ VRAM вместо тяжелого SVG feTurbulence). */
+function getGrainTile(): string {
+  if (grainTileUrl) return grainTileUrl
+  try {
+    const size = 96
+    const c = document.createElement('canvas')
+    c.width = size
+    c.height = size
+    const ctx = c.getContext('2d')
+    if (!ctx) return ''
+    const img = ctx.createImageData(size, size)
+    const d = img.data
+    let seed = 0x517cc1b7
+    for (let i = 0; i < d.length; i += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      const a = seed >>> 24
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      const v = (a + (seed >>> 24)) >> 1
+      d[i] = v
+      d[i + 1] = v
+      d[i + 2] = v
+      d[i + 3] = 255
+    }
+    ctx.putImageData(img, 0, 0)
+    grainTileUrl = c.toDataURL('image/png')
+    document.documentElement.style.setProperty('--grain-tile', `url("${grainTileUrl}")`)
+  } catch {
+    grainTileUrl = ''
+  }
+  return grainTileUrl
+}
+
 export function Grain(): React.JSX.Element {
-  const ref = useRef<SVGSVGElement>(null)
-  useLayoutEffect(() => {
-    const svg = ref.current
-    const p = svg?.parentElement
-    if (!svg || !p) return
-    let last = -1
-    const sync = (): void => {
-      const ov = getComputedStyle(p).overflowY
-      if (ov !== 'auto' && ov !== 'scroll') {
-        if (last !== 0) {
-          last = 0
-          svg.style.bottom = ''
-          svg.style.height = ''
-        }
-        return
-      }
-      svg.style.height = '0px'
-      const sh = p.scrollHeight
-      const h = sh > p.clientHeight ? sh : 0
-      last = h
-      svg.style.bottom = h ? 'auto' : ''
-      svg.style.height = h ? `${h}px` : ''
-    }
-    sync()
-    const ro = new ResizeObserver(sync)
-    ro.observe(p)
-    const mo = new MutationObserver(sync)
-    mo.observe(p, { childList: true, subtree: true })
-    return () => {
-      ro.disconnect()
-      mo.disconnect()
-    }
+  useEffect(() => {
+    getGrainTile()
   }, [])
-  return (
-    <svg ref={ref} className="grain" aria-hidden="true">
-      <rect width="100%" height="100%" filter="url(#masaki-grain)" />
-    </svg>
-  )
+  return <span className="grain" aria-hidden="true" />
 }
 
 export function toneOf(key: string): number {

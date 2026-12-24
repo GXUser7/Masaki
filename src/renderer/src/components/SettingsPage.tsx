@@ -10,6 +10,8 @@ import {
   type ClockSettings,
   type DefaultBrowserState,
   type GlassLevel,
+  type MemorySaverMode,
+  type MemorySummary,
   type Scheme,
   type Shortcut,
   type UpdateState,
@@ -1594,14 +1596,104 @@ const AppearanceSection = memo(function AppearanceSection(): React.JSX.Element {
   )
 })
 
-const TabsSection = memo(function TabsSection(): React.JSX.Element {
+const TabsSection = memo(function TabsSection({
+  scrollRef
+}: {
+  scrollRef: React.RefObject<HTMLDivElement | null>
+}): React.JSX.Element {
   const sleepAfter = useStore((s) => s.settings.sleepAfter)
   const archiveAfter = useStore((s) => s.settings.archiveAfter)
+  const memorySaver = useStore((s) => s.settings.memorySaver)
   const set = useStore.getState().setSettings
+  const secRef = useRef<HTMLElement>(null)
+  const [visible, setVisible] = useState(true)
+  const [mem, setMem] = useState<MemorySummary | null>(null)
+  const [purging, setPurging] = useState(false)
+  const [purgeNote, setPurgeNote] = useState<string | null>(null)
+
+  useEffect(() => {
+    const el = secRef.current
+    if (!el) return
+    const io = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0]
+        if (entry) setVisible(entry.isIntersecting)
+      },
+      { root: scrollRef.current, rootMargin: '140px 0px' }
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [scrollRef])
+
+  const loadMem = useCallback((): void => {
+    void window.masaki.memory.stats().then((next) => {
+      if (next) setMem(next)
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!visible) return
+    loadMem()
+    const t = window.setInterval(loadMem, 4000)
+    return () => window.clearInterval(t)
+  }, [visible, loadMem])
+
+  const purgeNow = async (): Promise<void> => {
+    setPurging(true)
+    setPurgeNote(null)
+    try {
+      const res = await window.masaki.memory.purge()
+      const saved = Math.max(0, res.beforeMb - res.afterMb)
+      setPurgeNote(saved >= 8 ? `Освобождено ${saved} МБ` : 'Фоновая память очищена')
+      loadMem()
+    } finally {
+      setPurging(false)
+    }
+  }
+
   return (
-    <section>
-      <h2>Вкладки</h2>
+    <section ref={secRef}>
+      <h2>Вкладки и память</h2>
       <p className="hint">При запуске и открытии ссылки в фоне страница загружается только после выбора вкладки.</p>
+      <div className="mem-box">
+        <div className="mem-info">
+          <div className="mem-main">
+            <span className="mem-total">{mem ? `${mem.totalMb} МБ` : '—'}</span>
+            {mem && <span className="mem-priv">личная память: {mem.privateMb} МБ</span>}
+          </div>
+          <div className="mem-meta">
+            {mem
+              ? `Ядро ${mem.browserMb} МБ · GPU ${mem.gpuMb} МБ · Вкладки ${mem.tabsMb} МБ · живых страниц: ${mem.liveWebviews}`
+              : 'Измеряю процессы Masaki…'}
+          </div>
+          {purgeNote && <span className="mem-note">{purgeNote}</span>}
+        </div>
+        <div className="mem-acts">
+          <button className="tonal" disabled={purging} onClick={() => void purgeNow()}>
+            <Icon name="memory" />
+            {purging ? 'Очищаю…' : 'Освободить память'}
+          </button>
+        </div>
+      </div>
+      <div className="set-row">
+        <span>
+          Экономия памяти и видеопамяти
+          <small>
+            Сбалансированная держит в RAM до 6 живых фоновых вкладок, максимальная — до 3 и выгружает неактивные не
+            позже чем через 3 минуты.
+          </small>
+        </span>
+        <Seg<MemorySaverMode>
+          label="Экономия памяти и видеопамяти"
+          value={memorySaver}
+          onChange={(v) => set({ memorySaver: v })}
+          options={[
+            ['balanced', 'Сбалансированная'],
+            ['aggressive', 'Максимальная'],
+            ['off', 'Выкл']
+          ]}
+        />
+      </div>
       <div className="set-row">
         <span>
           Выгружать неактивные вкладки из памяти
@@ -1613,6 +1705,7 @@ const TabsSection = memo(function TabsSection(): React.JSX.Element {
           onChange={(v) => set({ sleepAfter: Number(v) })}
           options={[
             ['0', 'Никогда'],
+            ['2', '2 мин'],
             ['5', '5 мин'],
             ['15', '15 мин'],
             ['30', '30 мин'],
@@ -1636,6 +1729,61 @@ const TabsSection = memo(function TabsSection(): React.JSX.Element {
             ['168', 'Через неделю']
           ]}
         />
+      </div>
+    </section>
+  )
+})
+
+const TraySection = memo(function TraySection(): React.JSX.Element | null {
+  const trayEnabled = useStore((s) => s.settings.trayEnabled)
+  const trayOnClose = useStore((s) => s.settings.trayOnClose)
+  const trayDeepSleep = useStore((s) => s.settings.trayDeepSleep)
+  const set = useStore.getState().setSettings
+  if (window.masaki.incognito) return null
+
+  return (
+    <section>
+      <h2>Системный трей</h2>
+      <p className="hint">
+        В трее Masaki держит минимальный расход оперативной и видеопамяти, но мгновенно открывается по клику на значок.
+      </p>
+      <div className="set-row">
+        <span>
+          Значок Masaki в системном трее
+          <small>Показывает значок рядом с часами Windows для быстрого возврата и фоновой работы</small>
+        </span>
+        <Switch label="Значок в системном трее" on={trayEnabled} onChange={(v) => set({ trayEnabled: v })} />
+      </div>
+      <div className="set-row">
+        <span>
+          Сворачивать в трей при закрытии окна
+          <small>Нажатие на крестик прячет окно в трей вместо полного выхода (выход — через правый клик по значку)</small>
+        </span>
+        <Switch
+          label="Сворачивать в трей при закрытии"
+          on={trayEnabled && trayOnClose}
+          onChange={(v) => set({ trayOnClose: v, ...(v && !trayEnabled ? { trayEnabled: true } : {}) })}
+        />
+      </div>
+      <div className="set-row">
+        <span>
+          Глубокий сон в трее
+          <small>
+            Через 3 секунды в трее выгружает обычные вкладки, обои и кэши, а если ничего не играет и не скачивается —
+            усыпляет само окно (минимум RAM и GPU). Музыка, звонки, загрузки и введённые формы продолжают работать.
+          </small>
+        </span>
+        <Switch label="Глубокий сон в трее" on={trayDeepSleep} onChange={(v) => set({ trayDeepSleep: v })} />
+      </div>
+      <div className="set-row">
+        <span>
+          Скрыть окно сейчас
+          <small>Перевести Masaki в режим трея и освободить память</small>
+        </span>
+        <button className="tonal" onClick={() => window.masaki.tray.hide()}>
+          <Icon name="tray" />
+          Свернуть в трей
+        </button>
       </div>
     </section>
   )
@@ -2010,7 +2158,8 @@ export function SettingsPage(): React.JSX.Element {
         <PasswordsSettingsSection />
         <ClockSection scrollRef={scrollRef} />
         <AppearanceSection />
-        <TabsSection />
+        <TabsSection scrollRef={scrollRef} />
+        <TraySection />
         <DownloadsSettingsSection />
         <SearchAiSection />
         <ChromeImportSection tabId={tabId} />

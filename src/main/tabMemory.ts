@@ -8,16 +8,40 @@ interface Snapshot {
   scroll: [number, number]
 }
 const saved = new Map<string, Snapshot>()
+/** Снимки вкладок, сохранённые перед выгрузкой окна в глубоком сне в трее (по URL активной записи). */
+const hibernatedByUrl = new Map<string, Snapshot>()
 const RESUME = 'about:blank#masaki-resume='
 let attachingKey: string | undefined
 const restoring = new WeakMap<WebContents, string>()
 
+/** Переносит текущие снимки в карту по URL, чтобы после пересоздания окна из трея восстановились история и прокрутка. */
+export function preserveForHibernation(): void {
+  hibernatedByUrl.clear()
+  for (const snap of saved.values()) {
+    const cur = snap.entries[snap.index]?.url
+    if (cur && /^https?:\/\//i.test(cur)) {
+      hibernatedByUrl.set(cur, snap)
+      if (hibernatedByUrl.size >= 30) break
+    }
+  }
+}
+
 /** Electron разрешает restore только до первой загрузки, даже about:blank считается загрузкой. */
 export function prepareTabRestore(params: Record<string, string>): void {
   attachingKey = undefined
-  if (!params.src?.startsWith(RESUME)) return
-  attachingKey = params.src.slice(RESUME.length)
-  params.src = ''
+  if (params.src?.startsWith(RESUME)) {
+    attachingKey = params.src.slice(RESUME.length)
+    params.src = ''
+    return
+  }
+  if (params.src && hibernatedByUrl.has(params.src)) {
+    const snap = hibernatedByUrl.get(params.src)!
+    hibernatedByUrl.delete(params.src)
+    const key = randomUUID()
+    saved.set(key, snap)
+    attachingKey = key
+    params.src = ''
+  }
 }
 
 /** Создание гостя синхронно следует за will-attach-webview; загрузка начнётся только после attach. */
