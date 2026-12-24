@@ -33,7 +33,7 @@ import { LoadFill, MiniPlayer, WinButtons } from './Extras'
 import { openYouCloud } from '../lib/youcloud'
 import { syncHint, syncStatusText } from './SyncSection'
 import { ProfilesBlock } from './Profiles'
-import { openExtMenu, openFavFolderMenu, openGroupMenu, openTabMenu, openTileMenu } from '../menus'
+import { openExtMenu, openFavFolderMenu, openGroupMenu, openTabMenu, openTileMenu, translatePageUrl } from '../menus'
 
 /** Есть что сказать об обновлении: скачано и ждёт перезапуска, или вышла версия, которую предлагаем скачать. */
 const updateNews = (u: UpdateState | null): boolean => u?.status === 'ready' || u?.status === 'available'
@@ -58,67 +58,197 @@ function useActive(): Tab {
 }
 
 /**
- * Адресная капсула: «назад» и «вперёд» живут внутри неё и выезжают пружиной, только когда есть куда
- * идти, — никаких бледных «призраков». Звёздочка видна при наведении или если страница в избранном.
+ * Адресная капсула (3a · Авто-этажи): «назад» и «вперёд» живут 1-в-1 внутри неё и выезжают пружиной,
+ * только когда есть куда идти. Пока под текст адреса хватает >= 96 px — это один ряд 48 px; когда
+ * стрелки, звезда или закреплённые расширения теснят ссылку — капсула FLIP-пружиной раскрывается в
+ * 2 этажа без пустого пространства (сверху чистый адрес, снизу ← → + расширения + сплит «Страница»).
  */
 function AddressBar({ where }: { where: 'side' | 'cap' }): React.JSX.Element {
   const t = useActive()
   const fav = useStore((s) => s.settings.favorites.some((f) => f.url === t.url))
+  const popoverOpen = useStore((s) => s.popover === 'extensions')
+  const { actions, list, tabId } = useExtensions()
+  const pinnedIds = useStore((s) => s.settings.addons.pinnedExtensions)
+  const shownExt = useMemo(
+    () => pinnedIds.map((id) => actions.find((a) => a.id === id)).filter((a): a is ExtAction => !!a),
+    [pinnedIds, actions]
+  )
   const s = useStore.getState
   const web = t.kind === 'web'
   const site = web && /^https?:/i.test(t.url)
   const secure = t.url.startsWith('https:')
+
+  const barRef = useRef<HTMLDivElement>(null)
+  const [barW, setBarW] = useState(264)
+  useLayoutEffect(() => {
+    if (where !== 'side') return
+    const el = barRef.current
+    if (!el) return
+    const sync = (): void => {
+      if (el.clientWidth > 0) setBarW(el.clientWidth)
+    }
+    sync()
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [where])
+
+  const arrowCount = (web && t.canBack ? 1 : 0) + (web && t.canFwd ? 1 : 0)
+  const pinnedCount = shownExt.length
+  const loadCount = arrowCount + pinnedCount
+  const innerW = Math.max(200, barW - 8)
+  const navW = arrowCount === 2 ? 86 : arrowCount === 1 ? 44 : 0
+  const pinW = pinnedCount > 0 ? pinnedCount * 36 + (pinnedCount - 1) * 2 + 2 : 0
+  const splitW = web ? 66 : 38
+  const leadStarW = (site ? 48 : 24) + (web && fav ? 30 : 0)
+  const twoFloor = where === 'side' && web && innerW - navW - pinW - splitW - leadStarW < 96
+
+  // FLIP-пружина при переходе 1 ↔ 2 этажа: элементы плавно перелетают, не пересоздаваясь в DOM.
+  const prevTwoRef = useRef<boolean | null>(null)
+  const prevRectsRef = useRef<{ h: number; map: Map<string, DOMRect> } | null>(null)
+  useLayoutEffect(() => {
+    const bar = barRef.current
+    if (where !== 'side' || !bar) return
+    const keys = ['.ad-wrap', '.abar-nav', '.a-ext', '.a-split']
+    const snap = (): { h: number; map: Map<string, DOMRect> } => {
+      const map = new Map<string, DOMRect>()
+      for (const k of keys) {
+        const node = bar.querySelector<HTMLElement>(k)
+        if (node) map.set(k, node.getBoundingClientRect())
+      }
+      return { h: bar.getBoundingClientRect().height, map }
+    }
+    const last = snap()
+    const prev = prevRectsRef.current
+    const changed = prevTwoRef.current !== null && prevTwoRef.current !== twoFloor
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (changed && prev && !reduce) {
+      if (Math.abs(prev.h - last.h) > 1) {
+        bar.animate(
+          [
+            { height: prev.h + 'px', overflow: 'hidden' },
+            { height: last.h + 'px', overflow: 'hidden' }
+          ],
+          { duration: 420, easing: 'cubic-bezier(0.38, 1.21, 0.22, 1)' }
+        )
+      }
+      for (const k of keys) {
+        const a = prev.map.get(k)
+        const b = last.map.get(k)
+        const node = bar.querySelector<HTMLElement>(k)
+        if (!a || !b || !node || !a.width || !b.width) continue
+        const dx = a.left - b.left
+        const dy = a.top - b.top
+        if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+          node.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], {
+            duration: 440,
+            easing: 'cubic-bezier(0.38, 1.21, 0.22, 1)'
+          })
+        }
+      }
+    }
+    prevTwoRef.current = twoFloor
+    prevRectsRef.current = last
+  })
+
+  const openSiteInfo = (e: React.MouseEvent<HTMLElement>): void => {
+    const r = e.currentTarget.getBoundingClientRect()
+    useStore.setState({ siteInfo: { tabId: t.id, url: t.url, anchor: { left: r.left, right: r.right, top: r.top, bottom: r.bottom } } })
+  }
+
   return (
-    <div className={'abar abar-' + where + (t.canBack ? ' can-back' : '') + (t.canFwd ? ' can-fwd' : '')}>
+    <div
+      ref={barRef}
+      className={
+        'abar abar-' +
+        where +
+        (web && t.canBack ? ' can-back' : '') +
+        (web && t.canFwd ? ' can-fwd' : '') +
+        (web && fav ? ' is-fav' : '') +
+        (!web ? ' nonweb' : '') +
+        (twoFloor ? ' two-floor' : '') +
+        (twoFloor && loadCount >= 4 ? ' f2-tight' : '') +
+        (popoverOpen ? ' menu-open' : '')
+      }
+    >
       <LoadFill key={t.id} loading={web && t.loading} />
       <span className="abar-nav">
-        <button className="ib an-b" tabIndex={t.canBack ? 0 : -1} aria-hidden={!t.canBack} aria-label="Назад" title="Назад · Alt+←" onClick={goBack}>
+        <button className="ib an-b" tabIndex={web && t.canBack ? 0 : -1} aria-hidden={!(web && t.canBack)} aria-label="Назад" title="Назад · Alt+←" onClick={goBack}>
           <Icon name="back" />
         </button>
-        <button className="ib an-f" tabIndex={t.canFwd ? 0 : -1} aria-hidden={!t.canFwd} aria-label="Вперёд" title="Вперёд · Alt+→" onClick={goForward}>
+        <button className="ib an-f" tabIndex={web && t.canFwd ? 0 : -1} aria-hidden={!(web && t.canFwd)} aria-label="Вперёд" title="Вперёд · Alt+→" onClick={goForward}>
           <Icon name="forward" />
         </button>
       </span>
-      {site && (
+      <div className="ad-wrap">
+        {site && (
+          <button
+            className={'a-lead a-lock' + (secure ? '' : ' insecure')}
+            aria-label={secure ? 'Сведения о сайте: соединение защищено' : 'Соединение не защищено — сведения о сайте'}
+            title={secure ? 'Сведения о сайте' : 'Соединение не защищено: сайт использует HTTP · Сведения о сайте'}
+            aria-haspopup="dialog"
+            onClick={openSiteInfo}
+          >
+            {secure ? <TabFav tab={t} className="a-lead-fav" /> : <Icon name="shieldAlert" />}
+          </button>
+        )}
+        <button className="addr" aria-label="Адрес и поиск" title="Адрес и поиск · Ctrl+L" onClick={() => s().openPalette(true)}>
+          {where === 'cap' && !site && <TabFav tab={t} className="addr-fav" />}
+          <AddressLabel tab={t} hideSecurity={site} hideSearchIcon={site} />
+        </button>
+        {web && (
+          <button
+            className={'ib a-star' + (fav ? ' on' : '')}
+            aria-label={fav ? 'Убрать из избранного' : 'Добавить в избранное'}
+            title={fav ? 'Убрать из избранного · Ctrl+D' : 'В избранное · Ctrl+D'}
+            onClick={toggleFavorite}
+          >
+            <Icon name={fav ? 'starFilled' : 'star'} />
+          </button>
+        )}
+      </div>
+      {shownExt.length > 0 && (
+        <span className="a-ext">
+          {shownExt.map((a) => (
+            <ExtActionButton key={a.id} action={a} tabId={tabId} info={list.find((x) => x.id === a.id)} />
+          ))}
+        </span>
+      )}
+      <span className="a-split">
+        {web && (
+          <button
+            className="sp-btn sp-main a-rel"
+            aria-label={t.loading ? 'Остановить' : 'Обновить'}
+            title={t.loading ? 'Остановить' : 'Обновить · Ctrl+R'}
+            onClick={() => reloadOrStop()}
+          >
+            <Icon name={t.loading ? 'close' : 'reload'} />
+          </button>
+        )}
         <button
-          className={'ib a-lock' + (secure ? '' : ' insecure')}
-          aria-label={secure ? 'Сведения о сайте: соединение защищено' : 'Соединение не защищено — сведения о сайте'}
-          title={secure ? 'Соединение защищено · Сведения о сайте' : 'Соединение не защищено: сайт использует HTTP · Сведения о сайте'}
-          aria-haspopup="dialog"
+          className={'sp-btn sp-more is-more a-ext-menu' + (popoverOpen ? ' on' : '')}
+          aria-label="Эта страница и расширения"
+          aria-expanded={popoverOpen}
+          title="Эта страница: избранное, ссылка, QR-код, перевод и расширения"
           onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect()
-            useStore.setState({ siteInfo: { tabId: t.id, url: t.url, anchor: { left: r.left, right: r.right, top: r.top, bottom: r.bottom } } })
+            extAnchor = e.currentTarget.getBoundingClientRect()
+            pageBarAnchor = barRef.current?.getBoundingClientRect() ?? extAnchor
+            useStore.getState().setPopover(popoverOpen ? null : 'extensions')
           }}
         >
-          <Icon name={secure ? 'lock' : 'warn'} />
+          <span className="sp-lbl">{loadCount >= 3 ? 'Меню' : 'Страница'}</span>
+          <Icon name="down" className="chev" />
         </button>
-      )}
-      <button className="addr" aria-label="Адрес и поиск" title="Адрес и поиск · Ctrl+L" onClick={() => s().openPalette(true)}>
-        {where === 'cap' && <TabFav tab={t} className="addr-fav" />}
-        <AddressLabel tab={t} hideSecurity={site} />
-      </button>
-      {web && (
-        <button
-          className={'ib a-star' + (fav ? ' on' : '')}
-          aria-label={fav ? 'Убрать из избранного' : 'Добавить в избранное'}
-          title={fav ? 'Убрать из избранного · Ctrl+D' : 'В избранное · Ctrl+D'}
-          onClick={toggleFavorite}
-        >
-          <Icon name={fav ? 'starFilled' : 'star'} />
-        </button>
-      )}
-      <ExtButtons />
-      <button className="ib a-rel" aria-label={t.loading ? 'Остановить' : 'Обновить'} title={t.loading ? 'Остановить' : 'Обновить · Ctrl+R'} disabled={!web} onClick={() => reloadOrStop()}>
-        <Icon name={t.loading ? 'close' : 'reload'} />
-      </button>
+      </span>
     </div>
   )
 }
 
-// ---------- Кнопки расширений ----------
+// ---------- Кнопки расширений и меню «Эта страница» ----------
 
-/** Где стояла кнопка «Расширения», когда открыли список: у неё же откроется окно расширения. */
+/** Где стояла кнопка «Страница / Расширения» и сама адресная капсула: у них откроется меню. */
 let extAnchor: DOMRect | null = null
+let pageBarAnchor: DOMRect | null = null
 
 function ExtActionButton({ action, tabId, info }: { action: ExtAction; tabId: number; info?: ExtensionInfo }): React.JSX.Element {
   const a = actionFor(action, tabId)
@@ -144,42 +274,84 @@ function ExtActionButton({ action, tabId, info }: { action: ExtAction; tabId: nu
   )
 }
 
-/** Закреплённые кнопки расширений и «Расширения» со всеми остальными — как справа от адреса в Chrome. */
-function ExtButtons(): React.JSX.Element | null {
-  const { actions, list, tabId } = useExtensions()
-  const pinned = useStore((s) => s.settings.addons.pinnedExtensions)
-  const open = useStore((s) => s.popover === 'extensions')
-  if (!actions.length) return null
-  const shown = pinned.map((id) => actions.find((a) => a.id === id)).filter((a): a is ExtAction => !!a)
-  return (
-    <span className="a-ext">
-      {shown.map((a) => (
-        <ExtActionButton key={a.id} action={a} tabId={tabId} info={list.find((x) => x.id === a.id)} />
-      ))}
-      <button
-        className={'ib a-ext-menu' + (open ? ' on' : '')}
-        aria-label="Расширения"
-        aria-expanded={open}
-        title="Расширения"
-        onClick={(e) => {
-          extAnchor = e.currentTarget.getBoundingClientRect()
-          useStore.getState().setPopover(open ? null : 'extensions')
-        }}
-      >
-        <Icon name="extension" />
-      </button>
-    </span>
-  )
-}
-
-/** Список расширений у кнопки «Расширения»: открыть, закрепить, перейти к управлению или в магазин. */
+/** Единое меню «Эта страница» и «Расширения» (открывается шевроном сплита в адресной строке). */
 function ExtensionsMenu({ close }: { close: () => void }): React.JSX.Element {
+  const t = useActive()
+  const fav = useStore((s) => s.settings.favorites.some((f) => f.url === t.url))
   const { actions, list, tabId } = useExtensions()
   const pinned = useStore((s) => s.settings.addons.pinnedExtensions)
+  const [copied, setCopied] = useState(false)
+  const copyTimer = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(copyTimer.current), [])
   const s = useStore.getState
+  const web = t.kind === 'web'
+  const site = web && /^https?:/i.test(t.url)
+  const secure = t.url.startsWith('https:')
+  const translateUrl = site ? translatePageUrl(t.url) : null
+
+  const openSiteInfo = (): void => {
+    close()
+    const lead = document.querySelector(`.abar-${s().settings.sidebarCollapsed ? 'cap' : 'side'} .a-lock`)
+    const r = lead?.getBoundingClientRect() ?? pageBarAnchor ?? extAnchor
+    if (!r) return
+    useStore.setState({ siteInfo: { tabId: t.id, url: t.url, anchor: { left: r.left, right: r.right, top: r.top, bottom: r.bottom } } })
+  }
+
   return (
     <>
-      <div className="pop-h">Расширения</div>
+      {web && (
+        <>
+          <div className="pop-h">Эта страница</div>
+          <div className="page-qa">
+            <button
+              className={'q-fav' + (fav ? ' on' : '')}
+              aria-pressed={fav}
+              title={fav ? 'Убрать из избранного · Ctrl+D' : 'В избранное · Ctrl+D'}
+              onClick={toggleFavorite}
+            >
+              <Icon name={fav ? 'starFilled' : 'star'} />
+              <span>Избранное</span>
+            </button>
+            <button
+              className={copied ? 'copied' : undefined}
+              title="Копировать ссылку"
+              onClick={() => {
+                window.masaki.copyText(t.url, 'Адрес скопирован')
+                setCopied(true)
+                window.clearTimeout(copyTimer.current)
+                copyTimer.current = window.setTimeout(() => setCopied(false), 1200)
+              }}
+            >
+              <Icon name={copied ? 'check' : 'link'} />
+              <span>{copied ? 'Готово' : 'Ссылка'}</span>
+            </button>
+            <button title="QR-код страницы" onClick={() => s().showQr(t.url)}>
+              <Icon name="qr" />
+              <span>QR-код</span>
+            </button>
+            <button
+              disabled={!translateUrl}
+              title="Перевести страницу на русский"
+              onClick={() => {
+                if (!translateUrl) return
+                close()
+                s().navigate(translateUrl, { raw: true })
+              }}
+            >
+              <Icon name="translate" />
+              <span>Перевод</span>
+            </button>
+          </div>
+          {site && (
+            <button className={'mi' + (secure ? '' : ' badrow')} onClick={openSiteInfo}>
+              <Icon name={secure ? 'tune' : 'shieldAlert'} />
+              {secure ? 'Сведения о сайте' : 'Соединение не защищено'}
+            </button>
+          )}
+          <div className="cm-sep" />
+        </>
+      )}
+      {web ? <div className="page-mh">Расширения</div> : <div className="pop-h">Расширения</div>}
       {actions.map((action) => {
         const info = list.find((x) => x.id === action.id)
         const a = actionFor(action, tabId)
@@ -216,12 +388,12 @@ function ExtensionsMenu({ close }: { close: () => void }): React.JSX.Element {
               title={on ? 'Открепить' : 'Закрепить у адреса'}
               onClick={() => togglePin(action.id)}
             >
-              <Icon name="pin" />
+              <Icon name={on ? 'pinFilled' : 'pin'} />
             </button>
           </div>
         )
       })}
-      <div className="cm-sep" />
+      {actions.length > 0 && <div className="cm-sep" />}
       <button className="mi" onClick={() => (close(), s().openAddons())}>
         <Icon name="extension" /> Управление расширениями
       </button>
@@ -232,14 +404,21 @@ function ExtensionsMenu({ close }: { close: () => void }): React.JSX.Element {
   )
 }
 
-/** Место списка расширений: под кнопкой в панели, над ней в доке; не выходит за окно. */
+/** Место меню «Эта страница»: ровно под адресной капсулой в панели, над ней в доке; не выходит за окно. */
 function extPopStyle(): React.CSSProperties | undefined {
-  if (!extAnchor) return undefined
-  const w = 320
-  const left = Math.max(8, Math.min(extAnchor.right - w, window.innerWidth - w - 8))
-  return useStore.getState().settings.sidebarCollapsed
-    ? { left, right: 'auto', top: 'auto', bottom: window.innerHeight - extAnchor.top + 8, width: w }
-    : { left: Math.max(8, Math.min(extAnchor.left - 8, window.innerWidth - w - 8)), right: 'auto', top: extAnchor.bottom + 8, bottom: 'auto', width: w }
+  const collapsed = useStore.getState().settings.sidebarCollapsed
+  const liveBar = document.querySelector<HTMLElement>(`.abar-${collapsed ? 'cap' : 'side'}`)?.getBoundingClientRect()
+  const bar = liveBar && liveBar.width > 0 ? liveBar : (pageBarAnchor ?? extAnchor)
+  if (!bar) return undefined
+  if (collapsed) {
+    const w = 296
+    const anchor = extAnchor ?? bar
+    const left = Math.max(8, Math.min(anchor.right - w, window.innerWidth - w - 8))
+    return { left, right: 'auto', top: 'auto', bottom: window.innerHeight - bar.top + 8, width: w }
+  }
+  const w = Math.max(264, Math.round(bar.width))
+  const left = Math.max(8, Math.min(Math.round(bar.left), window.innerWidth - w - 8))
+  return { left, right: 'auto', top: Math.round(bar.bottom) + 6, bottom: 'auto', width: w }
 }
 
 /** В доке список загрузок открывается над тем, что его позвало: кнопкой в капсуле или островом загрузки. */
@@ -1398,6 +1577,7 @@ const NO_DOWNLOADS: DownloadInfo[] = []
 
 export function Popover(): React.JSX.Element | null {
   const popover = useStore((s) => s.popover)
+  const pinnedKey = useStore((s) => (s.popover === 'extensions' ? s.settings.addons.pinnedExtensions.join(',') : ''))
   const downloads = useStore((s) => (s.popover === 'downloads' ? s.downloads : NO_DOWNLOADS))
   const accounts = useStore((s) => s.accounts)
   const syncSt = useStore((s) => s.sync)
@@ -1405,6 +1585,21 @@ export function Popover(): React.JSX.Element | null {
   const update = useStore((s) => s.update)
   const t = useActive()
   const s = useStore.getState
+  const [pagePopPos, setPagePopPos] = useState<React.CSSProperties | undefined>(undefined)
+  useLayoutEffect(() => {
+    if (popover !== 'extensions') return
+    const sync = (): void => setPagePopPos(extPopStyle())
+    sync()
+    const bar = document.querySelector<HTMLElement>(`.abar-${s().settings.sidebarCollapsed ? 'cap' : 'side'}`)
+    if (!bar) return
+    const ro = new ResizeObserver(sync)
+    ro.observe(bar)
+    window.addEventListener('resize', sync)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', sync)
+    }
+  }, [popover, pinnedKey, t.canBack, t.canFwd, t.kind, t.url])
   // Место считается один раз при открытии: прогресс загрузок перерисовывает окно, а оно не должно прыгать.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const dlStyle = useMemo(() => (popover === 'downloads' ? dlPopStyle() : undefined), [popover])
@@ -1422,7 +1617,7 @@ export function Popover(): React.JSX.Element | null {
   return (
     <>
       <button className="pop-scrim" aria-label="Закрыть меню" onClick={close} />
-      <div className={'glass pop ' + popover} role="menu" style={popover === 'extensions' ? extPopStyle() : popover === 'downloads' ? dlStyle : undefined}>
+      <div className={'glass pop ' + popover + (popover === 'extensions' ? ' page-pop' : '')} role="menu" style={popover === 'extensions' ? (pagePopPos ?? extPopStyle()) : popover === 'downloads' ? dlStyle : undefined}>
         <Grain />
         {popover === 'qr' ? (
           <QrCode url={qrUrl} />

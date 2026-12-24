@@ -72,6 +72,7 @@ input {
   --page: #ffffff;
   --skel: rgba(29, 27, 32, 0.08);
   --hov: rgba(29, 27, 32, 0.07);
+  --hov-hi: rgba(29, 27, 32, 0.13);
   --scrim: rgba(24, 18, 32, 0.18);
   --grain: 0.07;
   --tip-bg: #1d1b20;
@@ -80,9 +81,12 @@ input {
   --glass-pop: rgba(250, 248, 252, 0.84);
   /* Тень «подъёма» строк и карточек при наведении. */
   --lift-row: 0 12px 26px -12px rgba(40, 24, 64, 0.3);
-  /* Контейнер ошибки M3: «удалён с диска», «прервано». */
+  /* Контейнер ошибки M3: «удалён с диска», «прервано» и мягкий предупреждающий тон HTTP. */
   --bad-c: #ffdad6;
   --on-bad-c: #410002;
+  --err: #ba1a1a;
+  --err-bg: rgba(186, 26, 26, 0.12);
+  --err-bg-hi: rgba(186, 26, 26, 0.2);
 }
 .dark {
   --glass: rgba(22, 20, 28, 0.5);
@@ -92,6 +96,7 @@ input {
   --page: #1b1a1f;
   --skel: rgba(230, 224, 233, 0.09);
   --hov: rgba(230, 224, 233, 0.09);
+  --hov-hi: rgba(230, 224, 233, 0.16);
   --scrim: rgba(0, 0, 0, 0.42);
   --grain: 0.1;
   --tip-bg: #e6e0e9;
@@ -100,6 +105,9 @@ input {
   --lift-row: 0 12px 26px -10px rgba(0, 0, 0, 0.55);
   --bad-c: #93000a;
   --on-bad-c: #ffdad6;
+  --err: #ff8a80;
+  --err-bg: rgba(255, 99, 91, 0.18);
+  --err-bg-hi: rgba(255, 99, 91, 0.28);
 }
 .blur-s {
   --blur: 12px;
@@ -4063,32 +4071,40 @@ input {
   color: #ffffff;
 }
 
-/* ---------- Адресная капсула ---------- */
+/* ---------- Адресная капсула (3a · Авто-этажи) ---------- */
 .abar {
   flex: none;
-  height: 48px;
+  min-height: 48px;
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 0;
   padding: 4px;
   border-radius: 24px;
   background: var(--glass-hi);
   -webkit-app-region: no-drag;
+  position: relative;
+  isolation: isolate;
   transition:
     border-radius 0.45s var(--spring),
     background-color 0.3s;
 }
+.abar-side {
+  flex-wrap: wrap;
+}
+.abar-cap {
+  height: 48px;
+  flex-wrap: nowrap;
+}
 .abar:hover {
   border-radius: 18px;
+}
+svg[data-stroke='1'] {
+  fill: none;
 }
 /* Загрузка: заливка капсулы. Лежит под содержимым (z-index: -1 в своём контексте наложения, поверх
    фона капсулы), едет по transform, а не по width, — вёрстку не пересчитывает. Скругление — как у
    капсулы, в том числе пока оно морфится на наведении. */
-.abar {
-  position: relative;
-  isolation: isolate;
-}
 .abar-fill {
   position: absolute;
   inset: 0;
@@ -4139,11 +4155,21 @@ input {
 .abar-fill[data-p='fade'] > i {
   transform: translate3d(0, 0, 0);
 }
-/* «Назад» и «вперёд» — связанная группа M3 Expressive: выезжают пружиной, только когда есть куда. */
+/* «Назад» и «вперёд» — связанная группа M3 Expressive 1-в-1: выезжают пружиной, только когда есть куда. */
 .abar-nav {
+  order: 1;
   display: flex;
-  gap: 2px;
+  gap: 0;
   flex: none;
+  align-items: center;
+  transition: margin 0.45s var(--spring);
+}
+.can-back.can-fwd .abar-nav {
+  gap: 2px;
+}
+.abar.can-back .abar-nav,
+.abar.can-fwd .abar-nav {
+  margin-right: 4px;
 }
 .abar-nav .ib {
   width: 0;
@@ -4158,7 +4184,8 @@ input {
     opacity 0.2s,
     transform 0.45s var(--spring),
     border-radius 0.35s var(--snap),
-    background-color 0.2s;
+    background-color 0.2s,
+    color 0.2s;
 }
 .can-back .an-b,
 .can-fwd .an-f {
@@ -4184,65 +4211,259 @@ input {
   border-radius: 20px;
   transform: none;
 }
-.abar .a-lock {
-  width: 30px;
-  height: 32px;
-  border-radius: 16px;
-  color: var(--on-sv);
-  opacity: 0.85;
+
+/* Поле адреса: фавикон / щит HTTP + текст ссылки + звезда при наведении или в избранном. */
+.ad-wrap {
+  order: 2;
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 2px 0 4px;
+  border-radius: 20px;
+  transition:
+    background-color 0.22s,
+    border-radius 0.45s var(--spring),
+    transform 0.35s var(--snap);
 }
-.abar .a-lock svg {
+.ad-wrap:hover {
+  background: var(--hov);
+  border-radius: 14px;
+}
+.ad-wrap:has(.addr:active) {
+  transform: scale(0.985);
+  border-radius: 12px;
+  transition-duration: 0.12s;
+}
+.abar .a-lead {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: var(--on-sv);
+  cursor: pointer;
+  transition:
+    border-radius 0.35s var(--snap),
+    background-color 0.2s,
+    transform 0.35s var(--snap),
+    color 0.2s;
+}
+.abar .a-lead:hover {
+  background: var(--hov);
+  color: var(--on-surface);
+  border-radius: 34%;
+  transform: scale(1.08);
+}
+.abar .a-lead:active {
+  border-radius: 26%;
+  transform: scale(0.86);
+  transition-duration: 0.12s;
+}
+.abar .a-lead > svg {
+  width: 18px;
+  height: 18px;
+}
+.a-lead-fav.fav {
+  width: 22px;
+  height: 22px;
+  border-radius: 11px;
+  font-size: 11px;
+}
+.a-lead-fav.fav.img {
+  background: transparent;
+}
+.a-lead-fav.fav img {
   width: 16px;
   height: 16px;
-}
-.abar .a-lock:not(:disabled):hover {
-  color: var(--on-surface);
-  opacity: 1;
-}
-.abar .a-lock + .addr {
-  padding-left: 2px;
+  border-radius: 4px;
 }
 .abar .addr {
   flex: 1;
   width: auto;
   height: 40px;
   border-radius: 20px;
-  padding: 0 8px 0 12px;
+  padding: 0 4px;
+  gap: 6px;
   background: transparent;
 }
 .abar .addr:hover {
-  background: var(--hov);
+  background: transparent;
   border-radius: 14px;
 }
 .addr-fav.fav {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
 }
 .addr-fav.fav img {
   width: 15px;
   height: 15px;
 }
-.a-star {
-  width: 36px;
-  height: 36px;
+.abar .a-star {
+  width: 0;
+  height: 30px;
+  border-radius: 15px;
   opacity: 0;
+  overflow: hidden;
+  transition:
+    width 0.35s var(--spring),
+    opacity 0.2s,
+    border-radius 0.35s var(--snap),
+    transform 0.35s var(--snap),
+    background-color 0.2s,
+    color 0.2s;
 }
-.abar:hover .a-star,
-.a-star.on,
-.a-star:focus-visible {
+.ad-wrap:hover .a-star,
+.abar .a-star.on,
+.abar .a-star:focus-visible {
+  width: 30px;
   opacity: 1;
 }
-.a-star svg {
-  width: 20px;
-  height: 20px;
+.abar .a-star svg {
+  width: 18px;
+  height: 18px;
 }
-.abar .a-rel {
-  width: 40px;
+
+/* Сплит «Эта страница» (⟳ | ▾) — примитив M3 Expressive Split Button. */
+.a-split {
+  order: 4;
+  display: flex;
+  gap: 2px;
+  flex: none;
+  margin-left: 2px;
+  min-width: 0;
+}
+.sp-btn {
+  border: 0;
+  padding: 0 10px;
   height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  background: var(--hov);
+  color: var(--on-surface);
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  transition:
+    border-radius 0.35s var(--snap),
+    background-color 0.2s,
+    color 0.2s,
+    transform 0.35s var(--snap),
+    width 0.45s var(--spring);
 }
-.abar .a-rel svg {
-  width: 20px;
-  height: 20px;
+.sp-btn:not(:disabled):hover {
+  background: var(--pc);
+  color: var(--on-pc);
+  border-radius: 14px;
+  transform: scale(1.03);
+}
+.sp-btn:not(:disabled):active {
+  border-radius: 10px;
+  transform: scale(0.91);
+  transition-duration: 0.12s;
+}
+.sp-btn svg {
+  width: 19px;
+  height: 19px;
+  fill: currentColor;
+  flex: none;
+}
+.sp-btn .chev {
+  width: 18px;
+  height: 18px;
+  transition: transform 0.45s var(--spring);
+}
+.sp-btn.is-more:not(:disabled):hover .chev {
+  transform: translateY(1.5px);
+}
+.a-split .sp-main {
+  width: 36px;
+  padding: 0;
+  border-radius: 18px 4px 4px 18px;
+}
+.a-split .sp-more {
+  width: 26px;
+  padding: 0;
+  border-radius: 4px 18px 18px 4px;
+}
+.a-split .sp-lbl {
+  display: none;
+}
+.abar.nonweb .a-split .sp-more {
+  width: 36px;
+  border-radius: 18px;
+}
+.abar.menu-open .a-split .sp-more {
+  background: var(--sc);
+  color: var(--on-sc);
+  border-radius: 20px;
+}
+.abar.menu-open:not(.two-floor) .a-split .sp-more {
+  width: 36px;
+}
+.abar.menu-open .a-split .sp-more:hover {
+  background: var(--pc);
+  color: var(--on-pc);
+}
+.abar.menu-open .a-split .sp-more .chev {
+  transform: rotate(180deg);
+}
+.abar.menu-open .a-split .sp-more:hover .chev {
+  transform: rotate(180deg) translateY(1.5px);
+}
+
+/* Автопереход в 2 этажа (3a) при нехватке места под ссылку (< 96 px). */
+.abar-side.two-floor .ad-wrap {
+  order: 1;
+  flex: 0 0 100%;
+  margin-bottom: 4px;
+}
+.abar-side.two-floor .ad-wrap:hover {
+  background: transparent;
+}
+.abar-side.two-floor .abar-nav {
+  order: 2;
+}
+.abar-side.two-floor .a-ext {
+  order: 3;
+  margin-left: 0;
+  margin-right: 4px;
+}
+.abar-side.two-floor .a-split {
+  order: 4;
+  flex: 1;
+  margin-left: 0;
+}
+.abar-side.two-floor .a-split .sp-main {
+  width: 42px;
+  flex: none;
+  border-radius: 20px 4px 4px 20px;
+}
+.abar-side.two-floor .a-split .sp-more {
+  flex: 1;
+  width: auto;
+  min-width: 36px;
+  padding: 0 10px;
+  border-radius: 4px 20px 20px 4px;
+}
+.abar-side.two-floor .a-split .sp-lbl {
+  display: inline;
+}
+.abar-side.two-floor.f2-tight .a-split .sp-lbl {
+  display: none;
+}
+.abar-side.two-floor.f2-tight .a-split .sp-more {
+  padding: 0;
 }
 
 /* ---------- Избранное: формы M3 остаются, цвет спокойнее; при наведении «оживает» ---------- */
@@ -5326,22 +5547,40 @@ input {
 }
 .capz.small .abar-nav,
 .capz.small .a-star,
-.capz.small .a-rel {
+.capz.small .a-rel,
+.capz.small .a-split {
   display: none;
 }
 .capz.small .abar {
   width: 240px;
+  min-height: 30px;
   height: 30px;
   padding: 0 8px;
   justify-content: center;
   background: transparent;
 }
-.capz.small .abar .a-lock {
-  width: 24px;
-  height: 24px;
-  border-radius: 12px;
+.capz.small .abar .ad-wrap {
+  flex: 0 1 auto;
+  height: 30px;
+  padding: 0;
+  gap: 6px;
 }
-.capz.small .abar .a-lock svg {
+.capz.small .abar .ad-wrap:hover {
+  background: transparent;
+}
+.capz.small .abar .a-lead {
+  width: 22px;
+  height: 22px;
+}
+.capz.small .abar .a-lead > svg {
+  width: 14px;
+  height: 14px;
+}
+.capz.small .a-lead-fav.fav {
+  width: 18px;
+  height: 18px;
+}
+.capz.small .a-lead-fav.fav img {
   width: 14px;
   height: 14px;
 }
@@ -6194,31 +6433,42 @@ input {
   display: none;
 }
 
-/* ---------- Расширения Chrome: кнопки у адреса, список, окно установки ---------- */
+/* ---------- Расширения Chrome и меню «Эта страница» ---------- */
 .a-ext {
+  order: 3;
   display: flex;
   align-items: center;
   gap: 2px;
   flex: none;
+  margin-left: 2px;
 }
-.ib.ext-act,
-.ib.a-ext-menu {
+.ib.ext-act {
   position: relative;
   width: 36px;
-  height: 36px;
+  height: 40px;
+  border-radius: 18px;
+  background: var(--hov);
+}
+.ib.ext-act:first-child:not(:last-child) {
+  border-radius: 20px 6px 6px 20px;
+}
+.ib.ext-act:last-child:not(:first-child) {
+  border-radius: 6px 20px 20px 6px;
+}
+.ib.ext-act:not(:disabled):hover {
+  background: var(--pc);
+  border-radius: 34%;
+  transform: scale(1.07);
+}
+.ib.ext-act:not(:disabled):active {
+  border-radius: 26%;
+  transform: scale(0.86);
+  transition-duration: 0.12s;
 }
 .ext-act img {
   width: 20px;
   height: 20px;
   object-fit: contain;
-}
-.a-ext-menu svg {
-  width: 20px;
-  height: 20px;
-}
-.a-ext-menu.on {
-  background: var(--sc);
-  color: var(--on-sc);
 }
 /* Бейдж — цвет задаёт расширение (инлайн), текст всегда белый, как в Chrome. */
 .ext-badge {
@@ -6242,7 +6492,99 @@ input {
   display: none;
 }
 .pop.extensions {
-  max-height: min(70vh, 520px);
+  max-height: min(72vh, 560px);
+}
+.pop.page-pop {
+  transition: top 0.42s var(--spring);
+}
+.dark .pop.page-pop {
+  background: color-mix(in srgb, var(--wall) 74%, rgba(255, 255, 255, 0.05));
+}
+.light .pop.page-pop {
+  background: color-mix(in srgb, #ffffff 68%, color-mix(in srgb, var(--wall) 52%, transparent));
+}
+.page-qa {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2px;
+  margin-bottom: 4px;
+  flex-shrink: 0;
+}
+.page-qa button {
+  height: 58px;
+  border: 0;
+  padding: 0 4px;
+  background: var(--hov);
+  color: var(--on-surface);
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition:
+    border-radius 0.35s var(--snap),
+    background-color 0.2s,
+    color 0.2s,
+    transform 0.35s var(--snap);
+}
+.page-qa button:first-child {
+  border-radius: 16px 4px 4px 16px;
+}
+.page-qa button:last-child {
+  border-radius: 4px 16px 16px 4px;
+}
+.page-qa button:not(:disabled):hover {
+  background: var(--pc);
+  color: var(--on-pc);
+  border-radius: 14px;
+  transform: translateY(-2px);
+}
+.page-qa button:not(:disabled):active {
+  border-radius: 10px;
+  transform: scale(0.91);
+  transition-duration: 0.12s;
+}
+.page-qa button.on,
+.page-qa button.copied {
+  background: var(--pc);
+  color: var(--on-pc);
+}
+.page-qa svg {
+  width: 20px;
+  height: 20px;
+  fill: currentColor;
+}
+.page-mh {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--on-sv);
+  padding: 4px 10px 2px;
+}
+.mi.badrow {
+  color: var(--err);
+  background: var(--err-bg);
+  font-weight: 550;
+}
+.mi.badrow:not(:disabled):hover {
+  background: var(--err-bg-hi);
+  color: var(--err);
+  border-radius: 23px;
+}
+.mi:not(:disabled):not(.zoom-row):active {
+  transform: scale(0.96);
+  border-radius: 12px;
+  transition-duration: 0.12s;
+}
+.pop.page-pop .mi {
+  height: 42px;
+  padding: 0 10px;
+  gap: 10px;
+  font-size: 13.5px;
 }
 .ext-row {
   flex: none;
@@ -6310,7 +6652,8 @@ input {
 }
 .ib.ext-pin.on {
   opacity: 1;
-  color: var(--primary);
+  background: var(--pc);
+  color: var(--on-pc);
 }
 .ext-card-ic {
   width: 56px;
@@ -7095,12 +7438,16 @@ svg[data-ic] > * {
   transform-origin: center;
   transition: transform 0.5s var(--snap);
 }
-/* У часов и шестерёнки контур несимметричен — вращаем вокруг центра циферблата, а не рамки контура. */
-svg:is([data-ic='history'], [data-ic='reload'], [data-ic='settings']) > path {
+svg[data-ic] > .ic-p {
   transform-box: view-box;
   transform-origin: 12px 12px;
 }
-svg[data-ic='history'] > path {
+/* У часов и шестерёнки контур несимметричен — вращаем вокруг центра циферблата, а не рамки контура. */
+svg:is([data-ic='history'], [data-ic='reload'], [data-ic='settings']) > :is(path, .ic-p) {
+  transform-box: view-box;
+  transform-origin: 12px 12px;
+}
+svg[data-ic='history'] > :is(path, .ic-p) {
   transform-origin: 13px 12px;
 }
 :is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='download'] > .ic-arrow {
@@ -7114,21 +7461,21 @@ svg[data-ic='history'] > path {
     transform: translateY(-1.5px);
   }
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='reload'] > path {
+:is(.ib, .lbl-add, .sp-btn):not(:disabled):hover svg[data-ic='reload'] > :is(path, .ic-p) {
   transform: rotate(180deg);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='history'] > path {
+:is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='history'] > :is(path, .ic-p) {
   transform: rotate(-360deg);
   transition-duration: 0.8s;
   transition-timing-function: var(--spring);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='more'] > .ic-dot {
+:is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='more'] > .ic-dot {
   animation: ic-hop 0.55s var(--spring) both;
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='more'] > .ic-dot:nth-child(2) {
+:is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='more'] > .ic-dot:nth-child(2) {
   animation-delay: 0.07s;
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='more'] > .ic-dot:nth-child(3) {
+:is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='more'] > .ic-dot:nth-child(3) {
   animation-delay: 0.14s;
 }
 @keyframes ic-hop {
@@ -7136,35 +7483,41 @@ svg[data-ic='history'] > path {
     transform: translateX(-2.5px) scale(1.18);
   }
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='sidebar'] > .ic-bar {
+:is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='sidebar'] > .ic-bar {
   transform: translateX(3px);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg:is([data-ic='close'], [data-ic='add']) > path {
+:is(.ib, .lbl-add, .sp-btn):not(:disabled):hover svg:is([data-ic='close'], [data-ic='add']) > :is(path, .ic-p) {
   transform: rotate(90deg);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg:is([data-ic='star'], [data-ic='starFilled']) > path {
+:is(.ib, .lbl-add, .sp-btn, .page-qa button):not(:disabled):hover svg:is([data-ic='star'], [data-ic='starFilled']) > :is(path, .ic-p) {
   transform: rotate(72deg) scale(1.12);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='settings'] > path {
+:is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='settings'] > :is(path, .ic-p) {
   transform: rotate(60deg);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='back'] > path {
+:is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='back'] > :is(path, .ic-p) {
   transform: translateX(-2.5px);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='forward'] > path {
+:is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='forward'] > :is(path, .ic-p) {
   transform: translateX(2.5px);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='search'] > path {
+:is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='search'] > :is(path, .ic-p) {
   transform: rotate(-14deg) scale(1.1);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg[data-ic='minimize'] > path {
+:is(.ib, .lbl-add):not(:disabled):hover svg[data-ic='minimize'] > :is(path, .ic-p) {
   transform: translateY(2.5px);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg:is([data-ic='maximize'], [data-ic='restore']) > path {
+:is(.ib, .lbl-add):not(:disabled):hover svg:is([data-ic='maximize'], [data-ic='restore']) > :is(path, .ic-p) {
   transform: scale(1.14);
 }
-:is(.ib, .lbl-add):not(:disabled):hover > svg:is([data-ic='folder'], [data-ic='folderOpen'], [data-ic='link'], [data-ic='delete']) > path {
+:is(.ib, .lbl-add, .sp-btn, .page-qa button):not(:disabled):hover svg:is([data-ic='folder'], [data-ic='folderOpen'], [data-ic='link'], [data-ic='delete']) > :is(path, .ic-p) {
   animation: ic-wiggle 0.6s var(--spring);
+}
+:is(.ib, .ext-pin):not(:disabled):hover svg:is([data-ic='pin'], [data-ic='pinFilled']) > :is(path, .ic-p) {
+  transform: rotate(-18deg) scale(1.08);
+}
+:is(.page-qa button, .mi):not(:disabled):hover svg:is([data-ic='qr'], [data-ic='translate'], [data-ic='tune'], [data-ic='extension']) > :is(path, .ic-p) {
+  transform: scale(1.12);
 }
 @keyframes ic-wiggle {
   30% {
@@ -7458,24 +7811,31 @@ svg[data-ic='history'] > path {
   flex-direction: column;
   gap: 3px;
 }
-.si-status.insecure { background: var(--bad-c); color: var(--on-bad-c); }
+.si-status.insecure { background: var(--err-bg); color: var(--err); }
 .si-security { padding: 0; font-size: 13.5px; }
 .si-note { margin: 0; font-size: 12.5px; line-height: 1.4; color: var(--on-sv); }
-.si-status.insecure .si-note { color: inherit; opacity: 0.9; }
+.si-status.insecure .si-note { color: var(--on-surface); opacity: 0.85; }
 .si-acts { display: flex; flex-direction: column; gap: 2px; }
 .site-info .mi { height: auto; min-height: 44px; padding: 8px 12px; }
 .si-sep { height: 1px; background: var(--glass-line); margin: 8px 12px; }
 .si-empty { margin: 0; padding: 4px 12px 8px; font-size: 13px; line-height: 1.45; color: var(--on-sv); }
 .site-info .sc-edit { padding: 2px 4px 4px; }
-.abar .a-lock.insecure,
-.abar .a-lock.insecure:not(:disabled):hover,
-.a-lock.insecure,
-.a-lock.insecure:not(:disabled):hover {
-  background: var(--bad-c);
-  color: var(--on-bad-c);
+.abar .a-lead.insecure,
+.a-lock.insecure {
+  background: var(--err-bg);
+  color: var(--err);
+  border-radius: 50%;
   opacity: 1;
 }
-.si-head.insecure { color: var(--on-bad-c); }
+.abar .a-lead.insecure:not(:disabled):hover,
+.a-lock.insecure:not(:disabled):hover {
+  background: var(--err-bg-hi);
+  color: var(--err);
+  border-radius: 34%;
+  transform: scale(1.08);
+  opacity: 1;
+}
+.si-head.insecure { color: var(--err); }
 
 .sc-ic { width: 20px; height: 20px; border-radius: 6px; object-fit: contain; flex: none; }
 /* Незавершённый файл ещё нельзя открыть, но прогресс и состояние паузы должны читаться полностью. */

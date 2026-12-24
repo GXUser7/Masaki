@@ -258,7 +258,7 @@ export function useHoverOverPage(): [React.RefObject<HTMLDivElement | null>, boo
 }
 
 /** Содержимое адресной строки: значок безопасности + адрес, запрос или подсказка. */
-export function AddressLabel({ tab, hideSecurity = false }: { tab: Tab; hideSecurity?: boolean }): React.JSX.Element {
+export function AddressLabel({ tab, hideSecurity = false, hideSearchIcon = false }: { tab: Tab; hideSecurity?: boolean; hideSearchIcon?: boolean }): React.JSX.Element {
   if (tab.kind === 'settings' || tab.kind === 'addons' || tab.kind === 'passwords' || tab.kind === 'downloads' || tab.kind === 'history') {
     return (
       <>
@@ -289,7 +289,7 @@ export function AddressLabel({ tab, hideSecurity = false }: { tab: Tab; hideSecu
   if (query) {
     return (
       <>
-        <Icon name={query.ai ? 'sparkle' : 'search'} />
+        {!hideSearchIcon && <Icon name={query.ai ? 'sparkle' : 'search'} />}
         <span className="addr-t">{query.q}</span>
       </>
     )

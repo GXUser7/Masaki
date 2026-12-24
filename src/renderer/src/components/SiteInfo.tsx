@@ -23,13 +23,15 @@ export function SiteInfoSheet(): React.JSX.Element | null {
     const place = (): void => {
       const box = panel.current
       if (!box) return
-      const button = document.querySelector(`.abar-${collapsed ? 'cap' : 'side'} .a-lock`)
+      const bar = document.querySelector(`.abar-${collapsed ? 'cap' : 'side'}`)
+      const button = bar?.querySelector('.a-lock')
       const anchor = button?.getBoundingClientRect() ?? open.anchor
-      const left = Math.max(12, Math.min(anchor.left, window.innerWidth - box.offsetWidth - 12))
-      // В доке лист открывается над кнопкой, в панели — под ней; bottom от общего .pop не наследуем.
+      const barRect = bar?.getBoundingClientRect() ?? anchor
+      const left = Math.max(12, Math.min(barRect.left, window.innerWidth - box.offsetWidth - 12))
+      // В доке лист открывается над капсулой, в панели — под всей адресной строкой (включая 2-й этаж).
       setPosition(collapsed
-        ? { left, bottom: window.innerHeight - anchor.top + 8, top: 'auto' }
-        : { left, top: anchor.bottom + 8, bottom: 'auto' })
+        ? { left, bottom: window.innerHeight - barRect.top + 8, top: 'auto' }
+        : { left, top: barRect.bottom + 6, bottom: 'auto' })
     }
     place()
     window.addEventListener('resize', place)
@@ -79,7 +81,7 @@ export function SiteInfoSheet(): React.JSX.Element | null {
       <div ref={panel} className="glass pop site-info" style={position} role="dialog" aria-label={`Сведения о сайте ${host}`}>
         <Grain />
         <div className={'pop-h si-head' + (https ? '' : ' insecure')}>
-          <Icon name={https ? 'lock' : 'warn'} />
+          <Icon name={https ? 'lock' : 'shieldAlert'} />
           <span className="si-host">{host}</span>
         </div>
         <div className={'si-status' + (https ? '' : ' insecure')}>
