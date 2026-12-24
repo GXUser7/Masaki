@@ -192,10 +192,23 @@ export async function paletteFromImage(src: string): Promise<PalettePair | null>
   return pairFromSeed(best, 'tonal')
 }
 
+/**
+ * Палитра для «Своего цвета» из 2D-пикера:
+ * — Белый (#FFFFFF), чёрный (#000000) и серые (chroma < 10) идут через SchemeMonochrome,
+ *   иначе SchemeTonalSpot принудительно красит ахроматические цвета в голубой (hue ~209°).
+ * — Цветные оттенки идут через SchemeFidelity, чтобы насыщенность и яркость из 2D-пикера
+ *   реально отражались в теме, а не сбрасывались к фиксированной хромой TonalSpot.
+ */
+export function customPairFromSeed(seed: string): PalettePair {
+  const safe = /^#[0-9a-f]{6}$/i.test(seed) ? seed : '#6750A4'
+  const hct = Hct.fromInt(argbFromHex(safe))
+  return pairFromSeed(safe, hct.chroma < 10 ? 'mono' : 'fidelity')
+}
+
 export function tokensFor(palette: string, dark: boolean, fromImage: PalettePair | null, customColor: string): Tokens {
   let pair: PalettePair
   if (palette === 'wallpaper') pair = fromImage ?? presets.mint
-  else if (palette === 'custom') pair = pairFromSeed(/^#[0-9a-f]{6}$/i.test(customColor) ? customColor : '#6750A4')
+  else if (palette === 'custom') pair = customPairFromSeed(customColor)
   else if (palette in presets) pair = presets[palette as keyof typeof presets]
   else if (palette in seedPresets) pair = pairFromSeed(seedPresets[palette].seed, seedPresets[palette].variant)
   else pair = presets.mint

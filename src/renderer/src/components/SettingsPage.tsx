@@ -17,7 +17,7 @@ import {
   type UpdateState,
   type WebHandler
 } from '../../../shared/types'
-import { handmadeIds, handmadeNames, pairFromSeed, seedPresets, swatchOf } from '../lib/theme'
+import { customPairFromSeed, handmadeIds, handmadeNames, seedPresets, swatchOf } from '../lib/theme'
 import { assignFavoriteFolder, deleteFavoriteFolder, folderNames, renameFavoriteFolder, ungroupFavoriteFolder } from '../lib/favoriteFolders'
 import { moveTiles, tileKeys } from '../lib/reorder'
 import { getSettingsProgress, patchSettingsProgress, pruneSettingsProgress, settingsDataCache } from '../lib/settingsCache'
@@ -1060,6 +1060,15 @@ function normalizeHex(raw: string): string | null {
   return null
 }
 
+function isLightHex(hex: string): boolean {
+  const norm = normalizeHex(hex)
+  if (!norm) return false
+  const r = parseInt(norm.slice(1, 3), 16)
+  const g = parseInt(norm.slice(3, 5), 16)
+  const b = parseInt(norm.slice(5, 7), 16)
+  return 0.299 * r + 0.587 * g + 0.114 * b > 168
+}
+
 function hexToHsv(hex: string, fallbackHue = 265): Hsv {
   const norm = normalizeHex(hex) ?? '#7E57C2'
   const r = parseInt(norm.slice(1, 3), 16) / 255
@@ -1201,7 +1210,7 @@ const CustomColor = memo(function CustomColor({
   const currentHex = hsvToHex(hsv.h, hsv.s, hsv.v)
   const hueHex = hsvToHex(hsv.h, 1, 1)
   const previewTokens = useMemo(() => {
-    const pair = pairFromSeed(currentHex)
+    const pair = customPairFromSeed(currentHex)
     return dark ? pair.dark : pair.light
   }, [currentHex, dark])
 
@@ -1533,9 +1542,9 @@ const AppearanceSection = memo(function AppearanceSection(): React.JSX.Element {
           <button
             role="radio"
             aria-checked={palette === 'custom'}
-            className={'swatch own' + (palette === 'custom' ? ' on' : '')}
+            className={'swatch own' + (palette === 'custom' ? ' on' : '') + (isLightHex(customColor) ? ' light-ink' : '')}
             title="Свой цвет"
-            style={{ background: customColor }}
+            style={{ background: customColor, color: isLightHex(customColor) ? '#1d1b20' : '#ffffff' }}
             onClick={() => set({ palette: 'custom' })}
           >
             <Icon name="add" />

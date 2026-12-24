@@ -3278,6 +3278,12 @@ input {
   fill: #ffffff;
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
 }
+.swatch.own svg {
+  fill: currentColor;
+}
+.swatch.own.light-ink svg {
+  filter: none;
+}
 /* 2D-пикер «Свой цвет» в эстетике M3 Expressive. */
 .own-picker {
   display: flex;
@@ -4286,14 +4292,17 @@ input {
 .glass {
   backdrop-filter: blur(var(--blur)) saturate(140%);
 }
-.dark .side {
+.dark .side,
+.dark .card.glass:not(.photo) {
   background: color-mix(in srgb, var(--wall) 50%, transparent);
 }
-.light .side {
+.light .side,
+.light .card.glass:not(.photo) {
   background: color-mix(in srgb, var(--wall) 44%, transparent);
 }
-/* Обои уже размыты: панель их не размывает второй раз, иначе под ней фон был бы другим. */
-.app.wallbg .side {
+/* Обои уже размыты: панель и встроенные страницы не размывают их второй раз, иначе фон под ними отличается. */
+.app.wallbg .side,
+.app.wallbg .card.glass:not(.photo) {
   backdrop-filter: none;
 }
 .lay {

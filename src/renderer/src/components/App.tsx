@@ -448,7 +448,7 @@ export function App(): React.JSX.Element {
             }
             style={cardStyle}
           >
-            {cardMatch && <Grain />}
+            {(cardMatch || (active.kind !== 'web' && !photo)) && <Grain />}
             {webTabs.map((t) => (
               <WebView key={t.id} tab={t} active={t.id === active.id} pane={pane(t.id)} ratio={sp?.ratio ?? 0.5} />
             ))}
