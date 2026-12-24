@@ -10,15 +10,15 @@ import { Icon } from './Icon'
 
 const internalIcon = { settings: 'settings', addons: 'extension', passwords: 'key', downloads: 'download', history: 'history' } as const
 
-let grainTilePromise: Promise<string> | null = null
+let grainTileReady = false
 
 /**
- * Один раз за сессию рендерит ровно тот же SVG feTurbulence (fractalNoise, 0.85, 2 octaves, stitch)
- * в компактный 128×128 PNG-тайл (~16 КБ VRAM вместо тяжёлых полноэкранных SVG-фильтров на каждом .glass).
- * Сохраняет ту же мягкую альфу и спектр шума 1-в-1, без «крупной ряби».
+ * Один раз за сессию запекает оригинальный SVG feTurbulence в 128×128 blob-PNG (~16 КБ VRAM)
+ * и подключает через отдельный <style> на .grain (без наследования тяжёлой data-URL переменной по всему :root).
  */
 function ensureGrainTile(): void {
-  if (grainTilePromise) return
+  if (grainTileReady) return
+  grainTileReady = true
   const size = 128
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}">` +
@@ -28,26 +28,33 @@ function ensureGrainTile(): void {
     `</filter>` +
     `<rect width="${size}" height="${size}" filter="url(#g)"/>` +
     `</svg>`
-  grainTilePromise = new Promise<string>((resolve) => {
-    const img = new Image()
-    img.onload = () => {
-      try {
-        const c = document.createElement('canvas')
-        c.width = size
-        c.height = size
-        const ctx = c.getContext('2d')
-        if (!ctx) return resolve('')
-        ctx.drawImage(img, 0, 0)
-        const url = c.toDataURL('image/png')
-        document.documentElement.style.setProperty('--grain-tile', `url("${url}")`)
-        resolve(url)
-      } catch {
-        resolve('')
-      }
+  const applyUrl = (url: string): void => {
+    let tag = document.getElementById('masaki-grain-style') as HTMLStyleElement | null
+    if (!tag) {
+      tag = document.createElement('style')
+      tag.id = 'masaki-grain-style'
+      document.head.appendChild(tag)
     }
-    img.onerror = () => resolve('')
-    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
-  })
+    tag.textContent = `.grain{background-image:url("${url}")}`
+  }
+  const img = new Image()
+  img.onload = () => {
+    try {
+      const c = document.createElement('canvas')
+      c.width = size
+      c.height = size
+      const ctx = c.getContext('2d')
+      if (!ctx) return
+      ctx.drawImage(img, 0, 0)
+      c.toBlob((blob) => {
+        if (blob) applyUrl(URL.createObjectURL(blob))
+        else applyUrl(c.toDataURL('image/png'))
+      }, 'image/png')
+    } catch {
+      // без зерна — чистое стекло
+    }
+  }
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
 }
 
 export function Grain(): React.JSX.Element {

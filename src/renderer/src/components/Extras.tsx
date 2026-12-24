@@ -17,33 +17,43 @@ export function TopDragHandle(): React.JSX.Element | null {
   const paletteOpen = useStore((s) => s.palette.open)
   const printOpen = useStore((s) => !!s.printTarget)
   const [open, setOpen] = useState(false)
-  const wrapRef = useRef<HTMLDivElement>(null)
   const barRef = useRef<HTMLDivElement>(null)
-  const intentTimer = useRef<number | undefined>(undefined)
-  const realCursor = useRef(false)
+  const useOsCursor = useRef(false)
 
   useEffect(() => {
-    if (htmlFullscreen || paletteOpen || printOpen) {
-      window.clearTimeout(intentTimer.current)
-      setOpen(false)
-    }
+    if (htmlFullscreen || paletteOpen || printOpen) setOpen(false)
   }, [htmlFullscreen, paletteOpen, printOpen])
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      useOsCursor.current = false
+      return
+    }
     let alive = true
     const onBlur = (): void => setOpen(false)
     window.addEventListener('blur', onBlur)
+    // Сверяем реальный курсор уже после коммита barRef; запас -20px сверху нужен для DWM-отступа развёрнутого окна Windows.
+    void window.masaki
+      .cursor()
+      .then((p) => {
+        const el = barRef.current
+        if (!alive || !el) return
+        const r = el.getBoundingClientRect()
+        useOsCursor.current = p.x >= r.left - 24 && p.x <= r.right + 24 && p.y >= -20 && p.y <= r.bottom + 24
+      })
+      .catch(() => {
+        useOsCursor.current = false
+      })
     const timer = window.setInterval(async () => {
-      if (!realCursor.current) return
-      const el = barRef.current ?? wrapRef.current
+      if (!useOsCursor.current) return
+      const el = barRef.current
       if (!el) return
-      const { x, y } = await window.masaki.cursor()
-      if (!alive) return
+      const p = await window.masaki.cursor().catch(() => null)
+      if (!alive || !p) return
       const r = el.getBoundingClientRect()
-      const inside = x >= r.left - 8 && x <= r.right + 8 && y >= -4 && y <= r.bottom + 8
+      const inside = p.x >= r.left - 14 && p.x <= r.right + 14 && p.y >= -20 && p.y <= r.bottom + 12
       if (!inside) setOpen(false)
-    }, 90)
+    }, 100)
     return () => {
       alive = false
       window.removeEventListener('blur', onBlur)
@@ -51,42 +61,31 @@ export function TopDragHandle(): React.JSX.Element | null {
     }
   }, [open])
 
-  useEffect(() => () => window.clearTimeout(intentTimer.current), [])
-
   if (htmlFullscreen) return null
 
-  const onEnter = (): void => {
+  const triggerOpen = (): void => {
     if (paletteOpen || printOpen || open) return
-    window.clearTimeout(intentTimer.current)
-    intentTimer.current = window.setTimeout(async () => {
-      const wrap = wrapRef.current
-      if (!wrap) return
-      const r = wrap.getBoundingClientRect()
-      const p = await window.masaki.cursor().catch(() => null)
-      const nearOs = !!p && p.x >= r.left - 12 && p.x <= r.right + 12 && p.y >= -4 && p.y <= r.bottom + 14
-      realCursor.current = nearOs
-      setOpen(true)
-    }, 45)
-  }
-
-  const onHitLeave = (): void => {
-    window.clearTimeout(intentTimer.current)
+    setOpen(true)
   }
 
   return (
-    <div ref={wrapRef} className={'top-drag' + (open ? ' open' : '')} aria-hidden="true">
-      {!open && <div className="top-drag-hit" onPointerEnter={onEnter} onPointerLeave={onHitLeave} />}
-      <div
-        ref={barRef}
-        className="top-drag-bar"
-        title="Потяните, чтобы переместить окно · двойной клик — развернуть"
-        onPointerLeave={() => {
-          if (!realCursor.current) setOpen(false)
-        }}
-      >
-        <Grain />
-        <span className="top-drag-pill" />
-      </div>
+    <div className={'top-drag' + (open ? ' open' : '')} aria-hidden="true">
+      {!open ? (
+        <div className="top-drag-hit" onPointerEnter={triggerOpen} onPointerMove={triggerOpen} />
+      ) : (
+        <div
+          ref={barRef}
+          className="top-drag-bar"
+          title="Потяните, чтобы переместить окно · двойной клик — развернуть"
+          onPointerLeave={() => {
+            if (!useOsCursor.current) setOpen(false)
+          }}
+        >
+          <div className="top-drag-vis">
+            <span className="top-drag-pill" />
+          </div>
+        </div>
+      )}
     </div>
   )
 }

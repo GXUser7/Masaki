@@ -398,7 +398,6 @@ export function App(): React.JSX.Element {
     window.masaki.incognito ? 'incognito' : '',
     htmlFullscreen ? 'htmlfs' : '',
     cleanView ? 'clean-view' : '',
-    active.loading ? 'tab-loading' : '',
     powerMode === 'tray' ? 'in-tray' : '',
     powerMode !== 'active' ? 'win-hidden' : ''
   ].join(' ')
@@ -437,7 +436,6 @@ export function App(): React.JSX.Element {
           </div>
         )}
         <div className="stage">
-          {!appMode && <TopDragHandle />}
           <main
             className={
               'card' +
@@ -476,6 +474,7 @@ export function App(): React.JSX.Element {
           {!appMode && <Dock />}
         </div>
       </div>
+      {!appMode && <TopDragHandle />}
       {!appMode && paletteOpen && <Palette />}
       {!appMode && <Glance />}
       {!appMode && <SiteInfoSheet />}

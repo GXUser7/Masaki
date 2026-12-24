@@ -368,13 +368,6 @@ if (testPlainStorage) app.commandLine.appendSwitch('password-store', 'basic')
 // окна нет: запрос доходит до списка аккаунтов и тут же падает с NetworkError, Google считает это отменой,
 // и кнопка «ничего не делает». Без FedCM Google ведёт вход всплывающим окном, как в Firefox и Safari.
 app.commandLine.appendSwitch('disable-features', 'FedCm')
-// Оптимизация RAM/VRAM и фонового потребления: ограничиваем индекс HTTP-кэша и агрессивно замедляем
-// таймеры/скрытые кросс-доменные iframe в фоновых вкладках (аудио и звонки Chromium не трогает).
-app.commandLine.appendSwitch('disk-cache-size', String(128 * 1024 * 1024))
-app.commandLine.appendSwitch(
-  'enable-features',
-  'QuickIntensiveWakeUpThrottlingAfterLoading,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes'
-)
 // Автотесты играют ролики и шум (мини-плеер, YouCloud) — в колонки пользователя звук не идёт.
 // Послушать при отладке: MASAKI_TEST_SOUND=1.
 const testAudioMuted = testFakeMedia && process.env.MASAKI_TEST_SOUND !== '1'
