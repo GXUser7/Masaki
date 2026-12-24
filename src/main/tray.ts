@@ -65,25 +65,32 @@ export function emitPowerMode(mode: PowerMode): void {
 
 export function getMemorySummary(): MemorySummary {
   const metrics = app.getAppMetrics()
+  const w = hooks?.win()
+  const uiPid = w && !w.isDestroyed() ? w.webContents.getOSProcessId() : -1
   let totalKb = 0
   let privateKb = 0
   let browserKb = 0
   let gpuKb = 0
+  let uiKb = 0
   let tabsKb = 0
   for (const m of metrics) {
     const ws = m.memory?.workingSetSize ?? 0
     const priv = m.memory?.privateBytes ?? ws
     totalKb += ws
     privateKb += priv
-    if (m.type === 'Browser') browserKb += ws
-    else if (m.type === 'GPU') gpuKb += ws
-    else if (m.type === 'Tab') tabsKb += ws
+    if (m.type === 'Browser') browserKb += priv
+    else if (m.type === 'GPU') gpuKb += priv
+    else if (m.type === 'Tab') {
+      if (m.pid === uiPid) uiKb += priv
+      else tabsKb += priv
+    }
   }
   return {
     totalMb: Math.round(totalKb / 1024),
     privateMb: Math.round(privateKb / 1024),
     browserMb: Math.round(browserKb / 1024),
     gpuMb: Math.round(gpuKb / 1024),
+    uiMb: Math.round(uiKb / 1024),
     tabsMb: Math.round(tabsKb / 1024),
     processes: metrics.length,
     liveWebviews: liveWebviewCount()
@@ -104,21 +111,28 @@ async function clearChromiumCaches(): Promise<void> {
   }
 }
 
-export async function purgeMemoryNow(includeActive = false): Promise<{ beforeMb: number; afterMb: number }> {
-  const beforeMb = getMemorySummary().totalMb
+export async function purgeMemoryNow(
+  includeActive = false
+): Promise<{ beforeMb: number; afterMb: number; unloaded: number; liveAfter: number }> {
+  const before = getMemorySummary()
   const w = hooks?.win()
   if (w && !w.isDestroyed()) {
     hooks?.send({ type: 'sleep-tabs', includeActive })
     const waitMs = process.env.MASAKI_TRAY_SLEEP_MS
       ? Math.min(450, Math.max(150, Number(process.env.MASAKI_TRAY_SLEEP_MS) || 300))
-      : 700
+      : 900
     await new Promise((r) => setTimeout(r, waitMs))
   }
   await clearChromiumCaches()
-  await new Promise((r) => setTimeout(r, 180))
-  const afterMb = getMemorySummary().totalMb
+  await new Promise((r) => setTimeout(r, 200))
+  const after = getMemorySummary()
   refreshTrayUi()
-  return { beforeMb, afterMb }
+  return {
+    beforeMb: before.privateMb,
+    afterMb: after.privateMb,
+    unloaded: Math.max(0, before.liveWebviews - after.liveWebviews),
+    liveAfter: after.liveWebviews
+  }
 }
 
 function buildTrayMenu(): Menu {
@@ -167,7 +181,7 @@ function refreshTrayUi(): void {
     tray.setToolTip('Masaki')
   } else {
     const m = getMemorySummary()
-    tray.setToolTip(hibernated ? `Masaki — глубокий сон · ${m.totalMb} МБ` : `Masaki — в трее · ${m.totalMb} МБ`)
+    tray.setToolTip(hibernated ? `Masaki — глубокий сон · ${m.privateMb} МБ` : `Masaki — в трее · ${m.privateMb} МБ`)
   }
 }
 

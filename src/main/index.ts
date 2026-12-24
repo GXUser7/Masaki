@@ -2047,7 +2047,7 @@ function registerIpc(): void {
     send({ type: 'open-url', url: u.version ? `${updater.RELEASES}/tag/v${u.version}` : updater.RELEASES })
   })
   ipcMain.handle('memory:stats', (e) => (trustedUi(e.sender) ? getMemorySummary() : null))
-  ipcMain.handle('memory:purge', (e) => (trustedUi(e.sender) ? purgeMemoryNow(false) : { beforeMb: 0, afterMb: 0 }))
+  ipcMain.handle('memory:purge', (e) => (trustedUi(e.sender) ? purgeMemoryNow(false) : { beforeMb: 0, afterMb: 0, unloaded: 0, liveAfter: 0 }))
   ipcMain.on('tray:hide', (e) => {
     if (trustedUi(e.sender) && !profiles.isIncognito()) hideToTray()
   })

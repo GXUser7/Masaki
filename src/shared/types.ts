@@ -13,6 +13,7 @@ export interface MemorySummary {
   privateMb: number
   browserMb: number
   gpuMb: number
+  uiMb: number
   tabsMb: number
   processes: number
   liveWebviews: number
@@ -929,7 +930,7 @@ export interface MasakiApi {
   /** Оптимизация RAM/VRAM и режим системного трея. */
   memory: {
     stats(): Promise<MemorySummary>
-    purge(): Promise<{ beforeMb: number; afterMb: number }>
+    purge(): Promise<{ beforeMb: number; afterMb: number; unloaded: number; liveAfter: number }>
     clearUiCache(): void
   }
   tray: {

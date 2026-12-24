@@ -114,26 +114,30 @@ export function initTabMemory(window: () => BrowserWindow | null): void {
             el instanceof HTMLInputElement && /^(checkbox|radio)$/.test(el.type) ? el.checked !== initial.checked :
             el.value !== initial.value
         }
+        const visible = el => {
+          if (el instanceof HTMLInputElement && /^(hidden|button|submit|reset|image)$/.test(el.type)) return false
+          const r = el.getBoundingClientRect()
+          return r.width > 0 || r.height > 0
+        }
         return {
-          blocked: !!document.pictureInPictureElement || [...document.querySelectorAll('input, textarea, select')].some(changed),
+          blocked: !!document.pictureInPictureElement || [...document.querySelectorAll('input:not([type="hidden"]), textarea, select')].some(el => visible(el) && changed(el)),
           scroll: [scrollX, scrollY]
         }
       })()`) as Promise<{ blocked: boolean; scroll: [number, number] }>,
         new Promise<null>((resolve) => setTimeout(() => resolve(null), FRAME_TIMEOUT))
       ]).catch(() => null)
     try {
-      // Проверяем все фреймы: заполненная форма внутри iframe тоже должна остаться в памяти.
-      // defaultSelected/defaultValue не учитывают выбор первого option и начальные значения range/color.
-      // Сбрасываем только отсоединённую копию: Chromium сам вычислит исходное состояние поля.
-      const states = await Promise.all(contents.mainFrame.framesInSubtree.map(ask))
-      if (states.some((s) => s === null || s.blocked)) return null
-      const ok = states as { blocked: boolean; scroll: [number, number] }[]
+      // Проверяем все доступные фреймы: заполненная форма внутри iframe тоже должна остаться в памяти.
+      // Скрытые/песочные сторонние iframe (OAuth, аналитика, реклама) при отказе executeJavaScript не должны
+      // навсегда блокировать выгрузку всей вкладки — обязателен только главный фрейм.
+      const [main, ...subs] = await Promise.all(contents.mainFrame.framesInSubtree.map(ask))
+      if (!main || main.blocked || subs.some((s) => s?.blocked)) return null
       if (contents.isDestroyed() || contents.getURL() !== url || contents.isLoading() ||
-          contents.isCurrentlyAudible() || tabHasDownload(contents.id) || isProtected(contents) || ok.some((s) => s.blocked)) return null
+          contents.isCurrentlyAudible() || tabHasDownload(contents.id) || isProtected(contents)) return null
       const entries = contents.navigationHistory.getAllEntries()
       if (!entries.length || entries.some((entry) => !/^https?:\/\//i.test(entry.url))) return null
       const key = randomUUID()
-      saved.set(key, { entries, index: contents.navigationHistory.getActiveIndex(), scroll: ok[0].scroll })
+      saved.set(key, { entries, index: contents.navigationHistory.getActiveIndex(), scroll: main.scroll })
       return key
     } catch {
       // Смена документа или недоступный фрейм: пропускаем вкладку до следующей проверки.

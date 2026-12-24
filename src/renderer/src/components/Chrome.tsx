@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   closeFind,
@@ -1071,7 +1071,7 @@ interface DockDrag {
  * и «ещё N» со списком всех вкладок. Колесо над островом сдвигает видимое окно.
  * Значок можно взять и утащить: вверх из дока — вкладка закроется, вдоль острова — переставится.
  */
-function DockTabs({ tiny, hot }: { tiny: boolean; hot: boolean }): React.JSX.Element {
+function DockTabs({ tiny, morph, hot }: { tiny: boolean; morph: boolean; hot: boolean }): React.JSX.Element {
   const tabs = useStore((s) => s.tabs)
   const activeId = useStore((s) => s.activeId)
   const groups = useStore((s) => s.groups)
@@ -1084,31 +1084,79 @@ function DockTabs({ tiny, hot }: { tiny: boolean; hot: boolean }): React.JSX.Ele
   const hover = useRef<number | undefined>(undefined)
   const wheel = useRef(0)
   const [room, setRoom] = useState(0)
+  const [fullRoom, setFullRoom] = useState(0)
   const [start, setStart] = useState(0)
   const [drag, setDrag] = useState<DockDrag | null>(null)
   const swallowClick = useRef(false)
   const cancelDragRef = useRef<(() => void) | null>(null)
+  const tinyRef = useRef(tiny)
+  const morphRef = useRef(morph)
+  tinyRef.current = tiny
+  morphRef.current = morph
+  // Ширина прочих элементов капсулы без адресной строки (уточняется по первому раскрытому кадру).
+  const capOverheadRef = useRef(window.masaki.incognito ? 306 : 266)
+  const lastCapzWRef = useRef(0)
 
   useEffect(() => () => cancelDragRef.current?.(), [])
   useEffect(() => {
     if (!sidebarCollapsed || tiny) cancelDragRef.current?.()
   }, [sidebarCollapsed, tiny])
 
+  // Во время перетекания капсула меняет ширину, и .dk-left (1fr) едет вместе с ней.
+  // Если пересчитывать --dk-tw и titled по этим промежуточным кадрам, 2–3 вкладки сначала
+  // выстреливают слишком широко, а потом отскакивают назад (или вообще теряют подписи в полёте).
+  // Держим стабильную ширину раскрытой колонки (fullRoom) и не дёргаем раскладку во время morph.
+  const measureRooms = useCallback((): void => {
+    const el = box.current
+    if (!el) return
+    const capz = el.parentElement
+    const w = el.clientWidth
+    const capzW = capz?.clientWidth ?? 0
+    if (!tinyRef.current) {
+      setRoom(w)
+      setFullRoom(w)
+      lastCapzWRef.current = capzW
+      const cap = capz?.querySelector<HTMLElement>('.capsule')
+      const abar = cap?.querySelector<HTMLElement>('.abar')
+      if (cap && abar && cap.offsetWidth > abar.offsetWidth) {
+        capOverheadRef.current = cap.offsetWidth - abar.offsetWidth
+      }
+      return
+    }
+    setRoom(w)
+    if (capzW > 0 && capzW !== lastCapzWRef.current) {
+      lastCapzWRef.current = capzW
+      const abarW = Math.min(420, Math.max(230, window.innerWidth * 0.26))
+      const capzInner = capzW - 28 - 16
+      const est = Math.max(162, Math.floor((capzInner - (abarW + capOverheadRef.current)) / 2))
+      setFullRoom(est)
+    }
+  }, [])
+
   useLayoutEffect(() => {
     const el = box.current
     if (!el) return
-    const ro = new ResizeObserver(() => setRoom(el.clientWidth))
+    const ro = new ResizeObserver(() => {
+      if (morphRef.current) return
+      measureRooms()
+    })
     ro.observe(el)
-    setRoom(el.clientWidth)
+    if (!morphRef.current) measureRooms()
     return () => ro.disconnect()
-  }, [])
+  }, [measureRooms])
+
+  useLayoutEffect(() => {
+    if (!morph) measureRooms()
+  }, [tiny, morph, measureRooms])
 
   const n = tabs.length
-  const titledW = Math.floor((room - DK_PAD - DK_ADD) / Math.max(1, n)) - 4
-  const titled = !tiny && titledW >= DK_TITLED_MIN
+  const expandedRoom = fullRoom || room
+  const titledW = Math.floor((expandedRoom - DK_PAD - DK_ADD) / Math.max(1, n)) - 4
+  const canTitle = titledW >= DK_TITLED_MIN
+  const layoutRoom = tiny ? room : expandedRoom
   const step = tiny ? DK_TINY_STEP : DK_STEP
-  const free = room - DK_PAD - (tiny ? 0 : DK_ADD)
-  const all = titled || Math.floor(free / step) >= n
+  const free = layoutRoom - DK_PAD - (tiny ? 0 : DK_ADD)
+  const all = canTitle || Math.floor(free / step) >= n
   const fit = all ? n : Math.max(1, Math.floor((free - DK_MORE) / step))
   const from = Math.min(Math.max(0, start), Math.max(0, n - fit))
   const ai = tabs.findIndex((t) => t.id === activeId)
@@ -1276,10 +1324,10 @@ function DockTabs({ tiny, hot }: { tiny: boolean; hot: boolean }): React.JSX.Ele
     <div className="dk-left" ref={box}>
       <div
         ref={island}
-        className={'glass dk-tabs' + (titled ? ' titled' : '') + (dragging && !dragging.out ? ' dropping' : '')}
+        className={'glass dk-tabs' + (canTitle ? ' titled' : '') + (dragging && !dragging.out ? ' dropping' : '')}
         style={
           {
-            ...(titled ? { '--dk-tw': Math.min(220, titledW) + 'px' } : {}),
+            ...(canTitle ? { '--dk-tw': Math.min(220, titledW) + 'px' } : {}),
             ...(drag ? { '--dk-gap': drag.w + 'px' } : {})
           } as React.CSSProperties
         }
@@ -1350,9 +1398,9 @@ function DockTabs({ tiny, hot }: { tiny: boolean; hot: boolean }): React.JSX.Ele
               >
                 <TabFav tab={tab} />
                 {dialogs.some((d) => tabIdOfWebContents(d.wcId) === tab.id) && <i className="dlg-dot" title="Страница ждёт ответа в окне" />}
-                {titled && <span className="dk-tt">{name}</span>}
+                {canTitle && <span className="dk-tt">{name}</span>}
               </button>
-              {titled && (
+              {canTitle && (
                 <button className="dk-x" aria-label={`Закрыть вкладку «${name}»`} onClick={() => s().closeTab(tab.id)}>
                   <Icon name="close" />
                 </button>
@@ -1465,7 +1513,7 @@ export function Dock(): React.JSX.Element {
       onPointerLeave={calm}
     >
       <SearchDropHint active={drop.active} />
-      <DockTabs tiny={tiny} hot={hot} />
+      <DockTabs tiny={tiny} morph={morph} hot={hot} />
       <div className="glass capsule">
         <Grain />
         <button className="ib cap-side" aria-label="Показать панель" title="Показать панель · Ctrl+B" onClick={() => s().toggleSidebar()}>

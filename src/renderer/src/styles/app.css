@@ -4326,8 +4326,28 @@ input {
   flex-wrap: wrap;
 }
 .abar-cap {
-  height: 48px;
+  min-height: 42px;
+  height: 42px;
+  padding: 3px;
+  border-radius: 21px;
   flex-wrap: nowrap;
+}
+.abar-cap .abar-nav .ib,
+.abar-cap .ad-wrap,
+.abar-cap .addr,
+.abar-cap .a-split .sp-btn,
+.abar-cap .a-ext {
+  height: 36px;
+}
+.abar-cap.can-back .an-b,
+.abar-cap.can-fwd .an-f,
+.abar-cap .a-ext,
+.abar-cap.nonweb .a-split .sp-more,
+.abar-cap.menu-open:not(.two-floor) .a-split .sp-more {
+  width: 36px;
+}
+.abar-cap .a-split .sp-main {
+  width: 34px;
 }
 .abar:hover {
   border-radius: 18px;
@@ -5323,7 +5343,7 @@ svg[data-stroke='1'] {
   z-index: 6;
   display: grid;
   grid-template-columns: minmax(162px, 1fr) auto minmax(0, 1fr);
-  grid-template-rows: 58px;
+  grid-template-rows: 52px;
   align-items: center;
   column-gap: 8px;
   padding: 0 14px 2px;
@@ -5500,7 +5520,7 @@ svg[data-stroke='1'] {
 }
 /* Страница заканчивается над доком и не перекрывается им. */
 .collapsed .card {
-  bottom: 66px;
+  bottom: 60px;
 }
 .dk-left,
 .dk-right {
@@ -5515,9 +5535,9 @@ svg[data-stroke='1'] {
 /* Пустые места капсулы — ручка окна: тянуть — двигать, двойной щелчок — развернуть. */
 .capsule {
   -webkit-app-region: drag;
-  height: 58px;
+  height: 52px;
   max-width: 100%;
-  border-radius: 29px;
+  border-radius: 26px;
   padding: 4px;
   display: flex;
   align-items: center;
@@ -5534,17 +5554,17 @@ svg[data-stroke='1'] {
   background: var(--glass-hi);
 }
 .capsule > .ib {
-  width: 46px;
-  height: 46px;
-  border-radius: 23px;
+  width: 40px;
+  height: 40px;
+  border-radius: 20px;
 }
 .cap-div {
-  height: 24px;
+  height: 22px;
 }
 .cap-w .ib.wb {
-  width: 42px;
-  height: 42px;
-  border-radius: 21px;
+  width: 38px;
+  height: 38px;
+  border-radius: 19px;
 }
 /* В капсуле адрес и так со значком сайта — иконку замка не дублируем. */
 .abar-cap .addr > svg {
@@ -5566,7 +5586,9 @@ svg[data-stroke='1'] {
   transition:
     height 0.45s var(--spring),
     padding 0.45s var(--spring),
-    border-radius 0.45s var(--spring);
+    gap 0.45s var(--spring),
+    border-radius 0.45s var(--spring),
+    box-shadow 0.25s;
 }
 .dk-t {
   position: relative;
@@ -5638,12 +5660,16 @@ svg[data-stroke='1'] {
 /* Просторно (широкое окно, мало вкладок) — вкладки с названиями. */
 .dk-tabs.titled .dk-t {
   width: var(--dk-tw);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 .dk-tabs.titled .dk-main {
   justify-content: flex-start;
   padding: 0 30px 0 7px;
 }
 .dk-tt {
+  flex: 1 1 0px;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
@@ -5787,19 +5813,19 @@ svg[data-stroke='1'] {
 
 /* Листают вниз — док худеет целиком: значки, домен, обложка с кольцом. Страница выше; наведи — вернётся. */
 .collapsed.cap-small .card {
-  bottom: 42px;
+  bottom: 40px;
 }
 .capz.small {
-  grid-template-rows: 34px;
+  grid-template-rows: 32px;
   /* Вся полоса под страницей раскрывает док наведением (Dock в Chrome.tsx), а не только пилюли.
      Окно за полосой перетаскивать нельзя, пока док маленький, — тянуть можно за капсулу и края. */
   pointer-events: auto;
   -webkit-app-region: no-drag;
 }
 .capz.small .capsule {
-  height: 34px;
+  height: 32px;
   padding: 2px;
-  border-radius: 17px;
+  border-radius: 16px;
 }
 .capz.small .abar-nav,
 .capz.small .a-star,
@@ -5809,15 +5835,15 @@ svg[data-stroke='1'] {
 }
 .capz.small .abar {
   width: 240px;
-  min-height: 30px;
-  height: 30px;
+  min-height: 26px;
+  height: 26px;
   padding: 0 8px;
   justify-content: center;
   background: transparent;
 }
 .capz.small .abar .ad-wrap {
   flex: 0 1 auto;
-  height: 30px;
+  height: 26px;
   padding: 0;
   gap: 6px;
 }
@@ -5842,7 +5868,7 @@ svg[data-stroke='1'] {
 }
 .capz.small .abar .addr {
   flex: 0 1 auto;
-  height: 30px;
+  height: 26px;
   padding: 0 4px 0 0;
   gap: 6px;
   font-size: 12.5px;
@@ -5860,15 +5886,33 @@ svg[data-stroke='1'] {
 }
 .capz.small .dk-tabs {
   height: 32px;
-  padding: 0 6px 0 5px;
+  padding: 0 5px;
   gap: 6px;
   border-radius: 16px;
 }
+.capz.small .dk-tabs.titled .dk-t,
 .capz.small .dk-t {
+  flex: none;
   width: 22px;
   height: 22px;
   border-radius: 11px;
   background: transparent;
+}
+.capz.small .dk-tabs.titled .dk-main {
+  padding: 0;
+  gap: 0;
+}
+.capz.small .dk-tt {
+  opacity: 0;
+  pointer-events: none;
+}
+.capz.small .dk-t .dk-x {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.capz.small .dk-t .dlg-dot {
+  display: none;
 }
 .capz.small .dk-t .fav {
   width: 22px;
@@ -5877,7 +5921,10 @@ svg[data-stroke='1'] {
 .capz.small .dk-t.on {
   box-shadow: 0 0 0 2px var(--primary);
 }
-.capz.small .dk-t.on::after,
+.capz.small .dk-t.on::after {
+  opacity: 0;
+  transform: scaleX(0);
+}
 .capz.small .dk-g {
   display: none;
 }
@@ -5958,13 +6005,51 @@ svg[data-stroke='1'] {
     color 0.2s,
     opacity 0.2s;
 }
+.capz.morph .dk-tabs {
+  overflow: hidden;
+}
 .capz.morph .dk-t {
   transition:
     width 0.45s var(--spring),
     height 0.45s var(--spring),
+    margin 0.4s var(--spring),
     box-shadow 0.3s,
     background-color 0.2s,
-    border-radius 0.45s var(--spring);
+    border-radius 0.45s var(--spring),
+    opacity 0.2s;
+}
+.capz.morph .dk-tabs.titled .dk-main {
+  transition:
+    padding 0.45s var(--spring),
+    gap 0.45s var(--spring);
+}
+.capz.morph:not(.small) .dk-tt {
+  transition: opacity 0.2s ease 0.12s;
+}
+.capz.morph.small .dk-tt {
+  transition: opacity 0.1s ease;
+}
+.capz.morph:not(.small) .dk-t .dk-x {
+  transition:
+    opacity 0.16s ease 0.22s,
+    visibility 0s 0.22s,
+    background-color 0.15s;
+}
+.capz.morph.small .dk-t .dk-x {
+  transition:
+    opacity 0.08s ease,
+    visibility 0s 0.08s,
+    background-color 0.15s;
+}
+.capz.morph:not(.small) .dk-t.on::after {
+  transition:
+    opacity 0.18s ease 0.14s,
+    transform 0.35s var(--spring) 0.12s;
+}
+.capz.morph.small .dk-t.on::after {
+  transition:
+    opacity 0.1s ease,
+    transform 0.15s ease;
 }
 .capz.morph .dk-t .fav,
 .capz.morph .mplayer.dock .mp-art {
@@ -6005,6 +6090,11 @@ svg[data-stroke='1'] {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+}
+/* В сжатом острове вкладок gap = 6px, а «+» — последний элемент: гасим именно 6px зазора, чтобы поля слева и справа совпадали. */
+.capz.small .dk-add {
+  margin-left: -6px;
+  margin-right: 0;
 }
 .capz.morph.small .capsule > .ib,
 .capz.morph.small .cap-div,
@@ -7610,9 +7700,6 @@ svg[data-stroke='1'] {
 }
 .dk-t.gap-after {
   margin-right: var(--dk-gap);
-}
-.dk-tabs {
-  transition: box-shadow 0.25s;
 }
 .dk-tabs.dropping {
   box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--primary) 45%, transparent);

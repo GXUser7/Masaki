@@ -78,7 +78,10 @@ export async function sleepInactiveTabs(
     .filter((x): x is { tab: Tab; el: Electron.WebviewTag } => x.el !== null)
 
   if (!candidates.length) {
-    if (force) window.masaki.memory.clearUiCache()
+    if (force) {
+      useStore.setState({ thumbs: {} })
+      window.masaki.memory.clearUiCache()
+    }
     return 0
   }
 
@@ -128,6 +131,7 @@ export async function sleepInactiveTabs(
   }
 
   if (patches.size > 0 || force) {
+    if (force) useStore.setState({ thumbs: {} })
     window.masaki.memory.clearUiCache()
   }
   return patches.size

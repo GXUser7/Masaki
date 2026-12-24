@@ -1653,7 +1653,11 @@ const TabsSection = memo(function TabsSection({
     try {
       const res = await window.masaki.memory.purge()
       const saved = Math.max(0, res.beforeMb - res.afterMb)
-      setPurgeNote(saved >= 8 ? `Освобождено ${saved} МБ` : 'Фоновая память очищена')
+      if (res.unloaded > 0 && saved >= 8) setPurgeNote(`Выгружено вкладок: ${res.unloaded} · освобождено ${saved} МБ`)
+      else if (res.unloaded > 0) setPurgeNote(`Выгружено вкладок: ${res.unloaded}`)
+      else if (saved >= 8) setPurgeNote(`Освобождено ${saved} МБ`)
+      else if (res.liveAfter > 0) setPurgeNote('Кэш очищен · открытые страницы защищены (активная, звук или ввод)')
+      else setPurgeNote('Фоновая память очищена')
       loadMem()
     } finally {
       setPurging(false)
@@ -1667,12 +1671,12 @@ const TabsSection = memo(function TabsSection({
       <div className="mem-box">
         <div className="mem-info">
           <div className="mem-main">
-            <span className="mem-total">{mem ? `${mem.totalMb} МБ` : '—'}</span>
-            {mem && <span className="mem-priv">личная память: {mem.privateMb} МБ</span>}
+            <span className="mem-total">{mem ? `${mem.privateMb} МБ` : '—'}</span>
+            {mem && <span className="mem-priv">рабочий набор: {mem.totalMb} МБ</span>}
           </div>
           <div className="mem-meta">
             {mem
-              ? `Ядро ${mem.browserMb} МБ · GPU ${mem.gpuMb} МБ · Вкладки ${mem.tabsMb} МБ · живых страниц: ${mem.liveWebviews}`
+              ? `Ядро ${mem.browserMb} МБ · GPU ${mem.gpuMb} МБ · Интерфейс ${mem.uiMb} МБ · Вкладки ${mem.tabsMb} МБ · живых страниц: ${mem.liveWebviews}`
               : 'Измеряю процессы Masaki…'}
           </div>
           {purgeNote && <span className="mem-note">{purgeNote}</span>}
