@@ -203,7 +203,7 @@ input {
   overflow: hidden;
   background-image: var(--grain-tile);
   background-repeat: repeat;
-  background-size: 96px 96px;
+  background-size: 128px 128px;
 }
 
 /* ---------- Раскладка ---------- */

@@ -10,43 +10,49 @@ import { Icon } from './Icon'
 
 const internalIcon = { settings: 'settings', addons: 'extension', passwords: 'key', downloads: 'download', history: 'history' } as const
 
-let grainTileUrl: string | null = null
+let grainTilePromise: Promise<string> | null = null
 
-/** Генерирует один 96×96 тайловый шумовой PNG один раз за сессию (~3 КБ VRAM вместо тяжелого SVG feTurbulence). */
-function getGrainTile(): string {
-  if (grainTileUrl) return grainTileUrl
-  try {
-    const size = 96
-    const c = document.createElement('canvas')
-    c.width = size
-    c.height = size
-    const ctx = c.getContext('2d')
-    if (!ctx) return ''
-    const img = ctx.createImageData(size, size)
-    const d = img.data
-    let seed = 0x517cc1b7
-    for (let i = 0; i < d.length; i += 4) {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-      const a = seed >>> 24
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
-      const v = (a + (seed >>> 24)) >> 1
-      d[i] = v
-      d[i + 1] = v
-      d[i + 2] = v
-      d[i + 3] = 255
+/**
+ * Один раз за сессию рендерит ровно тот же SVG feTurbulence (fractalNoise, 0.85, 2 octaves, stitch)
+ * в компактный 128×128 PNG-тайл (~16 КБ VRAM вместо тяжёлых полноэкранных SVG-фильтров на каждом .glass).
+ * Сохраняет ту же мягкую альфу и спектр шума 1-в-1, без «крупной ряби».
+ */
+function ensureGrainTile(): void {
+  if (grainTilePromise) return
+  const size = 128
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}">` +
+    `<filter id="g" x="0" y="0" width="100%" height="100%">` +
+    `<feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" stitchTiles="stitch"/>` +
+    `<feColorMatrix type="saturate" values="0"/>` +
+    `</filter>` +
+    `<rect width="${size}" height="${size}" filter="url(#g)"/>` +
+    `</svg>`
+  grainTilePromise = new Promise<string>((resolve) => {
+    const img = new Image()
+    img.onload = () => {
+      try {
+        const c = document.createElement('canvas')
+        c.width = size
+        c.height = size
+        const ctx = c.getContext('2d')
+        if (!ctx) return resolve('')
+        ctx.drawImage(img, 0, 0)
+        const url = c.toDataURL('image/png')
+        document.documentElement.style.setProperty('--grain-tile', `url("${url}")`)
+        resolve(url)
+      } catch {
+        resolve('')
+      }
     }
-    ctx.putImageData(img, 0, 0)
-    grainTileUrl = c.toDataURL('image/png')
-    document.documentElement.style.setProperty('--grain-tile', `url("${grainTileUrl}")`)
-  } catch {
-    grainTileUrl = ''
-  }
-  return grainTileUrl
+    img.onerror = () => resolve('')
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
+  })
 }
 
 export function Grain(): React.JSX.Element {
   useEffect(() => {
-    getGrainTile()
+    ensureGrainTile()
   }, [])
   return <span className="grain" aria-hidden="true" />
 }
