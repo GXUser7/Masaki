@@ -22,8 +22,13 @@ import type {
   WindowState
 } from '../shared/types'
 
-/** Сессия вкладок: в ней живут расширения. Имя осталось от прежнего названия — не переименовывать. */
-const TABS_PARTITION = 'persist:frost'
+/** Сессия вкладок: 'persist:frost' обычно, 'frost-incognito' (в памяти) в инкогнито. */
+const INCOGNITO = process.argv.includes('--masaki-incognito')
+const TABS_PARTITION = (() => {
+  const arg = process.argv.find((v) => v.startsWith('--masaki-partition='))
+  if (arg) return arg.slice('--masaki-partition='.length)
+  return INCOGNITO ? 'frost-incognito' : 'persist:frost'
+})()
 
 function listen<T>(channel: string, cb: (value: T) => void): () => void {
   const handler = (_e: IpcRendererEvent, value: T): void => cb(value)
@@ -36,6 +41,7 @@ const api: MasakiApi = {
     const arg = process.argv.find((v) => v.startsWith('--masaki-app-url='))
     return arg ? decodeURIComponent(arg.slice('--masaki-app-url='.length)) : null
   })(),
+  partition: TABS_PARTITION,
   platform: process.platform,
   versions: {
     electron: process.versions.electron,
@@ -107,12 +113,15 @@ const api: MasakiApi = {
   },
   site: {
     clearCookies: (wcId, expectedOrigin) => ipcRenderer.invoke('site:clear-cookies', wcId, expectedOrigin),
-    clearData: (origin) => ipcRenderer.invoke('site:clear-data', origin),
+    clearData: (origin, opts) => ipcRenderer.invoke('site:clear-data', origin, opts),
     clearCache: () => ipcRenderer.invoke('site:clear-cache'),
     certError: (wcId) => ipcRenderer.invoke('site:cert-error', wcId),
     allowCert: (url) => ipcRenderer.invoke('site:allow-cert', url),
     revokeCert: (url) => ipcRenderer.invoke('site:revoke-cert', url),
     certAllowed: (url) => ipcRenderer.invoke('site:cert-allowed', url)
+  },
+  cert: {
+    onRevoked: (cb) => listen<string>('cert:revoked', cb)
   },
   print: {
     printers: () => ipcRenderer.invoke('print:printers'),
@@ -124,11 +133,13 @@ const api: MasakiApi = {
   memory: {
     stats: () => ipcRenderer.invoke('memory:stats'),
     purge: () => ipcRenderer.invoke('memory:purge'),
-    clearUiCache: () => webFrame.clearCache()
+    clearUiCache: () => webFrame.clearCache(),
+    ackSleepTabs: (reqId, count) => ipcRenderer.send('memory:sleep-tabs-ack', reqId, count)
   },
   tray: {
     hide: () => ipcRenderer.send('tray:hide'),
     show: () => ipcRenderer.send('tray:show'),
+    uiReady: () => ipcRenderer.send('ui:ready'),
     onPowerMode: (cb) => listen<PowerMode>('power-mode', cb)
   },
   adblock: {
@@ -143,6 +154,7 @@ const api: MasakiApi = {
     setEnabled: (id, on) => ipcRenderer.invoke('ext:enable', id, !!on),
     onChanged: (cb) => listen<void>('ext:changed', cb),
     onInstallPrompt: (cb) => listen<ExtInstallPrompt>('ext:install-prompt', cb),
+    onInstallDismiss: (cb) => listen<string>('ext:install-dismiss', cb),
     answerInstall: (id, allow) => ipcRenderer.send('ext:install-answer', id, !!allow),
     activeTab: (wcId) => ipcRenderer.send('ext:active-tab', wcId),
     // Кнопки расширений живут в electron-chrome-extensions: спрашиваем его же каналом, указывая сессию вкладок.
@@ -174,7 +186,7 @@ const api: MasakiApi = {
   discord: {
     setTrack: (t) => ipcRenderer.send('discord:track', t)
   },
-  incognito: process.argv.includes('--masaki-incognito'),
+  incognito: INCOGNITO,
   openIncognito: (url) => ipcRenderer.send('incognito:open', url),
   profiles: {
     list: () => ipcRenderer.invoke('profiles:list'),
@@ -249,7 +261,7 @@ const api: MasakiApi = {
     prompts: () => ipcRenderer.invoke('passkeys:prompts'),
     answer: (id, action, account, pin) => ipcRenderer.send('passkeys:answer', id, action, account, pin),
     pinSet: () => ipcRenderer.invoke('passkeys:pin-state'),
-    setPin: (pin) => ipcRenderer.invoke('passkeys:set-pin', pin),
+    setPin: (pin, currentPin) => ipcRenderer.invoke('passkeys:set-pin', pin, currentPin),
     onPinWrong: (cb) => listen<string>('passkey-pin-wrong', cb),
     useConditional: (wcId, id) => ipcRenderer.send('passkeys:use', wcId, id)
   },
@@ -273,12 +285,15 @@ const api: MasakiApi = {
   devices: {
     displayAsks: () => ipcRenderer.invoke('devices:asks').then((r: { display: DisplayAsk[] }) => r.display),
     onDisplayAsk: (cb) => listen<DisplayAsk>('display-ask', cb),
+    onDisplayDismiss: (cb) => listen<string>('display-dismiss', cb),
     answerDisplay: (id, sourceId) => ipcRenderer.send('display:answer', id, sourceId),
     deviceAsks: () => ipcRenderer.invoke('devices:asks').then((r: { device: DeviceAsk[] }) => r.device),
     onDeviceAsk: (cb) => listen<DeviceAsk>('device-ask', cb),
+    onDeviceDismiss: (cb) => listen<string>('device-dismiss', cb),
     answerDevice: (id, deviceId) => ipcRenderer.send('device:answer', id, deviceId),
     authAsks: () => ipcRenderer.invoke('devices:asks').then((r: { auth: AuthAsk[] }) => r.auth),
     onAuthAsk: (cb) => listen<AuthAsk>('auth-ask', cb),
+    onAuthDismiss: (cb) => listen<string>('auth-dismiss', cb),
     answerAuth: (id, username, password) => ipcRenderer.send('auth:answer', id, username, password)
   },
   pageAction: (wcId, a) => ipcRenderer.send('page:action', wcId, a),

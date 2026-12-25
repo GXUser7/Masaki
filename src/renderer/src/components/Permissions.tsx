@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type { JsDialog, PermissionPrompt, SitePermission } from '../../../shared/types'
 import { shapes } from '../lib/shapes'
 import { settingsDataCache } from '../lib/settingsCache'
-import { tabIdOfWebContents, useStore } from '../store'
+import { isGlanceWebContents, tabIdOfWebContents, useStore } from '../store'
 import { VirtualList, type RowAnim } from './FeedList'
 import { Icon, type IconName } from './Icon'
 import { Grain } from './parts'
@@ -22,7 +22,14 @@ const icons: Record<PermissionPrompt['kind'], IconName> = {
 export function PermissionBar(): React.JSX.Element | null {
   const prompts = useStore((s) => s.permissions)
   const activeId = useStore((s) => s.activeId)
-  const p = prompts.find((x) => x.wcId === undefined || tabIdOfWebContents(x.wcId) === activeId || (x.kind === 'external' && tabIdOfWebContents(x.wcId) === null))
+  const visible = prompts.filter(
+    (x) =>
+      x.wcId === undefined ||
+      tabIdOfWebContents(x.wcId) === activeId ||
+      isGlanceWebContents(x.wcId) ||
+      (x.kind === 'external' && tabIdOfWebContents(x.wcId) === null)
+  )
+  const p = visible[0]
   if (!p) return null
   const answer = (allow: boolean, remember: boolean) => () => {
     window.masaki.permissions.answer(p.id, allow, remember)
@@ -40,7 +47,7 @@ export function PermissionBar(): React.JSX.Element | null {
       <span className="perm-t">
         <b>{p.origin}</b> {p.text}
         {p.externalUrl && <small className="external-url">{p.externalUrl}</small>}
-        {prompts.length > 1 && <small>Ещё запросов: {prompts.length - 1}</small>}
+        {visible.length > 1 && <small>Ещё запросов: {visible.length - 1}</small>}
       </span>
       <span className="perm-acts">
         <button className="perm-btn ghost" onClick={answer(false, true)}>
@@ -166,7 +173,7 @@ const dialogCounts = new Map<number, number>()
 export function PageDialog(): React.JSX.Element | null {
   const dialogs = useStore((s) => s.jsDialogs)
   const activeId = useStore((s) => s.activeId)
-  const d = dialogs.find((x) => tabIdOfWebContents(x.wcId) === activeId)
+  const d = dialogs.find((x) => tabIdOfWebContents(x.wcId) === activeId || isGlanceWebContents(x.wcId))
   const [value, setValue] = useState('')
   const [mute, setMute] = useState(false)
   const [count, setCount] = useState(0)
@@ -174,6 +181,12 @@ export function PageDialog(): React.JSX.Element | null {
   const ok = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     if (!d) return
+    // Чистим счётчики закрытых вкладок/Glance, чтобы Map не рос бесконечно.
+    for (const wcId of dialogCounts.keys()) {
+      if (wcId !== d.wcId && tabIdOfWebContents(wcId) === null && !isGlanceWebContents(wcId)) {
+        dialogCounts.delete(wcId)
+      }
+    }
     const n = (dialogCounts.get(d.wcId) ?? 0) + 1
     dialogCounts.set(d.wcId, n)
     setCount(n)

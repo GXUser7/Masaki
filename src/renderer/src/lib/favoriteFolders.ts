@@ -2,13 +2,19 @@ import type { Shortcut } from '../../../shared/types'
 import { shapeCycle } from './shapes'
 import { tileKeys } from './reorder'
 
+const normFolder = (folder?: string): string | undefined => {
+  const s = folder?.trim()
+  return s ? s : undefined
+}
+
 export function favoriteGroups(items: Shortcut[]): { key: string; folder?: string; entries: { item: Shortcut; index: number }[] }[] {
   const groups: ReturnType<typeof favoriteGroups> = []
   const keys = tileKeys(items)
   items.forEach((item, index) => {
-    let group = item.folder ? groups.find((g) => g.folder === item.folder) : undefined
+    const folder = normFolder(item.folder)
+    let group = folder ? groups.find((g) => g.folder === folder) : undefined
     if (!group) {
-      group = { key: item.folder ? 'folder:' + item.folder : keys[index], folder: item.folder, entries: [] }
+      group = { key: folder ? 'folder:' + folder : keys[index], folder, entries: [] }
       groups.push(group)
     }
     group.entries.push({ item, index })
@@ -29,7 +35,7 @@ export function moveFavoriteGroup(items: Shortcut[], from: number, to: number): 
 export function folderNames(items: Shortcut[]): string[] {
   const names: string[] = []
   for (const item of items) {
-    const name = item.folder?.trim()
+    const name = normFolder(item.folder)
     if (name && !names.includes(name)) names.push(name)
   }
   return names
@@ -45,7 +51,7 @@ export function nextFolderName(items: Shortcut[], base = 'Группа'): string
 
 /** Назначить закладке папку или убрать её из папки (если folder пустой/undefined). */
 export function assignFavoriteFolder(items: Shortcut[], index: number, folder?: string): Shortcut[] {
-  const name = folder?.trim()
+  const name = normFolder(folder)
   return items.map((it, j) => {
     if (j !== index) return it
     const { folder: _was, ...rest } = it
@@ -55,15 +61,18 @@ export function assignFavoriteFolder(items: Shortcut[], index: number, folder?: 
 
 /** Переименовать папку на всех её закладках; пустое или совпадающее имя ничего не меняет. */
 export function renameFavoriteFolder(items: Shortcut[], oldName: string, newName: string): Shortcut[] {
-  const next = newName.trim()
-  if (!next || next === oldName) return items
-  return items.map((it) => (it.folder === oldName ? { ...it, folder: next } : it))
+  const prev = normFolder(oldName)
+  const next = normFolder(newName)
+  if (!prev || !next || next === prev) return items
+  return items.map((it) => (normFolder(it.folder) === prev ? { ...it, folder: next } : it))
 }
 
 /** Расформировать группу: оставить все закладки в избранном без поля folder. */
 export function ungroupFavoriteFolder(items: Shortcut[], name: string): Shortcut[] {
+  const target = normFolder(name)
+  if (!target) return items
   return items.map((it) => {
-    if (it.folder !== name) return it
+    if (normFolder(it.folder) !== target) return it
     const { folder: _was, ...rest } = it
     return rest
   })
@@ -71,5 +80,7 @@ export function ungroupFavoriteFolder(items: Shortcut[], name: string): Shortcut
 
 /** Удалить группу вместе со всеми её закладками из избранного. */
 export function deleteFavoriteFolder(items: Shortcut[], name: string): Shortcut[] {
-  return items.filter((it) => it.folder !== name)
+  const target = normFolder(name)
+  if (!target) return items
+  return items.filter((it) => normFolder(it.folder) !== target)
 }

@@ -389,7 +389,7 @@ const steps = {
   async lightIcons() {
     // Светлые значки на прозрачном (белый глиф, SVG по prefers-color-scheme) не должны пропадать на белой
     // подложке: у плитки тёмная подложка (--plate). Обычные цветные значки остаются на белой, битый — буква.
-    const learn = (host, icon) => app.evaluate(({ ipcMain }, [host, icon]) => ipcMain.emit('favicon:learn', {}, `https://${host}/`, icon), [host, icon])
+    const learn = (host, icon) => page.evaluate(([h, ic]) => window.masaki.learnFavicon(`https://${h}/`, ic), [host, icon])
     await learn('white-icon.test', ringPng([255, 255, 255]))
     await learn('themed-icon.test', THEMED_SVG)
     await learn('blue-icon.test', ringPng([26, 115, 232]))
@@ -1089,7 +1089,7 @@ const steps = {
     await page.waitForTimeout(600)
     await shot('10a-palette-sunset')
     await page.click('.swatch.own')
-    await page.locator('.own-color .hue').fill('200')
+    await page.locator('.own-hex').fill('#1E88E5')
     await page.waitForTimeout(600)
     await shot('10b-custom-color')
     await page.click('.seg button:has-text("Обои Windows")')

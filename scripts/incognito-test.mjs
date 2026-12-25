@@ -41,7 +41,8 @@ async function shot(app, name) {
   fs.writeFileSync(path.join(out, name + '.png'), Buffer.from(b64, 'base64'))
   console.log('снимок', name)
 }
-const cookies = (app) => app.evaluate(({ session }) => session.fromPartition('persist:frost').cookies.get({}).then((c) => c.map((x) => x.name + '=' + x.value)))
+const cookies = (app, part = 'persist:frost') =>
+  app.evaluate(({ session }, p) => session.fromPartition(p).cookies.get({}).then((c) => c.map((x) => x.name + '=' + x.value)), part)
 const tabUrls = (page) => page.evaluate(() => [...document.querySelectorAll('webview')].map((w) => w.getAttribute('src')))
 const waitFor = async (what, fn, ms = 10000) => {
   for (let t = 0; t < ms; t += 200) {
@@ -71,11 +72,14 @@ try {
   opened.push(incog.app)
   const ui = await incog.page.evaluate(() => ({
     flag: window.masaki.incognito,
+    partition: window.masaki.partition,
     cls: document.querySelector('.app')?.className ?? '',
     brand: document.querySelector('.brand')?.textContent ?? '',
     title: document.title
   }))
-  if (!ui.flag || !ui.cls.includes('incognito') || !ui.brand.includes('Инкогнито')) throw new Error('окно не похоже на инкогнито: ' + JSON.stringify(ui))
+  if (!ui.flag || ui.partition !== 'frost-incognito' || !ui.cls.includes('incognito') || !ui.brand.includes('Инкогнито')) {
+    throw new Error('окно не похоже на инкогнито: ' + JSON.stringify(ui))
+  }
   if (ui.title !== 'Инкогнито — Masaki') throw new Error('заголовок окна: ' + ui.title)
   const dir = await incog.app.evaluate(({ app }) => app.getPath('userData'))
   if (path.resolve(dir) !== path.resolve(incogDir)) throw new Error('папка инкогнито не та: ' + dir)
@@ -85,7 +89,10 @@ try {
   await waitFor('страница из командной строки', async () => (await tabUrls(incog.page)).includes(site + '/set'))
   await incog.page.waitForFunction(() => !document.querySelector('.fav.loading'), null, { timeout: 15000 }).catch(() => {})
   await incog.page.waitForTimeout(800)
-  if (!(await cookies(incog.app)).includes('secret=incognito')) throw new Error('кука сайта в инкогнито не поставилась')
+  if (!(await cookies(incog.app, 'frost-incognito')).includes('secret=incognito')) throw new Error('кука сайта в инкогнито не поставилась')
+  // Проверяем отсутствие дисковой партиции ДО любых обращений к session.fromPartition('persist:frost'),
+  // иначе сам тест заставит Electron создать Partitions/frost на диске.
+  if (fs.existsSync(path.join(incogDir, 'Partitions', 'frost'))) throw new Error('инкогнито создало дисковую папку Partitions/frost')
   if ((await incog.page.evaluate(() => window.masaki.history.list())).length) throw new Error('инкогнито записало историю')
   await shot(incog.app, 'incog-01-page')
   console.log('окно инкогнито: ок')
@@ -118,7 +125,8 @@ try {
   if (left.length) throw new Error('после закрытия инкогнито остались файлы: ' + left.join(', '))
   const again = await launch(['--incognito'])
   opened.push(again.app)
-  if ((await cookies(again.app)).some((c) => c.startsWith('secret='))) throw new Error('кука пережила закрытие инкогнито')
+  if ((await cookies(again.app, 'frost-incognito')).some((c) => c.startsWith('secret='))) throw new Error('кука пережила закрытие инкогнито')
+  if (fs.existsSync(path.join(incogDir, 'Partitions', 'frost'))) throw new Error('повторный запуск инкогнито создал дисковую папку Partitions/frost')
   if ((await tabUrls(again.page)).some((u) => u && u.startsWith(site))) throw new Error('инкогнито восстановило вкладки прошлого раза')
   console.log('после закрытия ничего не осталось: ок')
   await again.app.close()

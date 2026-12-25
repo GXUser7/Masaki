@@ -284,12 +284,10 @@ const Row = memo(function Row({
   useEffect(() => () => window.clearTimeout(timerRef.current), [])
 
   const copy = (): void => {
-    void navigator.clipboard.writeText(d.url).then(() => {
-      useStore.getState().showCopied({ title: 'Ссылка на файл скопирована', text: d.url })
-      setCopied(true)
-      window.clearTimeout(timerRef.current)
-      timerRef.current = window.setTimeout(() => setCopied(false), 1400)
-    })
+    window.masaki.copyText(d.url, 'Ссылка на файл скопирована')
+    setCopied(true)
+    window.clearTimeout(timerRef.current)
+    timerRef.current = window.setTimeout(() => setCopied(false), 1400)
   }
 
   return (
@@ -391,36 +389,25 @@ const itemKey = (item: DownloadRowItem): string => item.d.id
 
 export function DownloadsPage(): React.JSX.Element {
   const downloads = useStore((s) => s.downloads)
+  const liveDownloads = useStore((s) => s.liveDownloads)
   const [q, setQ] = useState('')
   const deferredQ = useDeferredValue(q)
   const [status, setStatus] = useState<StatusFilter>('all')
   const [kinds, setKinds] = useState<KindFilter | null>(null)
   const [period, setPeriod] = useState<Period>('all')
   const scrollRef = useRef<HTMLDivElement>(null)
-  const prevPastRef = useRef<DownloadInfo[]>([])
   const s = useStore.getState
 
-  // Отделяем активные загрузки от завершённых: частые тики прогресса не пересчитывают прошлые 20k+ записей.
-  const { liveRaw, pastRaw } = useMemo(() => {
-    const live: DownloadInfo[] = []
+  // Активные загрузки берём из liveDownloads: 150мс тики прогресса не трогают ссылку downloads
+  // и не пересканируют завершённые 50k записей.
+  const liveRaw = liveDownloads
+  const pastRaw = useMemo(() => {
     const past: DownloadInfo[] = []
     for (let i = 0; i < downloads.length; i++) {
       const d = downloads[i]
-      if (d.state === 'progressing') live.push(d)
-      else past.push(d)
+      if (d.state !== 'progressing') past.push(d)
     }
-    const prev = prevPastRef.current
-    let same = past.length === prev.length
-    if (same) {
-      for (let i = 0; i < past.length; i++) {
-        if (past[i] !== prev[i]) {
-          same = false
-          break
-        }
-      }
-    }
-    if (!same) prevPastRef.current = past
-    return { liveRaw: live, pastRaw: prevPastRef.current }
+    return past
   }, [downloads])
 
   const speeds = useSpeeds(liveRaw)

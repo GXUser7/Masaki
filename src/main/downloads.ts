@@ -81,6 +81,7 @@ const thumbs = new Map<string, string | null>()
 const pendingThumbs = new Map<string, Promise<string | null>>()
 let send: (d: DownloadInfo) => void = () => {}
 let completed: (p: string) => void = () => {}
+let incognito = (): boolean => false
 
 function valid(d: unknown): d is DownloadInfo {
   const x = d as DownloadInfo
@@ -97,9 +98,18 @@ function valid(d: unknown): d is DownloadInfo {
   )
 }
 
-export async function initDownloads(hooks: { send(d: DownloadInfo): void; completed(p: string): void }): Promise<void> {
+export async function initDownloads(hooks: {
+  send(d: DownloadInfo): void
+  completed(p: string): void
+  isIncognito?: () => boolean
+}): Promise<void> {
   send = hooks.send
   completed = hooks.completed
+  incognito = hooks.isIncognito ?? (() => false)
+  if (incognito()) {
+    list = []
+    return
+  }
   const saved = await file.read()
   // Masaki закрылся посреди загрузки: она прервана, а объекта, который можно отменить, больше нет.
   list = (Array.isArray(saved) ? saved : [])
@@ -112,6 +122,7 @@ function commitSave(): void {
   clearTimeout(saveTimer)
   saveTimer = undefined
   dirty = false
+  if (incognito()) return
   file.write(
     list.slice(0, KEEP).map(({ exists: _, ...d }) => d),
     0
@@ -119,11 +130,13 @@ function commitSave(): void {
 }
 
 export function flushDownloads(): void {
+  if (incognito()) return
   if (dirty) commitSave()
   file.flushSync()
 }
 
 function scheduleSave(delay: number, keepExisting = false): void {
+  if (incognito()) return
   dirty = true
   if (keepExisting && saveTimer) return
   clearTimeout(saveTimer)
@@ -249,15 +262,16 @@ const pathKey = (p: string): string => (process.platform === 'win32' ? p.toLower
 
 /** Вся история, свежие сверху; у завершённых — лежит ли файл на месте сейчас. */
 export async function listDownloads(): Promise<DownloadInfo[]> {
+  const snap = list.slice()
   const dlDir = getDownloadDir()
   const resolvedDir = pathKey(path.resolve(dlDir))
   const names = await fs.promises.readdir(dlDir).catch(() => null)
   const dirSet = names ? new Set(names.map((n) => pathKey(n))) : null
 
-  const out: DownloadInfo[] = new Array(list.length)
+  const out: DownloadInfo[] = new Array(snap.length)
   const external: number[] = []
-  for (let i = 0; i < list.length; i++) {
-    const d = list[i]
+  for (let i = 0; i < snap.length; i++) {
+    const d = snap[i]
     if (d.state !== 'completed') {
       out[i] = d
       continue
@@ -275,7 +289,8 @@ export async function listDownloads(): Promise<DownloadInfo[]> {
     const workers = Array.from({ length: Math.min(EXIST_CONCURRENCY, external.length) }, async () => {
       while (cursor < external.length) {
         const idx = external[cursor++]
-        const d = list[idx]
+        const d = snap[idx]
+        if (!d) continue
         const exists = await fs.promises.access(d.path).then(
           () => true,
           () => false

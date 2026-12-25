@@ -24,6 +24,8 @@ const MIN_DRAG_AGE_MS = 100
 const SETTLE_DELAY_MS = 60
 const FOCUS_DELAY_MS = 80
 const MOUSEMOVE_PRESSED_AGE_MS = 180
+const SEND_TIMEOUT_MS = 1500
+const MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta'])
 
 const WM_SETCURSOR = 0x0020
 const WM_MOUSEACTIVATE = 0x0021
@@ -74,14 +76,25 @@ async function recoverDrag(wcId: number): Promise<void> {
   const owned = !wc.debugger.isAttached()
   try {
     if (owned) wc.debugger.attach('1.3')
-    await wc.debugger.sendCommand('Input.dispatchDragEvent', {
-      type: 'dragCancel',
-      x: 0,
-      y: 0,
-      data: { items: [], dragOperationsMask: 0 }
-    })
+    let timeoutId: NodeJS.Timeout | undefined
+    try {
+      await Promise.race([
+        wc.debugger.sendCommand('Input.dispatchDragEvent', {
+          type: 'dragCancel',
+          x: 0,
+          y: 0,
+          data: { items: [], dragOperationsMask: 0 }
+        }),
+        new Promise<never>((_resolve, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('dndGuard sendCommand timeout')), SEND_TIMEOUT_MS)
+          timeoutId.unref()
+        })
+      ])
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId)
+    }
   } catch {
-    // Отладчик может быть недоступен или окно закрывается — не прерываем работу браузера.
+    // Отладчик может быть недоступен, гость завис или окно закрывается — не прерываем работу браузера.
   } finally {
     if (owned && !wc.isDestroyed() && wc.debugger.isAttached()) {
       try {
@@ -134,19 +147,21 @@ export function watchDndContents(wc: WebContents): void {
   if (watchedContents.has(wc) || wc.isDestroyed()) return
   watchedContents.add(wc)
 
+  const wcId = wc.id
   wc.on('before-input-event', (_e, input) => {
-    if (input.type !== 'keyDown') return
-    const own = activeDrags.get(wc.id)
+    // Зажатые модификаторы (Ctrl/Shift/Alt/Meta) используются во время штатного drag-and-drop (копировать/переместить).
+    if (input.type !== 'keyDown' || MODIFIER_KEYS.has(input.key)) return
+    const own = activeDrags.get(wcId)
     if (own) scheduleRecovery(own, 0)
-    const host = wc.hostWebContents ? activeDrags.get(wc.hostWebContents.id) : undefined
+    const host = !wc.isDestroyed() && wc.hostWebContents ? activeDrags.get(wc.hostWebContents.id) : undefined
     if (host) scheduleRecovery(host, 0)
   })
 
   wc.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) clearDrag(wc.id)
+    if (isMainFrame && !isInPlace) clearDrag(wcId)
   })
-  wc.on('render-process-gone', () => clearDrag(wc.id))
-  wc.once('destroyed', () => clearDrag(wc.id))
+  wc.on('render-process-gone', () => clearDrag(wcId))
+  wc.once('destroyed', () => clearDrag(wcId))
 }
 
 export function watchDndWindow(win: BrowserWindow): void {

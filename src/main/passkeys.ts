@@ -79,32 +79,63 @@ export function flushPasskeys(): void {
 // PIN живёт только в профиле (passkeys.json), в синхронизацию не едет.
 
 const PBKDF2_ITERS = 150_000
+const pbkdf2Async = util.promisify(crypto.pbkdf2)
+let pinFailures = 0
+let pinLockedUntil = 0
 
 export function pinSet(): boolean {
   return !!data.pin
 }
 
-export function setPin(pin: string | null): { ok: boolean; error?: string } {
+async function verifyPin(pin: string | undefined): Promise<{ ok: boolean; waitMs?: number }> {
+  if (!data.pin) return { ok: true }
+  const now = Date.now()
+  if (now < pinLockedUntil) return { ok: false, waitMs: pinLockedUntil - now }
+  if (!pin || typeof pin !== 'string') {
+    pinFailures++
+    if (pinFailures >= 3) pinLockedUntil = Date.now() + Math.min(60_000, 1000 * 2 ** (pinFailures - 3))
+    return { ok: false }
+  }
+  const want = Buffer.from(data.pin.hash, 'base64')
+  const got = await pbkdf2Async(pin, Buffer.from(data.pin.salt, 'base64'), PBKDF2_ITERS, want.length, 'sha256')
+  const ok = want.length === got.length && crypto.timingSafeEqual(want, got)
+  if (ok) {
+    pinFailures = 0
+    pinLockedUntil = 0
+    return { ok: true }
+  }
+  pinFailures++
+  if (pinFailures >= 3) pinLockedUntil = Date.now() + Math.min(60_000, 1000 * 2 ** (pinFailures - 3))
+  return { ok: false }
+}
+
+export async function setPin(pin: string | null, currentPin?: string): Promise<{ ok: boolean; error?: string }> {
+  // Если PIN уже задан, для его смены или удаления требуется верный текущий PIN.
+  if (data.pin) {
+    const check = await verifyPin(currentPin)
+    if (!check.ok) {
+      if (check.waitMs) {
+        return { ok: false, error: `Слишком много неверных попыток — подождите ${Math.ceil(check.waitMs / 1000)} с` }
+      }
+      return { ok: false, error: 'Неверный текущий PIN' }
+    }
+  }
   if (pin === null || pin === '') {
     if (!data.pin) return { ok: true }
     delete data.pin
+    pinFailures = 0
+    pinLockedUntil = 0
     file.write(data, 0)
     return { ok: true }
   }
   if (typeof pin !== 'string' || pin.length < 4) return { ok: false, error: 'PIN — не короче 4 знаков' }
   const salt = crypto.randomBytes(16)
-  const hash = crypto.pbkdf2Sync(pin, salt, PBKDF2_ITERS, 32, 'sha256')
+  const hash = await pbkdf2Async(pin, salt, PBKDF2_ITERS, 32, 'sha256')
   data.pin = { salt: salt.toString('base64'), hash: hash.toString('base64') }
+  pinFailures = 0
+  pinLockedUntil = 0
   file.write(data, 0)
   return { ok: true }
-}
-
-const verifyPin = (pin: string | undefined): boolean => {
-  if (!data.pin) return true
-  if (!pin) return false
-  const want = Buffer.from(data.pin.hash, 'base64')
-  const got = crypto.pbkdf2Sync(pin, Buffer.from(data.pin.salt, 'base64'), PBKDF2_ITERS, want.length, 'sha256')
-  return crypto.timingSafeEqual(want, got)
 }
 
 function persist(): void {
@@ -267,26 +298,51 @@ const watched = new WeakSet<WebContents>()
 const fail = (name: string, message: string): Fail => ({ ok: false, name, message })
 const notAllowed = (): Fail => fail('NotAllowedError', 'Запрос отклонён или истекло время ожидания.')
 
+function safeFrameSend(wc: WebContents, frame: Electron.WebFrameMain | undefined, channel: string): void {
+  if (wc.isDestroyed()) return
+  if (frame) {
+    if (frame.detached) return
+    try {
+      frame.send(channel)
+    } catch {
+      // фрейм мог отцепиться прямо перед отправкой
+    }
+    return
+  }
+  try {
+    wc.send(channel)
+  } catch {
+    // webContents мог уничтожиться
+  }
+}
+
 function finish(r: Req, res: Result): void {
   if (!reqs.has(r.key)) return
   reqs.delete(r.key)
   clearTimeout(r.timer)
   if (r.prompt) hooks.ui('passkey-prompt-close', r.prompt.id)
-  if (r.conditional && !r.wc.isDestroyed()) (r.frame ?? r.wc).send('pk:conditional-changed')
+  if (r.conditional) safeFrameSend(r.wc, r.frame, 'pk:conditional-changed')
   r.done(res)
 }
 
-/** Уход со страницы и закрытие вкладки обрывают её запросы. */
+/** Уход со страницы и закрытие вкладки обрывают её запросы; навигация постороннего iframe не трогает главный фрейм. */
 function watch(wc: WebContents): void {
   if (watched.has(wc)) return
   watched.add(wc)
-  const drop = (): void => {
+  const dropAll = (): void => {
     for (const r of [...reqs.values()]) if (r.wc === wc) finish(r, notAllowed())
   }
   wc.on('did-start-navigation', (d) => {
-    if (!d.isSameDocument) drop()
+    if (d.isSameDocument) return
+    for (const r of [...reqs.values()]) {
+      if (r.wc !== wc) continue
+      // Подфрейм не должен обрывать активный запрос главного фрейма (или другого подфрейма).
+      if (d.isMainFrame || (r.frame && d.frame === r.frame)) {
+        finish(r, notAllowed())
+      }
+    }
   })
-  wc.once('destroyed', drop)
+  wc.once('destroyed', dropAll)
 }
 
 const str = (v: unknown, max: number): string => (typeof v === 'string' ? v.slice(0, max) : '')
@@ -304,35 +360,41 @@ function descs(v: unknown): Desc[] | null {
 }
 
 function parseCreate(pk: Record<string, unknown>): CreateOpts | Fail {
-  const user = (pk.user ?? {}) as Record<string, unknown>
-  const userId = unb64u(user.id, 64)
-  const challenge = unb64u(pk.challenge)
-  if (!userId || !userId.length || !challenge) return fail('TypeError', 'Неверные параметры ключа доступа.')
-  const params = Array.isArray(pk.pubKeyCredParams) ? (pk.pubKeyCredParams as { type?: unknown; alg?: unknown }[]).slice(0, 32) : []
-  // Пустой список по стандарту значит «ES256 или RS256».
-  const algs = params.length ? params.filter((p) => p?.type === 'public-key').map((p) => Number(p.alg)) : [-7, -257]
-  const alg = algs.find((a) => SUPPORTED.includes(a))
-  if (alg === undefined) return fail('NotSupportedError', 'Сайт просит алгоритм, которого нет у ключей Masaki.')
-  const exclude = descs(pk.excludeCredentials)
-  if (!exclude) return fail('TypeError', 'Неверный список ключей.')
-  const sel = (pk.authenticatorSelection ?? {}) as Record<string, unknown>
-  const ext = (pk.extensions ?? {}) as Record<string, unknown>
-  const prf = ext.prf as { eval?: { first?: unknown; second?: unknown } } | true | undefined
-  const blob = ext.largeBlob as { support?: unknown; write?: unknown } | undefined
-  if (blob && blob.support !== undefined && blob.support !== 'required' && blob.support !== 'preferred')
-    return fail('TypeError', 'largeBlob.support — только required или preferred.')
-  return {
-    rpName: str((pk.rp as Record<string, unknown> | undefined)?.name, 200),
-    user: { id: userId, name: str(user.name, 200), displayName: str(user.displayName, 200) },
-    challenge,
-    alg,
-    exclude,
-    crossPlatform: sel.authenticatorAttachment === 'cross-platform',
-    credProps: ext.credProps === true,
-    prf: prf === true || (typeof prf === 'object' && prf !== null),
-    prfEval: prfEvalOf(typeof prf === 'object' && prf ? prf.eval : undefined),
-    largeBlob: blob?.support === 'required' ? 'required' : blob?.support === 'preferred' ? 'preferred' : undefined,
-    largeBlobWrite: blob?.write ? (unb64u(blob.write, MAX_BLOB) ?? undefined) : undefined
+  try {
+    const user = (pk.user ?? {}) as Record<string, unknown>
+    const userId = unb64u(user.id, 64)
+    const challenge = unb64u(pk.challenge)
+    if (!userId || !userId.length || !challenge) return fail('TypeError', 'Неверные параметры ключа доступа.')
+    const params = Array.isArray(pk.pubKeyCredParams) ? (pk.pubKeyCredParams as { type?: unknown; alg?: unknown }[]).slice(0, 32) : []
+    // Пустой список по стандарту значит «ES256 или RS256».
+    const algs = params.length ? params.filter((p) => p?.type === 'public-key').map((p) => Number(p.alg)) : [-7, -257]
+    const alg = algs.find((a) => SUPPORTED.includes(a))
+    if (alg === undefined) return fail('NotSupportedError', 'Сайт просит алгоритм, которого нет у ключей Masaki.')
+    const exclude = descs(pk.excludeCredentials)
+    if (!exclude) return fail('TypeError', 'Неверный список ключей.')
+    const sel = (pk.authenticatorSelection ?? {}) as Record<string, unknown>
+    const ext = (pk.extensions ?? {}) as Record<string, unknown>
+    const prf = ext.prf as { eval?: { first?: unknown; second?: unknown } } | true | undefined
+    const blob = ext.largeBlob as { support?: unknown; write?: unknown } | undefined
+    if (blob && blob.support !== undefined && blob.support !== 'required' && blob.support !== 'preferred')
+      return fail('TypeError', 'largeBlob.support — только required или preferred.')
+    const blobWrite = blob?.write !== undefined ? unb64u(blob.write, MAX_BLOB) : undefined
+    if (blob?.write !== undefined && blobWrite === null) return fail('TypeError', 'Неверный буфер largeBlob.write.')
+    return {
+      rpName: str((pk.rp as Record<string, unknown> | undefined)?.name, 200),
+      user: { id: userId, name: str(user.name, 200), displayName: str(user.displayName, 200) },
+      challenge,
+      alg,
+      exclude,
+      crossPlatform: sel.authenticatorAttachment === 'cross-platform',
+      credProps: ext.credProps === true,
+      prf: prf === true || (typeof prf === 'object' && prf !== null),
+      prfEval: prfEvalOf(typeof prf === 'object' && prf ? prf.eval : undefined),
+      largeBlob: blob?.support === 'required' ? 'required' : blob?.support === 'preferred' ? 'preferred' : undefined,
+      largeBlobWrite: blobWrite ?? undefined
+    }
+  } catch (e) {
+    return fail('TypeError', String((e as Error)?.message ?? e))
   }
 }
 
@@ -365,13 +427,15 @@ function parseGet(pk: Record<string, unknown>): GetOpts | Fail {
       const ev = prfEvalOf(value)
       if (ev) byCredential[id] = ev
     }
+    const blobWrite = blob?.write !== undefined ? unb64u(blob.write, MAX_BLOB) : undefined
+    if (blob?.write !== undefined && blobWrite === null) return fail('TypeError', 'Неверный буфер largeBlob.write.')
     return {
       challenge,
       allow,
       prfEval: prfEvalOf(prf?.eval),
       prfByCredential: byCredential,
       largeBlobRead: blob?.read === true,
-      largeBlobWrite: blob?.write ? (unb64u(blob.write, MAX_BLOB) ?? undefined) : undefined
+      largeBlobWrite: blobWrite ?? undefined
     }
   } catch (e) {
     return fail('TypeError', String((e as Error)?.message ?? e))
@@ -414,6 +478,10 @@ export function request(wc: WebContents, origin: string | undefined, op: string,
       return reply(fail('AbortError', 'Запрос отменён.'))
     }
     if (op !== 'create' && op !== 'get' && op !== 'signal') return reply(fail('NotSupportedError', 'Неизвестный запрос.'))
+    // Запрос возможностей платформы (без мутации сейфа — в инкогнито main/index.ts перехватит и вернёт available: false).
+    if (op === 'signal' && msg.kind === 'capabilities') {
+      return resolve(JSON.stringify({ ok: true, available: safeStorage.isEncryptionAvailable() }))
+    }
     const host = origin ? hostOf(origin) : null
     if (!origin || !host) return reply(fail('SecurityError', 'Ключи доступа работают только на защищённых сайтах.'))
     // Signal API: сайт сообщает, что ключ(и) у него больше не те — сверяем наш сейф. RP ID берём
@@ -426,33 +494,38 @@ export function request(wc: WebContents, origin: string | undefined, op: string,
     if (!rpAllowed(rpId, host)) return reply(fail('SecurityError', `Сайт ${host} не может работать с ключами для ${rpId}.`))
     const conditional = op === 'get' && msg.mediation === 'conditional'
 
-    // Одновременно — один запрос на вкладку: как в Chrome, новый снимает старый (иначе сайты с
-    // авторетраем получали бы серию отказов, а старый запрос ждал бы свой таймаут зря).
-    for (const r of [...reqs.values()]) {
-      if (r.wc === wc) finish(r, fail('AbortError', 'Запрос заменён новым.'))
-    }
-
-    const r: Req = { key, reqId, wc, frame, kind: op, conditional, origin, rpId, candidates: [], done: reply }
+    // Сначала валидируем новый запрос, и только потом снимаем предыдущий (невалидный вызов не должен обрывать активное окно).
+    let parsedCreate: CreateOpts | undefined
+    let parsedGet: GetOpts | undefined
+    let candidates: Passkey[] = []
     if (op === 'create') {
       const o = parseCreate(pk)
       if ('ok' in o) return reply(o)
       // Сайт просит именно ключ безопасности — это к встроенному WebAuthn.
       if (o.crossPlatform) return reply({ fallback: true })
-      r.create = o
+      parsedCreate = o
     } else {
       const o = parseGet(pk)
       if ('ok' in o) return reply(o)
-      r.get = o
+      parsedGet = o
       const allow = new Set(o.allow.map((d) => b64u(d.id)))
-      r.candidates = live()
+      candidates = live()
         .filter((k) => k.rpId === rpId && (!allow.size || allow.has(k.credId)))
         .sort((a, b) => b.used - a.used || b.created - a.created)
     }
+
+    // Одновременно — один запрос на вкладку: как в Chrome, новый снимает старый (иначе сайты с
+    // авторетраем получали бы серию отказов, а старый запрос ждал бы свой таймаут зря).
+    for (const prev of [...reqs.values()]) {
+      if (prev.wc === wc) finish(prev, fail('AbortError', 'Запрос заменён новым.'))
+    }
+
+    const r: Req = { key, reqId, wc, frame, kind: op, conditional, origin, rpId, create: parsedCreate, get: parsedGet, candidates, done: reply }
     reqs.set(key, r)
     watch(wc)
     if (conditional) {
       // Запрос часто начинается после фокуса/загрузки настроек сайта: обновляем уже открытое поле.
-      ;(frame ?? wc).send('pk:conditional-changed')
+      safeFrameSend(wc, frame, 'pk:conditional-changed')
       // Ждёт выбора в списке у поля входа — дольше обычного, но не вечно: SPA-переход не всегда
       // замечается навигацией, а забытый запрос держал бы вкладку «входящей» до закрытия.
       r.timer = setTimeout(() => finish(r, notAllowed()), 30 * 60_000)
@@ -484,6 +557,10 @@ export function request(wc: WebContents, origin: string | undefined, op: string,
 async function doCreate(r: Req): Promise<Result> {
   const o = r.create!
   const { privateKey, publicKey } = await generate(o.alg)
+  // После асинхронной генерации ключа повторно проверяем, что вкладка и фрейм не ушли на другой сайт.
+  if (r.wc.isDestroyed() || (r.frame && (r.frame.detached || r.frame.origin !== r.origin))) {
+    return notAllowed()
+  }
   // Секрет PRF рождается вместе с ключом: выводы шифрования сайтов считаем от него.
   const prfSecret = o.prf ? crypto.randomBytes(32) : null
   const credId = crypto.randomBytes(16)
@@ -500,9 +577,11 @@ async function doCreate(r: Req): Promise<Result> {
   const cd = clientData('webauthn.create', o.challenge, r)
   const now = Date.now()
   const userHandle = b64u(o.user.id)
-  // Тот же пользователь на том же сайте — новый ключ заменяет старый (так требует WebAuthn).
+  // Тот же пользователь на том же сайте — новый ключ заменяет старый (так требует WebAuthn); чистим prf/blob!
   for (const k of live()) {
-    if (k.rpId === r.rpId && k.userHandle === userHandle) Object.assign(k, { deleted: true, key: '', userName: '', displayName: '', t: now })
+    if (k.rpId === r.rpId && k.userHandle === userHandle) {
+      Object.assign(k, { deleted: true, key: '', prf: undefined, blob: undefined, userName: '', displayName: '', t: now })
+    }
   }
   const pkcs8 = (privateKey.export({ type: 'pkcs8', format: 'der' }) as Buffer).toString('base64')
   data.keys.push({
@@ -515,7 +594,7 @@ async function doCreate(r: Req): Promise<Result> {
     alg: o.alg,
     key: safeStorage.encryptString(pkcs8).toString('base64'),
     ...(prfSecret ? { prf: safeStorage.encryptString(prfSecret.toString('base64')).toString('base64') } : {}),
-    ...(o.largeBlobWrite ? { blob: b64u(o.largeBlobWrite) } : {}),
+    ...(o.largeBlobWrite !== undefined ? { blob: b64u(o.largeBlobWrite) } : {}),
     created: now,
     used: now,
     t: now
@@ -525,7 +604,7 @@ async function doCreate(r: Req): Promise<Result> {
   const ext: Record<string, unknown> = {}
   if (o.credProps) ext.credProps = { rk: true }
   if (o.prf) ext.prf = { enabled: true, ...(o.prfEval && prfSecret ? { results: prfResults(prfSecret, o.prfEval) } : {}) }
-  if (o.largeBlob) ext.largeBlob = { supported: true, ...(o.largeBlobWrite ? { written: true } : {}) }
+  if (o.largeBlob) ext.largeBlob = { supported: true, ...(o.largeBlobWrite !== undefined ? { written: true } : {}) }
   return {
     ok: true,
     cred: {
@@ -562,24 +641,26 @@ const prfSecretOf = (k: Passkey): Buffer | null => {
 
 function doGet(r: Req, k: Passkey): Result {
   const o = r.get!
-  // PRF и largeBlob идут только к ключу того сайта, что и сам вход.
-  if (o.largeBlobWrite) {
-    k.blob = b64u(o.largeBlobWrite)
-    k.t = Math.max(Date.now(), k.t + 1)
-    persist()
-  }
   const authData = Buffer.concat([sha256(r.rpId), Buffer.from([flags(false)]), u32(0)])
   const cd = clientData('webauthn.get', o.challenge, r)
   const sig = sign(k, Buffer.concat([authData, sha256(cd)]))
   if (!sig) return fail('NotAllowedError', 'Ключ не расшифровался — он создан под другой учётной записью Windows.')
-  k.used = Date.now()
-  file.write(data, 1000)
+  // Записываем largeBlob ТОЛЬКО после успешной подписи; поддерживаем и 0-байтовую запись (o.largeBlobWrite !== undefined).
+  if (o.largeBlobWrite !== undefined) {
+    k.blob = b64u(o.largeBlobWrite)
+    k.t = Math.max(Date.now(), k.t + 1)
+    k.used = Date.now()
+    persist()
+  } else {
+    k.used = Date.now()
+    file.write(data, 1000)
+  }
   const ext: Record<string, unknown> = {}
   const secret = prfSecretOf(k)
   const evaluation = o.prfByCredential?.[k.credId] ?? o.prfEval
   if (evaluation) ext.prf = secret ? { results: prfResults(secret, evaluation) } : {}
   if (o.largeBlobRead) ext.largeBlob = { blob: k.blob ?? null }
-  if (o.largeBlobWrite) ext.largeBlob = { written: true }
+  if (o.largeBlobWrite !== undefined) ext.largeBlob = { written: true }
   return {
     ok: true,
     cred: {
@@ -606,25 +687,39 @@ export function answer(promptId: string, action: 'ok' | 'cancel' | 'other', reco
   if (action === 'other') return finish(r, { fallback: true })
   if (r.prompt?.kind === 'exists') return finish(r, fail('InvalidStateError', 'Ключ доступа для этого аккаунта уже есть.'))
   if (r.prompt?.kind === 'none') return finish(r, notAllowed())
-  if (data.pin && !verifyPin(pin)) {
-    // Окно остаётся: интерфейс покажет «неверный PIN», можно попробовать снова.
-    hooks.ui('passkey-pin-wrong', r.prompt?.id)
+
+  const proceed = (): void => {
+    if (!reqs.has(r.key)) return
+    if (r.wc.isDestroyed() || (r.frame && (r.frame.detached || r.frame.origin !== r.origin))) return finish(r, notAllowed())
+    if (r.kind === 'create') {
+      // RSA-ключ создаётся до секунды — асинхронно. Ответ нужен ровно один, поэтому снимаем запрос со
+      // учёта (навигация и новый запрос его больше не тронут) и доставляем результат, когда готов.
+      reqs.delete(r.key)
+      clearTimeout(r.timer)
+      if (r.prompt) hooks.ui('passkey-prompt-close', r.prompt.id)
+      void doCreate(r).then((res) => r.done(res), (e) => r.done(fail('UnknownError', String((e as Error)?.message ?? e))))
+      return
+    }
+    const k = r.candidates.find((x) => x.id === recordId && !x.deleted)
+    // Ключ могли удалить, пока окно висело (например, пришло удаление с другого устройства) — не молчать:
+    // иначе страница ждала бы до таймаута, а кнопка «Войти» выглядела бы мёртвой.
+    if (k) finish(r, doGet(r, k))
+    else finish(r, notAllowed())
+  }
+
+  if (data.pin) {
+    void verifyPin(pin).then((res) => {
+      if (!reqs.has(r.key)) return
+      if (!res.ok) {
+        // Окно остаётся: интерфейс покажет «неверный PIN», можно попробовать снова.
+        hooks.ui('passkey-pin-wrong', r.prompt?.id)
+        return
+      }
+      proceed()
+    })
     return
   }
-  if (r.kind === 'create') {
-    // RSA-ключ создаётся до секунды — асинхронно. Ответ нужен ровно один, поэтому снимаем запрос со
-    // учёта (навигация и новый запрос его больше не тронут) и доставляем результат, когда готов.
-    reqs.delete(r.key)
-    clearTimeout(r.timer)
-    if (r.prompt) hooks.ui('passkey-prompt-close', r.prompt.id)
-    void doCreate(r).then((res) => r.done(res), (e) => r.done(fail('UnknownError', String((e as Error)?.message ?? e))))
-    return
-  }
-  const k = r.candidates.find((x) => x.id === recordId && !x.deleted)
-  // Ключ могли удалить, пока окно висело (например, пришло удаление с другого устройства) — не молчать:
-  // иначе страница ждала бы до таймаута, а кнопка «Войти» выглядела бы мёртвой.
-  if (k) finish(r, doGet(r, k))
-  else finish(r, notAllowed())
+  proceed()
 }
 
 /**
@@ -638,8 +733,10 @@ function signal(origin: string, msg: Record<string, unknown>): Result {
   if (!rpAllowed(rpId, host)) return fail('SecurityError', `Сайт ${host} не может работать с ключами для ${rpId}.`)
   const kind = str(msg.kind, 32)
   const now = Date.now()
+  let dirty = false
   const markDeleted = (k: Passkey): void => {
     Object.assign(k, { deleted: true, key: '', prf: undefined, blob: undefined, userName: '', displayName: '', t: now })
+    dirty = true
   }
   if (kind === 'unknown') {
     const credId = unb64u(msg.credentialId, 1023)
@@ -654,10 +751,16 @@ function signal(origin: string, msg: Record<string, unknown>): Result {
     for (const k of live()) if (k.rpId === rpId && k.userHandle === userHandle && !keep.has(k.credId)) markDeleted(k)
   } else if (kind === 'user') {
     const userHandle = str(msg.userId, 512)
-    for (const k of live())
-      if (k.rpId === rpId && k.userHandle === userHandle) Object.assign(k, { userName: str(msg.name, 200), displayName: str(msg.displayName, 200), t: now })
+    const nextName = str(msg.name, 200)
+    const nextDisplay = str(msg.displayName, 200)
+    for (const k of live()) {
+      if (k.rpId === rpId && k.userHandle === userHandle && (k.userName !== nextName || k.displayName !== nextDisplay)) {
+        Object.assign(k, { userName: nextName, displayName: nextDisplay, t: now })
+        dirty = true
+      }
+    }
   } else return fail('TypeError', 'Неизвестный вид сигнала.')
-  persist()
+  if (dirty) persist()
   return { ok: true, cred: null }
 }
 
@@ -678,6 +781,10 @@ export function useConditional(wc: WebContents, recordId: string): void {
   const r = [...reqs.values()].find((x) => x.wc === wc && x.conditional)
   const k = r?.candidates.find((x) => x.id === recordId && !x.deleted)
   if (!r || !k) return
+  if (r.wc.isDestroyed() || (r.frame && (r.frame.detached || r.frame.origin !== r.origin))) {
+    finish(r, notAllowed())
+    return
+  }
   if (data.pin) {
     r.conditional = false
     r.pinRequired = true
@@ -687,7 +794,7 @@ export function useConditional(wc: WebContents, recordId: string): void {
     return
   }
   finish(r, doGet(r, k))
-  if (!wc.isDestroyed()) (r.frame ?? wc).send('pk:used')
+  safeFrameSend(wc, r.frame, 'pk:used')
 }
 
 // ---------- Менеджер ----------
@@ -701,7 +808,7 @@ export function list(): PasskeyItem[] {
 export function remove(id: string): void {
   const k = data.keys.find((x) => x.id === id)
   if (!k || k.deleted) return
-  Object.assign(k, { deleted: true, key: '', userName: '', displayName: '', t: Date.now() })
+  Object.assign(k, { deleted: true, key: '', prf: undefined, blob: undefined, userName: '', displayName: '', t: Date.now() })
   persist()
 }
 
@@ -731,16 +838,19 @@ export interface PlainPasskey {
 export const isPlainPasskey = (x: object): x is PlainPasskey => (x as { kind?: unknown }).kind === 'passkey'
 
 export function syncExport(): PlainPasskey[] {
-  return data.keys.map((k) => {
+  const out: PlainPasskey[] = []
+  for (const k of data.keys) {
     let key = ''
     if (!k.deleted) {
       try {
         key = Buffer.from(safeStorage.decryptString(Buffer.from(k.key, 'base64')), 'base64').toString('base64url')
       } catch {
-        key = ''
+        // Сбой DPAPI на живом ключе: пропускаем его, чтобы не перезаписать рабочий ключ на других устройствах пустым!
+        continue
       }
+      if (!key) continue
     }
-    return {
+    out.push({
       kind: 'passkey',
       id: k.id,
       t: k.t,
@@ -748,15 +858,16 @@ export function syncExport(): PlainPasskey[] {
       rpId: k.rpId,
       credId: k.credId,
       userHandle: k.userHandle,
-      userName: k.userName,
-      displayName: k.displayName,
+      userName: k.deleted ? '' : k.userName,
+      displayName: k.deleted ? '' : k.displayName,
       alg: k.alg,
       key,
       prf: k.prf && !k.deleted ? prfSecretOf(k)?.toString('base64url') ?? '' : '',
-      blob: k.blob,
+      blob: k.deleted ? undefined : k.blob,
       created: k.created
-    }
-  })
+    })
+  }
+  return out
 }
 
 export function syncApply(items: PlainPasskey[]): void {
@@ -764,7 +875,7 @@ export function syncApply(items: PlainPasskey[]): void {
   for (const r of items) {
     const k = data.keys.find((x) => x.id === r.id)
     if (k && k.t >= r.t) continue
-    if (!r.deleted && (!r.key || !SUPPORTED.includes(r.alg) || typeof r.rpId !== 'string')) continue
+    if (!r.deleted && (typeof r.key !== 'string' || !r.key || !SUPPORTED.includes(r.alg) || typeof r.rpId !== 'string')) continue
     const next: Passkey = {
       id: r.id,
       rpId: r.rpId,
@@ -775,7 +886,7 @@ export function syncApply(items: PlainPasskey[]): void {
       alg: r.alg,
       key: r.deleted ? '' : safeStorage.encryptString(Buffer.from(r.key, 'base64url').toString('base64')).toString('base64'),
       prf: r.deleted || !r.prf ? undefined : safeStorage.encryptString(Buffer.from(r.prf, 'base64url').toString('base64')).toString('base64'),
-      blob: r.blob,
+      blob: r.deleted ? undefined : r.blob,
       created: r.created || r.t,
       used: k?.used ?? 0,
       t: r.t,

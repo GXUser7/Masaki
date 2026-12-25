@@ -1,6 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { AddonSettings, ExtensionInfo } from '../../../shared/types'
-import { syncGlassAll } from '../lib/glass'
 import { YOUCLOUD_URL } from '../lib/youcloud'
 import { hostOf } from '../lib/url'
 import { shapes } from '../lib/shapes'
@@ -60,9 +59,10 @@ export function AddonsPage(): React.JSX.Element {
   }
   const glass = addons.glass
   const setGlass = (patch: Partial<AddonSettings['glass']>): void => {
-    set({ glass: { ...glass, ...patch } })
-    syncGlassAll()
+    const cur = useStore.getState().settings.addons.glass
+    set({ glass: { ...cur, ...patch } })
   }
+  const adblockReqRef = useRef(0)
 
   const [adblockState, setAdblockState] = useState<'idle' | 'loading' | 'error'>('idle')
   const [adblockError, setAdblockError] = useState('')
@@ -127,14 +127,20 @@ export function AddonsPage(): React.JSX.Element {
                     Сила
                     <small>«Сильно» снимает фон и с крупных блоков сайта — так прозрачнее YouTube и подобные</small>
                   </span>
-                  <div className="seg">
+                  <div className="seg" role="radiogroup" aria-label="Сила прозрачности">
                     {(
                       [
                         ['soft', 'Мягко'],
                         ['strong', 'Сильно']
                       ] as const
                     ).map(([v, name]) => (
-                      <button key={v} className={glass.strength === v ? 'on' : ''} onClick={() => setGlass({ strength: v })}>
+                      <button
+                        key={v}
+                        role="radio"
+                        aria-checked={glass.strength === v}
+                        className={glass.strength === v ? 'on' : ''}
+                        onClick={() => setGlass({ strength: v })}
+                      >
                         {glass.strength === v && <Icon name="check" />}
                         {name}
                       </button>
@@ -150,14 +156,20 @@ export function AddonsPage(): React.JSX.Element {
                         : 'Свой цвет сайта под страницей с прозрачностью по ползунку'}
                     </small>
                   </span>
-                  <div className="seg">
+                  <div className="seg" role="radiogroup" aria-label="Режим прозрачности">
                     {(
                       [
                         [true, 'Как у панели'],
                         [false, 'Своя']
                       ] as const
                     ).map(([v, name]) => (
-                      <button key={name} className={glass.match === v ? 'on' : ''} onClick={() => setGlass({ match: v })}>
+                      <button
+                        key={name}
+                        role="radio"
+                        aria-checked={glass.match === v}
+                        className={glass.match === v ? 'on' : ''}
+                        onClick={() => setGlass({ match: v })}
+                      >
                         {glass.match === v && <Icon name="check" />}
                         {name}
                       </button>
@@ -239,13 +251,26 @@ export function AddonsPage(): React.JSX.Element {
           text="Фильтры Ghostery: реклама и трекеры. При первом включении скачиваются списки, дальше они хранятся в профиле."
           on={addons.adblock.enabled}
           onToggle={async (enabled) => {
-            set({ adblock: { enabled } })
-            if (!enabled) return
+            const req = ++adblockReqRef.current
+            if (!enabled) {
+              setAdblockState('idle')
+              setAdblockError('')
+              set({ adblock: { enabled: false } })
+              return
+            }
+            // Включаем через единый путь adblock.set, чтобы не запускать applyAdblock дважды (settings:set + adblock:set).
             setAdblockState('loading')
-            const r = await window.masaki.adblock.set(true)
-            setAdblockState(r.ok ? 'idle' : 'error')
-            setAdblockError(r.error ?? '')
-            if (!r.ok) set({ adblock: { enabled: false } })
+            setAdblockError('')
+            const r = await window.masaki.adblock.set(true).catch((e) => ({ ok: false, error: String(e) }))
+            if (req !== adblockReqRef.current) return
+            if (r.ok) {
+              setAdblockState('idle')
+              set({ adblock: { enabled: true } })
+            } else {
+              setAdblockState('error')
+              setAdblockError(r.error ?? 'Неизвестная ошибка')
+              set({ adblock: { enabled: false } })
+            }
           }}
         >
           {adblockState === 'loading' && <p className="hint addon-body">Скачиваю фильтры…</p>}
@@ -336,7 +361,8 @@ export function AddonsPage(): React.JSX.Element {
                   const r = await window.masaki.extensions.add()
                   if (!r) return
                   if (!r.ok || !r.ext) return setExtError(r.error ?? 'Не удалось загрузить')
-                  if (!addons.extensions.includes(r.ext.path)) set({ extensions: [...addons.extensions, r.ext.path] })
+                  const latestExts = useStore.getState().settings.addons.extensions
+                  if (!latestExts.includes(r.ext.path)) set({ extensions: [...latestExts, r.ext.path] })
                   setExts(await window.masaki.extensions.list())
                 }}
               >

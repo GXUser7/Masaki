@@ -426,25 +426,49 @@ function AutofillSection(): React.JSX.Element {
 /** Строка «PIN-код» в разделе ключей: окно подтверждения спрашивает его, если задан. */
 function PinRow(): React.JSX.Element {
   const [set, setSet] = useState<boolean | null>(null)
-  const [editing, setEditing] = useState(false)
+  const [mode, setMode] = useState<'idle' | 'edit' | 'remove'>('idle')
+  const [cur, setCur] = useState('')
   const [a, setA] = useState('')
   const [b, setB] = useState('')
+  const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   useEffect(() => {
     void window.masaki.passkeys.pinSet().then(setSet)
   }, [])
   if (set === null) return <p className="hint">…</p>
+  const close = (): void => {
+    setMode('idle')
+    setCur('')
+    setA('')
+    setB('')
+    setErr(null)
+  }
   const save = (): void => {
+    if (set && !cur) return setErr('Введите текущий PIN')
     if (a !== b) return setErr('PIN не совпал')
-    void window.masaki.passkeys.setPin(a).then((r) => {
-      if (r.ok) {
-        setSet(!!a)
-        setEditing(false)
-        setA('')
-        setB('')
-        setErr(null)
-      } else setErr(r.error ?? 'Не получилось')
-    })
+    setBusy(true)
+    void window.masaki.passkeys
+      .setPin(a, set ? cur : undefined)
+      .then((r) => {
+        if (r.ok) {
+          setSet(!!a)
+          close()
+        } else setErr(r.error ?? 'Не получилось')
+      })
+      .finally(() => setBusy(false))
+  }
+  const removePin = (): void => {
+    if (!cur) return setErr('Введите текущий PIN')
+    setBusy(true)
+    void window.masaki.passkeys
+      .setPin(null, cur)
+      .then((r) => {
+        if (r.ok) {
+          setSet(false)
+          close()
+        } else setErr(r.error ?? 'Не получилось убрать PIN')
+      })
+      .finally(() => setBusy(false))
   }
   return (
     <div className="pw-row">
@@ -454,23 +478,55 @@ function PinRow(): React.JSX.Element {
       <span className="pw-t">
         <b>PIN-код ключей</b>
         <small>{set ? 'Перед каждым подтверждением окно спросит PIN' : 'Дополнительное подтверждение перед созданием и входом по ключу'}</small>
-        {!editing && err && <small className="err-text">{err}</small>}
+        {mode === 'idle' && err && <small className="err-text">{err}</small>}
       </span>
-      {editing ? (
+      {mode === 'edit' ? (
         <span className="pw-pin-edit">
+          {set && (
+            <input
+              type="password"
+              placeholder="Текущий PIN"
+              value={cur}
+              inputMode="numeric"
+              autoComplete="current-password"
+              aria-label="Текущий PIN"
+              onChange={(e) => (setCur(e.target.value), setErr(null))}
+            />
+          )}
           <input type="password" placeholder="Новый PIN" value={a} inputMode="numeric" autoComplete="new-password" aria-label="Новый PIN" onChange={(e) => (setA(e.target.value), setErr(null))} />
           <input type="password" placeholder="Ещё раз" value={b} inputMode="numeric" autoComplete="new-password" aria-label="Повторите PIN" onChange={(e) => (setB(e.target.value), setErr(null))} onKeyDown={(e) => e.key === 'Enter' && save()} />
           {err && <small className="err-text">{err}</small>}
-          <button className="perm-btn primary" disabled={a.length < 4 || a !== b} onClick={save}>
+          <button className="perm-btn primary" disabled={busy || a.length < 4 || a !== b || (set && !cur)} onClick={save}>
             {set ? 'Сменить' : 'Задать'}
           </button>
-          <button className="perm-btn ghost" onClick={() => (setEditing(false), setErr(null))}>
+          <button className="perm-btn ghost" onClick={close}>
+            Отмена
+          </button>
+        </span>
+      ) : mode === 'remove' ? (
+        <span className="pw-pin-edit">
+          <input
+            type="password"
+            placeholder="Текущий PIN"
+            value={cur}
+            inputMode="numeric"
+            autoComplete="current-password"
+            aria-label="Текущий PIN"
+            autoFocus
+            onChange={(e) => (setCur(e.target.value), setErr(null))}
+            onKeyDown={(e) => e.key === 'Enter' && removePin()}
+          />
+          {err && <small className="err-text">{err}</small>}
+          <button className="perm-btn sy-danger" disabled={busy || !cur} onClick={removePin}>
+            Убрать PIN
+          </button>
+          <button className="perm-btn ghost" onClick={close}>
             Отмена
           </button>
         </span>
       ) : (
         <>
-          <button className="ib" aria-label={set ? 'Сменить PIN' : 'Задать PIN'} title={set ? 'Сменить PIN' : 'Задать PIN'} onClick={() => (setErr(null), setEditing(true))}>
+          <button className="ib" aria-label={set ? 'Сменить PIN' : 'Задать PIN'} title={set ? 'Сменить PIN' : 'Задать PIN'} onClick={() => (setErr(null), setCur(''), setA(''), setB(''), setMode('edit'))}>
             <Icon name="edit" />
           </button>
           {set && (
@@ -478,16 +534,7 @@ function PinRow(): React.JSX.Element {
               className="ib"
               aria-label="Убрать PIN"
               title="Убрать PIN — подтверждение останется, но без кода"
-              onClick={() =>
-                void window.masaki.passkeys.setPin(null).then((r) => {
-                  if (r.ok) {
-                    setSet(false)
-                    setErr(null)
-                  } else {
-                    setErr(r.error ?? 'Не получилось убрать PIN')
-                  }
-                })
-              }
+              onClick={() => (setErr(null), setCur(''), setMode('remove'))}
             >
               <Icon name="delete" />
             </button>

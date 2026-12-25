@@ -24,10 +24,10 @@ export function commandFor(input: KeyInput): Command | null {
       case 'F4':
         return { type: 'close-tab' }
       case 'KeyL':
-        return { type: 'palette', withUrl: true }
+        return shift ? null : { type: 'palette', withUrl: true }
       case 'KeyK':
       case 'KeyE':
-        return { type: 'palette', withUrl: false }
+        return shift ? null : { type: 'palette', withUrl: false }
       case 'KeyB':
         return shift ? { type: 'toggle-clean-view' } : { type: 'toggle-sidebar' }
       case 'Tab':
@@ -42,7 +42,7 @@ export function commandFor(input: KeyInput): Command | null {
       case 'F5':
         return { type: 'reload', hard: true }
       case 'KeyF':
-        return { type: 'find' }
+        return shift ? null : { type: 'find' }
       case 'KeyG':
         return { type: 'find-next', back: shift }
       case 'KeyD':
@@ -67,7 +67,7 @@ export function commandFor(input: KeyInput): Command | null {
       case 'Comma':
         return { type: 'settings' }
       case 'KeyU':
-        return { type: 'view-source' }
+        return shift ? null : { type: 'view-source' }
       case 'KeyP':
         return shift ? null : { type: 'print' }
       case 'KeyI':
@@ -80,7 +80,7 @@ export function commandFor(input: KeyInput): Command | null {
         // Как в Chrome: Ctrl+Shift+N — окно инкогнито. Отдельного «нового окна» у Masaki нет.
         return shift ? { type: 'incognito' } : null
     }
-    if (/^Digit[1-9]$/.test(code)) {
+    if (!shift && /^Digit[1-9]$/.test(code)) {
       const n = Number(code.slice(5))
       return { type: 'tab-index', index: n === 9 ? -1 : n - 1 }
     }

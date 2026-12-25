@@ -13,15 +13,26 @@
 import { app } from 'electron'
 import { autoUpdater, type ProgressInfo, type UpdateInfo } from 'electron-updater'
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import type { UpdateState } from '../shared/types'
 import * as profiles from './profiles'
 
 export const RELEASES = 'https://github.com/GXUser7/Masaki/releases'
-/** Тесты подставляют свой сервер выпусков (latest.yml и установщик рядом) и короткую задержку. */
-const FEED = process.env.MASAKI_UPDATE_URL
-const FIRST_CHECK = Number(process.env.MASAKI_UPDATE_DELAY) || 15_000
 const EVERY = 4 * 60 * 60_000
+
+/** Тестовые env-хуки работают только вне собранного приложения либо при явном временном профиле (update-test). */
+function allowTestEnv(): boolean {
+  if (!app.isPackaged) return true
+  const prof = process.env.MASAKI_PROFILE
+  if (!prof) return false
+  const tmp = path.resolve(os.tmpdir()).toLowerCase()
+  const resolved = path.resolve(prof).toLowerCase()
+  return resolved === tmp || resolved.startsWith(tmp + path.sep)
+}
+
+const feedUrl = (): string | undefined => (allowTestEnv() ? process.env.MASAKI_UPDATE_URL : undefined)
+const firstCheckMs = (): number => (allowTestEnv() && Number(process.env.MASAKI_UPDATE_DELAY)) || 15_000
 
 /** Поставлен установщиком: рядом с exe лежит его деинсталлятор. Иначе это папка сборки — её не обновить. */
 function installed(): boolean {
@@ -36,7 +47,7 @@ function installed(): boolean {
 function modeOf(): Pick<UpdateState, 'mode' | 'note'> {
   if (profiles.currentProfile() !== 'default' || profiles.isIncognito()) return { mode: 'off', note: 'Обновления проверяет и скачивает основной профиль Masaki' }
   // Разработка и автотесты на GitHub не ходят.
-  if (!FEED && (!app.isPackaged || process.env.MASAKI_PROFILE)) return { mode: 'off', note: 'Сборка для разработки — обновления выключены' }
+  if (!feedUrl() && (!app.isPackaged || process.env.MASAKI_PROFILE)) return { mode: 'off', note: 'Сборка для разработки — обновления выключены' }
   if (process.platform === 'win32') {
     return installed()
       ? { mode: 'auto' }
@@ -64,8 +75,9 @@ export function initUpdater(onState: (s: UpdateState) => void): void {
   const { mode, note } = modeOf()
   state = { mode, note, status: 'idle', current: app.getVersion() }
   if (mode === 'off') return
-  if (FEED) {
-    autoUpdater.setFeedURL({ provider: 'generic', url: FEED })
+  const feed = feedUrl()
+  if (feed) {
+    autoUpdater.setFeedURL({ provider: 'generic', url: feed })
     autoUpdater.forceDevUpdateConfig = !app.isPackaged
   }
   autoUpdater.logger = null
@@ -87,8 +99,8 @@ export function initUpdater(onState: (s: UpdateState) => void): void {
     set(manual ? { status: 'error', error: shortError(e) } : { status: state.version ? 'available' : 'idle' })
   })
 
-  setTimeout(() => void check(false), FIRST_CHECK)
-  setInterval(() => void check(false), EVERY)
+  setTimeout(() => void check(false), firstCheckMs()).unref()
+  setInterval(() => void check(false), EVERY).unref()
 }
 
 function shortError(e: Error): string {
@@ -99,7 +111,7 @@ function shortError(e: Error): string {
 
 /** Проверить сейчас. manual — пользователь нажал «Проверить»: тогда и ошибку покажем. */
 export async function check(byHand = true): Promise<void> {
-  if (state.mode === 'off' || state.status === 'downloading' || state.status === 'ready') return
+  if (state.mode === 'off' || state.status === 'checking' || state.status === 'downloading' || state.status === 'ready') return
   manual = byHand
   try {
     await autoUpdater.checkForUpdates()
@@ -109,10 +121,12 @@ export async function check(byHand = true): Promise<void> {
 }
 
 /** «Обновить Masaki»: поставить скачанное и запустить новую версию. Окна закроются как при выходе — сессия сохранится. */
-export function install(): boolean {
+export function install(beforeQuit?: () => void): boolean {
   if (state.mode !== 'auto' || state.status !== 'ready') return false
+  beforeQuit?.()
   // Тест запускает новую версию сам, в своём профиле: установщик запустил бы её с окружением Windows —
   // без MASAKI_PROFILE, то есть в профиле пользователя.
-  autoUpdater.quitAndInstall(true, !process.env.MASAKI_UPDATE_NO_RELAUNCH)
+  const noRelaunch = allowTestEnv() && !!process.env.MASAKI_UPDATE_NO_RELAUNCH
+  autoUpdater.quitAndInstall(true, !noRelaunch)
   return true
 }

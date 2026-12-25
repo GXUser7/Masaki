@@ -1,7 +1,7 @@
 // Профили в меню аккаунта, как в Chrome: у каждого своё окно со своими входами на сайты, вкладками,
 // историей и паролями (src/main/profiles.ts). Имя и аватар профиль берёт у своего аккаунта Google.
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { ProfileInfo } from '../../../shared/types'
 import { useStore } from '../store'
 import { Icon } from './Icon'
@@ -20,13 +20,20 @@ export function ProfilesBlock({ close }: { close: () => void }): React.JSX.Eleme
   const [editing, setEditing] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [removing, setRemoving] = useState<string | null>(null)
+  const [creating, setCreating] = useState(false)
   const [err, setErr] = useState('')
+  const committedRef = useRef(false)
   const api = window.masaki.profiles
-  const reload = (): void => useStore.getState().loadProfiles()
+  const reload = (): Promise<void> => Promise.resolve(useStore.getState().loadProfiles())
   const save = (id: string): void => {
-    if (name.trim()) api.rename(id, name)
+    if (committedRef.current) return
+    committedRef.current = true
+    const trimmed = name.trim()
     setEditing(null)
-    setTimeout(reload, 150)
+    if (!trimmed) return
+    void Promise.resolve(api.rename(id, trimmed))
+      .then(() => reload())
+      .catch((e) => setErr(e instanceof Error ? e.message : 'Не удалось переименовать профиль'))
   }
 
   return (
@@ -43,8 +50,14 @@ export function ProfilesBlock({ close }: { close: () => void }): React.JSX.Eleme
               aria-label="Имя профиля"
               onChange={(e) => setName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') save(p.id)
-                if (e.key === 'Escape') setEditing(null)
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  save(p.id)
+                }
+                if (e.key === 'Escape') {
+                  committedRef.current = true
+                  setEditing(null)
+                }
               }}
               onBlur={() => save(p.id)}
             />
@@ -62,7 +75,7 @@ export function ProfilesBlock({ close }: { close: () => void }): React.JSX.Eleme
                   void api.remove(p.id).then((r) => {
                     setRemoving(null)
                     setErr(r.ok ? '' : (r.error ?? 'Не получилось'))
-                    reload()
+                    void reload()
                   })
                 }
               >
@@ -92,6 +105,8 @@ export function ProfilesBlock({ close }: { close: () => void }): React.JSX.Eleme
               aria-label={`Переименовать «${p.name}»`}
               title="Переименовать"
               onClick={() => {
+                committedRef.current = false
+                setErr('')
                 setName(p.name)
                 setEditing(p.id)
               }}
@@ -109,9 +124,18 @@ export function ProfilesBlock({ close }: { close: () => void }): React.JSX.Eleme
       {err && <p className="err-text pf-err">{err}</p>}
       <button
         className="mi"
+        disabled={creating}
         onClick={() => {
-          void api.create().then(reload)
-          close()
+          setCreating(true)
+          setErr('')
+          void api
+            .create()
+            .then(() => {
+              void reload()
+              close()
+            })
+            .catch((e) => setErr(e instanceof Error ? e.message : 'Не удалось создать профиль'))
+            .finally(() => setCreating(false))
         }}
       >
         <Icon name="add" /> Новый профиль

@@ -2,11 +2,11 @@ import { createElement, useEffect, useRef, useState, type CSSProperties } from '
 import { goBack, goForward } from '../actions'
 import { shapes } from '../lib/shapes'
 import { hostOf } from '../lib/url'
-import { useStore, wv, type Tab } from '../store'
+import { registerGlanceWebview, useStore, wv, type Tab } from '../store'
 import { useMediaArt } from '../lib/iconColor'
 import { mediaAction } from '../lib/youcloud'
 import { Icon } from './Icon'
-import { Grain, ProgressRing, TabFav } from './parts'
+import { Grain, ProgressRing, subscribeCursor, TabFav } from './parts'
 
 const S = useStore.getState
 
@@ -18,7 +18,7 @@ export function TopDragHandle(): React.JSX.Element | null {
   const printOpen = useStore((s) => !!s.printTarget)
   const [open, setOpen] = useState(false)
   const barRef = useRef<HTMLDivElement>(null)
-  const useOsCursor = useRef(false)
+  const useOsCursor = useRef(true)
 
   useEffect(() => {
     if (htmlFullscreen || paletteOpen || printOpen) setOpen(false)
@@ -26,38 +26,38 @@ export function TopDragHandle(): React.JSX.Element | null {
 
   useEffect(() => {
     if (!open) {
-      useOsCursor.current = false
+      useOsCursor.current = true
       return
     }
     let alive = true
+    useOsCursor.current = true
     const onBlur = (): void => setOpen(false)
     window.addEventListener('blur', onBlur)
-    // Сверяем реальный курсор уже после коммита barRef; запас -20px сверху нужен для DWM-отступа развёрнутого окна Windows.
+    const isInside = (p: { x: number; y: number }, padX: number, padY: number): boolean => {
+      const el = barRef.current
+      if (!el || !el.isConnected) return false
+      const r = el.getBoundingClientRect()
+      return p.x >= r.left - padX && p.x <= r.right + padX && p.y >= -20 && p.y <= r.bottom + padY
+    }
+    // Сверяем реальный курсор сразу после коммита barRef: если мышь уже пролетела вниз в webview,
+    // немедленно закрываем панель (а не отключаем поллинг), чтобы -webkit-app-region: drag не залип над сайтом.
     void window.masaki
       .cursor()
       .then((p) => {
-        const el = barRef.current
-        if (!alive || !el) return
-        const r = el.getBoundingClientRect()
-        useOsCursor.current = p.x >= r.left - 24 && p.x <= r.right + 24 && p.y >= -20 && p.y <= r.bottom + 24
+        if (!alive) return
+        if (!isInside(p, 24, 24)) setOpen(false)
       })
       .catch(() => {
-        useOsCursor.current = false
+        if (alive) useOsCursor.current = false
       })
-    const timer = window.setInterval(async () => {
-      if (!useOsCursor.current) return
-      const el = barRef.current
-      if (!el) return
-      const p = await window.masaki.cursor().catch(() => null)
-      if (!alive || !p) return
-      const r = el.getBoundingClientRect()
-      const inside = p.x >= r.left - 14 && p.x <= r.right + 14 && p.y >= -20 && p.y <= r.bottom + 12
-      if (!inside) setOpen(false)
-    }, 100)
+    const unsubCursor = subscribeCursor((p) => {
+      if (!alive || !useOsCursor.current) return
+      if (!isInside(p, 14, 12)) setOpen(false)
+    })
     return () => {
       alive = false
       window.removeEventListener('blur', onBlur)
-      window.clearInterval(timer)
+      unsubCursor()
     }
   }, [open])
 
@@ -94,6 +94,7 @@ export function TopDragHandle(): React.JSX.Element | null {
 export function WinButtons({ className = '' }: { className?: string }): React.JSX.Element {
   const maximized = useStore((s) => s.winMaximized)
   const timer = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(timer.current), [])
   const showSnap = (el: HTMLElement): void => {
     const r = el.getBoundingClientRect()
     const below = r.top < window.innerHeight / 2
@@ -238,18 +239,24 @@ export function TabPreview(): React.JSX.Element | null {
 
 // ---------- Мини-плеер ----------
 
-const PAUSE_JS = `(() => { for (const m of document.querySelectorAll('video, audio')) if (!m.paused) { m.dataset.masakiPaused = '1'; m.pause() } })()`
-const PLAY_JS = `(() => { const list = document.querySelectorAll('[data-masaki-paused]'); for (const m of list) { delete m.dataset.masakiPaused; m.play() } if (!list.length) { const m = document.querySelector('video, audio'); if (m) m.play() } })()`
+const DEEP_MEDIA_WALK = `const walk=(root,fn)=>{if(!root)return;const stack=[root];const seen=new Set();while(stack.length){const r=stack.pop();if(!r||seen.has(r))continue;seen.add(r);for(const m of r.querySelectorAll('video,audio'))fn(m);for(const el of r.querySelectorAll('*')){if(el.shadowRoot)stack.push(el.shadowRoot);if(el.tagName==='IFRAME'){try{if(el.contentDocument)stack.push(el.contentDocument)}catch{}}}}};`
+const PAUSE_JS = `(()=>{${DEEP_MEDIA_WALK}walk(document,m=>{if(!m.paused){m.dataset.masakiPaused='1';m.pause()}})})()`
+const PLAY_JS = `(()=>{${DEEP_MEDIA_WALK}const resumed=[];let first=null;walk(document,m=>{if(!first)first=m;if(m.dataset.masakiPaused){delete m.dataset.masakiPaused;resumed.push(m);Promise.resolve(m.play()).catch(()=>{})}});if(!resumed.length&&first)Promise.resolve(first.play()).catch(()=>{})})()`
 
 function useBackgroundAudio() {
-  const tab = useStore((s) =>
-    s.tabs.find(
+  const tab = useStore((s) => {
+    const bg = s.tabs.filter(
       (t) =>
         t.id !== s.activeId &&
         t.kind === 'web' &&
         (t.audible || t.pausedByUs || (!!t.media?.title && t.media.playing))
     )
-  )
+    return (
+      bg.find((t) => (t.audible || (!!t.media?.title && t.media.playing)) && !t.pausedByUs) ??
+      bg.find((t) => t.pausedByUs) ??
+      bg[0]
+    )
+  })
   const playing = !!tab && (tab.audible || (!!tab.media?.title && tab.media.playing)) && !tab.pausedByUs
   const toggle = (): void => {
     if (!tab) return
@@ -270,17 +277,39 @@ function useBackgroundAudio() {
 const placeOf = (url: string): string => (url.startsWith('file:') ? 'файл на компьютере' : hostOf(url))
 
 /** Где трек, от 0 до 1 (пока играет — раз в секунду); null — сайт не сообщает. */
-function useMediaPos(tab: Tab | undefined, playing: boolean): number | null {
+function useMediaPos(tab: Tab | undefined, playing: boolean, visible: boolean): number | null {
   const position = tab?.media?.position
-  const [now, setNow] = useState(Date.now())
+  const [now, setNow] = useState(() => Date.now())
+  const frozenRef = useRef<{ tabId: string; duration: number; pos: number; at: number; value: number } | null>(null)
+
   useEffect(() => {
-    if (!playing || !position) return
+    if (!playing || !position || !visible) return
+    setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [playing, position])
-  if (!position) return null
-  const at = position.position + (playing ? (Math.max(0, now - position.at) / 1000) * position.rate : 0)
-  return Math.min(1, Math.max(0, at / position.duration))
+  }, [playing, position, visible])
+
+  if (!tab || !position) {
+    frozenRef.current = null
+    return null
+  }
+  const sameSnap =
+    frozenRef.current &&
+    frozenRef.current.tabId === tab.id &&
+    frozenRef.current.duration === position.duration &&
+    frozenRef.current.pos === position.position &&
+    frozenRef.current.at === position.at
+
+  if (playing) {
+    const at = position.position + (Math.max(0, now - position.at) / 1000) * position.rate
+    const value = Math.min(1, Math.max(0, at / position.duration))
+    frozenRef.current = { tabId: tab.id, duration: position.duration, pos: position.position, at: position.at, value }
+    return value
+  }
+  if (sameSnap && frozenRef.current) return frozenRef.current.value
+  const value = Math.min(1, Math.max(0, position.position / position.duration))
+  frozenRef.current = { tabId: tab.id, duration: position.duration, pos: position.position, at: position.at, value }
+  return value
 }
 
 /** Волна M3 Expressive для шкалы трека: период 16 px, 20 циклов — плавно едет по GPU без скачков. */
@@ -312,10 +341,22 @@ function WavyTimeline({ tab, p, playing }: { tab: Tab; p: number; playing: boole
       className={'mp-wave' + (seekable ? ' seek' : '') + (playing ? ' playing' : '') + (drag !== null ? ' drag' : '')}
       style={{ '--mp-p': shown } as CSSProperties}
       role={seekable ? 'slider' : undefined}
+      tabIndex={seekable ? 0 : undefined}
       aria-label={seekable ? 'Позиция трека' : undefined}
       aria-valuemin={seekable ? 0 : undefined}
       aria-valuemax={seekable ? 100 : undefined}
       aria-valuenow={seekable ? Math.round(shown * 100) : undefined}
+      onKeyDown={(e) => {
+        if (!seekable || !position) return
+        let next: number | null = null
+        if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = Math.min(1, shown + 0.05)
+        else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = Math.max(0, shown - 0.05)
+        else if (e.key === 'Home') next = 0
+        else if (e.key === 'End') next = 1
+        if (next === null) return
+        e.preventDefault()
+        mediaAction(tab, 'seekto', next * position.duration)
+      }}
       onPointerDown={(e) => {
         if (!seekable || e.button !== 0) return
         try {
@@ -359,10 +400,13 @@ function WavyTimeline({ tab, p, playing }: { tab: Tab; p: number; playing: boole
  *  Сайт с Media Session (YouCloud, YouTube, SoundCloud…) даёт обложку, название и «следующий».
  *  dock — прозрачным стеклянным островом справа от капсулы в свёрнутом режиме. */
 export function MiniPlayer({ dock = false }: { dock?: boolean }): React.JSX.Element | null {
+  const sidebarCollapsed = useStore((s) => s.settings.sidebarCollapsed)
+  const powerMode = useStore((s) => s.powerMode)
+  const visible = sidebarCollapsed === !!dock && powerMode === 'active'
   const { tab, playing, toggle } = useBackgroundAudio()
   const m = tab?.media
   const art = useMediaArt(m?.artwork || undefined)
-  const p = useMediaPos(tab, playing)
+  const p = useMediaPos(tab, playing, visible)
   if (!tab) return null
   if (!m?.title) {
     return (
@@ -531,20 +575,39 @@ export function Glance(): React.JSX.Element | null {
     setCurrent(url)
     setCanvas(undefined)
     const el = ref.current as Electron.WebviewTag | null
-    if (!el) return
+    if (!el) {
+      registerGlanceWebview(null)
+      return
+    }
+    registerGlanceWebview(el)
     const nav = (e: Event): void => setCurrent((e as Electron.DidNavigateEvent).url)
+    const navInPage = (e: Event): void => {
+      const ev = e as Electron.DidNavigateInPageEvent
+      if (!ev.isMainFrame) return
+      setCurrent(ev.url)
+    }
     const message = (e: Event): void => {
       const m = e as Electron.IpcMessageEvent
+      if (m.channel === 'pw:show') {
+        // В Glance список автозаполнения не рисуется — сразу сбрасываем shown в госте, чтобы стрелки/Enter/Esc не глотались.
+        try {
+          el.send('pw:force-hide')
+        } catch {
+          // webview ещё не готов
+        }
+        return
+      }
       const color = m.args[0]
       if (m.channel === 'page:canvas' && typeof color === 'string' && /^rgb\(\d{1,3},\s*\d{1,3},\s*\d{1,3}\)$/.test(color)) setCanvas(color)
     }
     el.addEventListener('ipc-message', message)
     el.addEventListener('did-navigate', nav)
-    el.addEventListener('did-navigate-in-page', nav)
+    el.addEventListener('did-navigate-in-page', navInPage)
     return () => {
       el.removeEventListener('did-navigate', nav)
-      el.removeEventListener('did-navigate-in-page', nav)
+      el.removeEventListener('did-navigate-in-page', navInPage)
       el.removeEventListener('ipc-message', message)
+      registerGlanceWebview(null)
     }
   }, [url])
   if (!url) return null
@@ -576,7 +639,7 @@ export function Glance(): React.JSX.Element | null {
         {createElement('webview', {
           ref,
           src: url,
-          partition: 'persist:frost', // старое имя сессии: в ней куки и входы, не менять
+          partition: window.masaki.partition || 'persist:frost',
           allowpopups: 'true',
           className: 'gl-wv',
           style: { '--site-canvas': canvas } as CSSProperties & { '--site-canvas'?: string }
@@ -602,8 +665,23 @@ export function SplitDivider(): React.JSX.Element | null {
       <span
         className="split-grip"
         role="separator"
+        tabIndex={0}
         aria-orientation="vertical"
         aria-label="Граница между вкладками"
+        aria-valuemin={20}
+        aria-valuemax={80}
+        aria-valuenow={Math.round(split.ratio * 100)}
+        onKeyDown={(e) => {
+          let next: number | null = null
+          if (e.key === 'ArrowLeft') next = Math.max(0.2, Math.round((split.ratio - 0.05) * 100) / 100)
+          else if (e.key === 'ArrowRight') next = Math.min(0.8, Math.round((split.ratio + 0.05) * 100) / 100)
+          else if (e.key === 'Home') next = 0.2
+          else if (e.key === 'End') next = 0.8
+          else if (e.key === 'Enter' || e.key === ' ') next = 0.5
+          if (next === null) return
+          e.preventDefault()
+          useStore.setState((st) => (st.split ? { split: { ...st.split, ratio: next! } } : {}))
+        }}
         onPointerDown={(e) => {
           if (e.button !== 0) return
           const el = e.currentTarget

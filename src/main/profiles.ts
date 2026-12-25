@@ -34,6 +34,10 @@ let incognito = false
 let sourceDir = ''
 
 const dirOf = (id: string): string => (id === 'default' ? base : path.join(base, 'Profiles', id))
+const incognitoDirOf = (id: string): string =>
+  process.env.MASAKI_PROFILE
+    ? path.join(base, 'Incognito-' + id)
+    : path.join(app.getPath('temp'), 'Masaki Incognito', app.getName() + '-' + id)
 const listFile = (): string => path.join(base, 'profiles.json')
 
 /**
@@ -53,9 +57,7 @@ export function initProfile(baseDir: string, argv: string[]): void {
   if (argv.includes('--incognito')) {
     incognito = true
     sourceDir = dirOf(current)
-    const dir = process.env.MASAKI_PROFILE
-      ? path.join(base, 'Incognito-' + current)
-      : path.join(app.getPath('temp'), 'Masaki Incognito', app.getName() + '-' + current)
+    const dir = incognitoDirOf(current)
     fs.mkdirSync(dir, { recursive: true })
     app.setPath('userData', dir)
   }
@@ -84,26 +86,51 @@ export function prepareIncognito(): void {
     }
   }
   try {
-    for (const name of fs.readdirSync(sourceDir)) {
-      const look = ['settings.json', 'favicons.json', 'window.json'].includes(name) || name.startsWith('custom-wallpaper.')
-      if (look) fs.copyFileSync(path.join(sourceDir, name), path.join(dir, name))
+    const winFile = path.join(sourceDir, 'window.json')
+    if (fs.existsSync(winFile)) fs.copyFileSync(winFile, path.join(dir, 'window.json'))
+    const srcSettings = path.join(sourceDir, 'settings.json')
+    if (fs.existsSync(srcSettings)) {
+      const parsed = JSON.parse(fs.readFileSync(srcSettings, 'utf8')) as Record<string, unknown>
+      // Переносим только интерфейс, избранное и ярлыки — без расширений, зумов и исключений посещённых сайтов.
+      const addons = (parsed.addons && typeof parsed.addons === 'object' ? { ...(parsed.addons as Record<string, unknown>) } : {}) as Record<string, unknown>
+      const glass = (addons.glass && typeof addons.glass === 'object' ? { ...(addons.glass as Record<string, unknown>), exclude: [] } : undefined)
+      const sanitized = {
+        ...parsed,
+        siteZooms: {},
+        addons: {
+          ...addons,
+          ...(glass ? { glass } : {}),
+          extensions: [],
+          pinnedExtensions: [],
+          disabledExtensions: []
+        }
+      }
+      fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(sanitized))
     }
   } catch {
     // у нового профиля настроек ещё нет — будут настройки по умолчанию
   }
 }
 
-/** Закрывается окно инкогнито: удаляем файлы Masaki (вкладки, загрузки, настройки) — Chromium свои держит до выхода. */
+/** Закрывается окно инкогнито: стираем содержимое временной папки целиком (всё, что не держит Chromium). */
 export function wipeIncognitoFiles(): void {
   if (!incognito) return
   const dir = app.getPath('userData')
-  for (const name of fs.readdirSync(dir)) {
-    if (!/\.(json|tmp)$/.test(name) && !name.startsWith('custom-wallpaper.')) continue
-    try {
-      fs.rmSync(path.join(dir, name), { force: true })
-    } catch {
-      // удалится при следующем открытии инкогнито
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      try {
+        fs.rmSync(path.join(dir, name), { recursive: true, force: true })
+      } catch {
+        // активный lockfile Chromium удалится при следующем открытии инкогнито
+      }
     }
+    try {
+      fs.rmdirSync(dir)
+    } catch {
+      // в папке остался только lockfile Chromium
+    }
+  } catch {
+    // папка уже удалена
   }
 }
 
@@ -132,11 +159,35 @@ function read(): Stored[] {
   return list
 }
 
-/** Пишут несколько окон-процессов: атомарно, через временный файл. */
+/** Пишут несколько окон-процессов: атомарно, через временный файл, с повтором при EPERM/EBUSY. */
 function write(list: Stored[]): void {
-  const tmp = `${listFile()}.${process.pid}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify({ v: 1, profiles: list }, null, 1))
-  fs.renameSync(tmp, listFile())
+  const payload = JSON.stringify({ v: 1, profiles: list }, null, 1)
+  const tmp = `${listFile()}.${process.pid}.${Date.now()}.tmp`
+  try {
+    fs.mkdirSync(path.dirname(listFile()), { recursive: true })
+    fs.writeFileSync(tmp, payload)
+    let lastErr: unknown
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        fs.renameSync(tmp, listFile())
+        return
+      } catch (err) {
+        lastErr = err
+        const code = (err as NodeJS.ErrnoException)?.code
+        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') break
+        // Короткая синхронная пауза без блокировки других процессов.
+        const until = Date.now() + 25 * (attempt + 1)
+        while (Date.now() < until) { /* spin */ }
+      }
+    }
+    throw lastErr
+  } catch {
+    try {
+      fs.rmSync(tmp, { force: true })
+    } catch {
+      // уже удалён
+    }
+  }
 }
 
 export function listProfiles(): ProfileInfo[] {
@@ -200,16 +251,45 @@ export function renameProfile(id: string, name: string): void {
   write(list)
 }
 
+/** Проверка блокировки профиля на Windows (lockfile) и POSIX (SingletonLock symlink с PID). */
+async function isProfileLocked(dir: string): Promise<boolean> {
+  if (process.platform === 'win32') {
+    try {
+      await fs.promises.rm(path.join(dir, 'lockfile'), { force: true })
+      return false
+    } catch {
+      return true
+    }
+  }
+  const lockPath = path.join(dir, 'SingletonLock')
+  try {
+    const target = await fs.promises.readlink(lockPath)
+    const m = /-(\d+)$/.exec(target)
+    if (m) {
+      const pid = Number(m[1])
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'EPERM') return true
+        }
+      }
+    }
+    await fs.promises.rm(lockPath, { force: true }).catch(() => undefined)
+    return false
+  } catch {
+    return false
+  }
+}
+
 /**
- * Открытый профиль удалять нельзя: Chromium держит его файлы, удаление прошло бы наполовину. Признак —
- * lockfile в папке профиля: пока Masaki с этим профилем работает, Windows не даёт его удалить.
+ * Открытый профиль удалять нельзя: Chromium держит его файлы, удаление прошло бы наполовину.
  */
 export async function removeProfile(id: string): Promise<{ ok: boolean; error?: string }> {
   if (!ID.test(id) || id === current) return { ok: false, error: 'Этот профиль удалить нельзя' }
   const dir = dirOf(id)
-  try {
-    await fs.promises.rm(path.join(dir, 'lockfile'), { force: true })
-  } catch {
+  if (await isProfileLocked(dir)) {
     return { ok: false, error: 'Профиль открыт в другом окне — закройте его и попробуйте снова' }
   }
   try {
@@ -217,6 +297,7 @@ export async function removeProfile(id: string): Promise<{ ok: boolean; error?: 
   } catch (e) {
     return { ok: false, error: 'Не все файлы профиля удалились: ' + (e instanceof Error ? e.message : String(e)) }
   }
+  await fs.promises.rm(incognitoDirOf(id), { recursive: true, force: true }).catch(() => undefined)
   write(read().filter((p) => p.id !== id))
   return { ok: true }
 }

@@ -164,7 +164,7 @@ try {
   check(regQuery('Software\\RegisteredApplications', REG_NAME).includes(caps), 'Masaki в списке программ Windows (RegisteredApplications)')
   check(regQuery(`${caps}\\FileAssociations`, '.html').includes(`${REG_NAME}HTML`), '.html связан с MasakiTestHTML')
   const cmd = regQuery(`Software\\Classes\\${REG_NAME}URL\\shell\\open\\command`)
-  check(cmd.includes(`"${electron}" "%1"`), 'команда открытия ссылки — exe с адресом')
+  check(cmd.includes(`"${electron}" -- "%1"`), 'команда открытия ссылки — exe с разделителем -- и адресом')
 
   // Выключаем: после перезапуска порт закрыт (сам перезапуск не проверяем — он перезапустил бы без теста).
   await ui.click('button[role="switch"][aria-label="Управление для ИИ"]')

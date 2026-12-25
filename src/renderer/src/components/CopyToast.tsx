@@ -35,14 +35,15 @@ export function CopyToast(): React.JSX.Element | null {
   if (!copied) return null
   const text = copied.text?.replace(/\s+/g, ' ').trim()
   const long = (copied.text?.length ?? 0) > 140
+  const isError = /^(?:не удалось|ошибка|сбой)/i.test(copied.title.trim())
   return (
-    <div key={copied.id} className={'glass copy-toast' + (leaving ? ' out' : '')} role="status" aria-live="polite">
+    <div key={copied.id} className={'glass copy-toast' + (isError ? ' err' : '') + (leaving ? ' out' : '')} role={isError ? 'alert' : 'status'} aria-live="polite">
       <Grain />
       {copied.image ? (
         <img className="ct-img" src={copied.image} alt="" />
       ) : (
-        <span className="ct-ic">
-          <Icon name="check" />
+        <span className={'ct-ic' + (isError ? ' err' : '')}>
+          <Icon name={isError ? 'warn' : 'check'} />
         </span>
       )}
       <span className="ct-t">

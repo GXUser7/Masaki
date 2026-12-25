@@ -214,7 +214,22 @@ function VaultKey({ st }: { st: SyncState }): React.JSX.Element | null {
             <button className="perm-btn ghost" onClick={() => setReset(false)}>
               Нет
             </button>
-            <button className="perm-btn sy-danger" onClick={() => void api.resetVault().then(() => setReset(false))}>
+            <button
+              className="perm-btn sy-danger"
+              disabled={busy}
+              onClick={() => {
+                setBusy(true)
+                setErr(null)
+                void api
+                  .resetVault()
+                  .then((r) => {
+                    if (r.ok) setReset(false)
+                    else setErr(r.error ?? 'Не удалось сбросить сейф паролей')
+                  })
+                  .catch((e) => setErr(e instanceof Error ? e.message : 'Не удалось сбросить сейф паролей'))
+                  .finally(() => setBusy(false))
+              }}
+            >
               Задать новый ключ
             </button>
           </span>

@@ -380,11 +380,20 @@ try {
       await win.waitForTimeout(100)
       assert.equal(await win.locator('.pal-layer').count(), 1, `попытка ${attempt}: без сброса клик по scrim проглочен`)
 
-      // Нажатие клавиши доходит до before-input-event в main -> dndGuard вызывает dragCancel -> приходит dragend!
+      // Модификатор Shift НЕ должен срывать активный drag (используется во время штатного drag-and-drop).
       await app.evaluate(({ BrowserWindow }) => {
         const wc = BrowserWindow.getAllWindows()[0].webContents
         wc.sendInputEvent({ type: 'keyDown', keyCode: 'Shift' })
         wc.sendInputEvent({ type: 'keyUp', keyCode: 'Shift' })
+      })
+      await win.waitForTimeout(160)
+      assert.equal(await win.evaluate(() => window.__dragEndCount), 0, `попытка ${attempt}: модификатор Shift не должен срывать drag`)
+
+      // Обычная клавиша (не модификатор) доходит до before-input-event в main -> dndGuard вызывает dragCancel -> приходит dragend!
+      await app.evaluate(({ BrowserWindow }) => {
+        const wc = BrowserWindow.getAllWindows()[0].webContents
+        wc.sendInputEvent({ type: 'keyDown', keyCode: 'A' })
+        wc.sendInputEvent({ type: 'keyUp', keyCode: 'A' })
       })
       await waitFor(() => win.evaluate(() => window.__dragEndCount > 0), `попытка ${attempt}: dndGuard должен вернуть dragend`, 5000)
 

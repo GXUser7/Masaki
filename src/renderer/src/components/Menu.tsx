@@ -119,12 +119,20 @@ export function ContextMenu(): React.JSX.Element | null {
     const first = ref.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')
     first?.focus({ preventScroll: true })
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') close()
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        close()
+        return
+      }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
       e.preventDefault()
       const items = [...(ref.current?.querySelectorAll<HTMLButtonElement>('button.cm-item:not(:disabled)') ?? [])]
+      if (!items.length) return
       const i = items.indexOf(document.activeElement as HTMLButtonElement)
-      const next = items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]
+      const next =
+        i < 0
+          ? items[e.key === 'ArrowDown' ? 0 : items.length - 1]
+          : items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]
       next?.focus()
     }
     picking.current = false

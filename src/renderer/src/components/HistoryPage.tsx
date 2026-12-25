@@ -175,12 +175,10 @@ const Row = memo(function Row({
   useEffect(() => () => window.clearTimeout(timerRef.current), [])
 
   const copy = (): void => {
-    void navigator.clipboard.writeText(h.url).then(() => {
-      useStore.getState().showCopied({ title: 'Ссылка скопирована', text: h.url })
-      setCopied(true)
-      window.clearTimeout(timerRef.current)
-      timerRef.current = window.setTimeout(() => setCopied(false), 1400)
-    })
+    window.masaki.copyText(h.url, 'Ссылка скопирована')
+    setCopied(true)
+    window.clearTimeout(timerRef.current)
+    timerRef.current = window.setTimeout(() => setCopied(false), 1400)
   }
 
   return (

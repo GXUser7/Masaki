@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type DragEvent, type HTMLAttributes } from 'react'
+import { subscribeCursor } from '../components/parts'
 import { useStore } from '../store'
 
 const LIMIT = 20 * 1024 * 1024
@@ -23,8 +24,45 @@ export async function normalizeSearchImage(source: string): Promise<string | nul
   } catch { return null }
 }
 
+function readBlobAsDataUrl(blob: Blob): Promise<string | null> {
+  if (blob.size > LIMIT) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null)
+    reader.onerror = () => resolve(null)
+    reader.readAsDataURL(blob)
+  })
+}
+
+async function decodeBlobUrl(url: string): Promise<string | null> {
+  try {
+    const res = await fetch(url)
+    if (!res.ok) return null
+    const blob = await res.blob()
+    if (!blob.type.startsWith('image/') && blob.type !== '') return null
+    const dataUrl = await readBlobAsDataUrl(blob)
+    if (!dataUrl) return null
+    return normalizeSearchImage(dataUrl)
+  } catch {
+    return null
+  }
+}
+
 export function canSearchDrop(data: DataTransfer): boolean {
-  return !data.types.includes(INTERNAL_DRAG) && (data.types.includes('Files') || data.types.some((t) => ['text/plain', 'text/uri-list', 'text/html'].includes(t)))
+  if (data.types.includes(INTERNAL_DRAG)) return false
+  if (data.types.some((t) => ['text/plain', 'text/uri-list', 'text/html'].includes(t))) return true
+  if (data.types.includes('Files')) {
+    const items = data.items ? [...data.items].filter((it) => it.kind === 'file') : []
+    if (items.length > 0) {
+      // Если браузер уже сообщил MIME файлов на dragover — не показываем зону сброса для .pdf/.txt/.zip и т.п.
+      return items.some((it) => !it.type || it.type.startsWith('image/'))
+    }
+    if (data.files && data.files.length > 0) {
+      return [...data.files].some((f) => !f.type || f.type.startsWith('image/'))
+    }
+    return true
+  }
+  return false
 }
 
 /** Считываем DataTransfer сразу: после await Chromium уже очищает данные жеста. HTML не вставляем в DOM. */
@@ -32,15 +70,7 @@ export function readSearchDrop(data: DataTransfer): Promise<{ text: string; imag
   const file = [...data.files].find((f) => f.type.startsWith('image/'))
   if (file) {
     if (file.size > LIMIT) return Promise.resolve(null)
-    return new Promise((resolve) => {
-      const reader = new FileReader()
-      reader.onload = () => {
-        if (typeof reader.result !== 'string') return resolve(null)
-        void normalizeSearchImage(reader.result).then((image) => resolve(image ? { text: '', image } : null))
-      }
-      reader.onerror = () => resolve(null)
-      reader.readAsDataURL(file)
-    })
+    return readBlobAsDataUrl(file).then((raw) => (raw ? normalizeSearchImage(raw) : null)).then((image) => (image ? { text: '', image } : null))
   }
   const html = data.getData('text/html').slice(0, 1_000_000)
   const fragment = html ? new DOMParser().parseFromString(html, 'text/html') : null
@@ -49,7 +79,14 @@ export function readSearchDrop(data: DataTransfer): Promise<{ text: string; imag
   const uri = data.getData('text/uri-list').split(/\r?\n/).find((s) => s && !s.startsWith('#')) ?? ''
   const text = (data.getData('text/plain') || uri).trim().slice(0, 10_000)
   const imageUrl = src || (/^data:image\//i.test(uri || text) ? uri || text : '')
-  if (imageUrl && /^(https?:\/\/|data:image\/|blob:https?:\/\/)/i.test(imageUrl)) {
+  if (imageUrl && /^blob:/i.test(imageUrl)) {
+    // blob: из рендерера декодируем прямо здесь в data:image/png — main-процесс ses.fetch('blob:') его не прочитает.
+    return decodeBlobUrl(imageUrl).then((image) => (image ? { text: '', image } : null))
+  }
+  if (imageUrl && /^(https?:\/\/|data:image\/)/i.test(imageUrl)) {
+    if (/^data:image\//i.test(imageUrl)) {
+      return normalizeSearchImage(imageUrl).then((image) => (image ? { text: '', image } : null))
+    }
     return window.masaki.searchImage(imageUrl)
       .then((image) => image ? normalizeSearchImage(image) : null)
       .then((image) => image ? { text: '', image } : null)
@@ -104,32 +141,24 @@ export function useSearchDrop(): { active: boolean; props: HTMLAttributes<HTMLEl
     window.addEventListener('mousemove', onMove, true)
     window.addEventListener('pointerdown', end, true)
     window.addEventListener('mousedown', end, true)
-    // Для настоящего жеста мыши (не синтетических DragEvent из тестов) сверяемся с курсором:
+    // Для настоящего жеста мыши (не синтетических DragEvent из тестов) используем общий поллер курсора:
     // при быстром уходе обратно в webview или за окно Chromium иногда не присылает dragleave.
-    let alive = true
-    const timer = trustedRef.current
-      ? window.setInterval(async () => {
+    const unsubCursor = trustedRef.current
+      ? subscribeCursor(({ x, y }) => {
           const el = hostRef.current
           if (!el || !el.isConnected) {
-            if (alive) end()
+            end()
             return
           }
           if (performance.now() - lastOverRef.current < 180) return
-          try {
-            const { x, y } = await window.masaki.cursor()
-            if (!alive) return
-            const r = el.getBoundingClientRect()
-            const pad = 16
-            const inside = x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
-            if (!inside) end()
-          } catch {
-            // игнорируем единичный сбой опроса курсора
-          }
-        }, 180)
+          const r = el.getBoundingClientRect()
+          const pad = 16
+          const inside = x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
+          if (!inside) end()
+        })
       : undefined
     return () => {
-      alive = false
-      if (timer !== undefined) window.clearInterval(timer)
+      unsubCursor?.()
       window.removeEventListener('pointermove', onMove, true)
       window.removeEventListener('mousemove', onMove, true)
       window.removeEventListener('pointerdown', end, true)

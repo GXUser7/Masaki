@@ -72,16 +72,16 @@ try {
   pk.answer(pk.prompts()[0].id, 'ok'); const created = JSON.parse(await creating)
   assert.equal(created.cred.clientExtensionResults.prf.enabled, true)
   assert.equal(typeof created.cred.clientExtensionResults.prf.results.first, 'string')
-  pk.setPin('1234')
+  assert.equal((await pk.setPin('1234')).ok, true)
   let settled = false
   const get = pk.request(wc, 'https://site.example', 'get', JSON.stringify({ id: 'get', mediation: 'conditional', publicKey: { challenge: pub.challenge } })).then((r) => { settled = true; return JSON.parse(r) })
   const record = pk.conditionalItems(wc)[0]
   pk.useConditional(wc, record.id)
   assert.equal(pk.prompts()[0].pinRequired, true)
-  pk.answer(pk.prompts()[0].id, 'ok', record.id, 'wrong'); await Promise.resolve(); assert.equal(settled, false)
+  pk.answer(pk.prompts()[0].id, 'ok', record.id, 'wrong'); await new Promise((r) => setTimeout(r, 80)); assert.equal(settled, false)
   pk.answer(pk.prompts()[0].id, 'ok', record.id, '1234'); const assertion = await get; assert.equal(assertion.ok, true)
   console.log('OK: conditional-вход требует правильный PIN')
-  pk.setPin(null)
+  assert.equal((await pk.setPin(null, '1234')).ok, true)
   const beforeWrite = pk.syncExport()[0].t
   const keyOptions = { challenge: pub.challenge, allowCredentials: [{ type: 'public-key', id: created.cred.id }] }
   const writing = pk.request(wc, 'https://site.example', 'get', JSON.stringify({ id: 'write', publicKey: { ...keyOptions, extensions: { largeBlob: { write: 'YmxvYi10ZXN0' } } } }))

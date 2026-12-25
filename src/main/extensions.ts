@@ -24,7 +24,7 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { inflateRawSync } from 'node:zlib'
+import { createInflateRaw } from 'node:zlib'
 import { ElectronChromeExtensions } from 'electron-chrome-extensions'
 import { installChromeWebStore, installExtension, uninstallExtension } from 'electron-chrome-web-store'
 import type {
@@ -63,10 +63,20 @@ interface Hooks {
 let hooks: Hooks
 let crx: ElectronChromeExtensions | null = null
 let storeDir = ''
+let localPkgDir = ''
 /** Пока Masaki сам сообщает библиотеке о вкладках, её «выбрать вкладку» не должно дёргать интерфейс. */
 let internal = false
-/** Ждут вкладку, которую попросило создать расширение (chrome.tabs.create). */
-const waiting: ((wc: WebContents) => void)[] = []
+/** Ждут вкладку, которую попросило создать расширение (chrome.tabs.create): сопоставляем по URL, чтобы не схватить чужую вкладку. */
+interface PendingTabOpen {
+  expectedUrl: string
+  resolve: (wc: WebContents) => void
+  reject: (err: Error) => void
+  timer: NodeJS.Timeout
+}
+const waiting: PendingTabOpen[] = []
+/** Открытые окна identity.launchWebAuthFlow: закрываем все на before-quit, чтобы не блокировали выход. */
+const activeAuthWindows = new Set<BrowserWindow>()
+let authQuitHooked = false
 
 /** Каждому расширению запоминаем отложенное событие жизненного цикла (install / update / startup). */
 const pendingLifecycle = new Map<string, { installed?: { reason: 'install' | 'update'; previousVersion?: string }; startup?: boolean }>()
@@ -99,26 +109,92 @@ function extensionPreloadPath(): string {
   return fs.existsSync(unpacked) ? unpacked : rel
 }
 
+function isAllowedExtNavUrl(rawUrl: string, extId?: string): string | null {
+  try {
+    const base = extId ? `chrome-extension://${extId}/` : undefined
+    const u = base ? new URL(rawUrl, base) : new URL(rawUrl)
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.href
+    if (u.href === 'about:blank') return u.href
+    if (extId && u.protocol === 'chrome-extension:' && u.hostname === extId) return u.href
+    return null
+  } catch {
+    return null
+  }
+}
+
+function normalizeMatchUrl(raw: string): string {
+  try {
+    const u = new URL(raw)
+    u.hash = ''
+    return u.href
+  } catch {
+    return raw
+  }
+}
+
+function claimWaitingTab(wc: WebContents, hintUrl?: string): void {
+  if (!waiting.length || wc.isDestroyed()) return
+  const currentUrl = normalizeMatchUrl(hintUrl || wc.getURL() || '')
+  let idx = -1
+  if (currentUrl) {
+    idx = waiting.findIndex((w) => w.expectedUrl === currentUrl || (w.expectedUrl === 'about:blank' && currentUrl === 'about:blank'))
+  }
+  if (idx < 0 && !currentUrl) return
+  if (idx < 0 && currentUrl && currentUrl !== 'about:blank') {
+    // Разрешаем сопоставление по хосту/пути (например, редирект или добавление завершающего слэша).
+    try {
+      const cu = new URL(currentUrl)
+      idx = waiting.findIndex((w) => {
+        try {
+          const wu = new URL(w.expectedUrl)
+          return wu.origin === cu.origin && wu.pathname.replace(/\/$/, '') === cu.pathname.replace(/\/$/, '')
+        } catch {
+          return false
+        }
+      })
+    } catch {
+      // не URL
+    }
+  }
+  if (idx < 0) return
+  const [entry] = waiting.splice(idx, 1)
+  clearTimeout(entry.timer)
+  entry.resolve(wc)
+}
+
 /** Новая вкладка по просьбе расширения: интерфейс откроет её, а webContents придёт в trackTab. */
 function openTab(url: string, background: boolean): Promise<WebContents> {
+  const safeUrl = isAllowedExtNavUrl(url) ?? (url.startsWith('chrome-extension://') ? url : null)
+  if (!safeUrl) return Promise.reject(new Error('Недопустимый URL для создания вкладки'))
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const i = waiting.indexOf(done)
-      if (i >= 0) waiting.splice(i, 1)
-      reject(new Error('Вкладка не открылась'))
-    }, 10_000)
-    const done = (wc: WebContents): void => {
-      clearTimeout(timer)
-      resolve(wc)
+    const entry: PendingTabOpen = {
+      expectedUrl: normalizeMatchUrl(safeUrl),
+      resolve,
+      reject,
+      timer: setTimeout(() => {
+        const i = waiting.indexOf(entry)
+        if (i >= 0) waiting.splice(i, 1)
+        reject(new Error('Вкладка не открылась'))
+      }, 10_000)
     }
-    waiting.push(done)
-    hooks.send({ type: 'open-url', url, background, eager: true })
+    waiting.push(entry)
+    hooks.send({ type: 'open-url', url: safeUrl, background, eager: true })
   })
 }
 
 export async function initExtensions(h: Hooks): Promise<void> {
   hooks = h
   storeDir = path.join(app.getPath('userData'), 'Extensions')
+  localPkgDir = path.join(app.getPath('userData'), 'LocalExtensions')
+  if (!authQuitHooked) {
+    authQuitHooked = true
+    app.once('before-quit', () => {
+      for (const w of [...activeAuthWindows]) {
+        if (!w.isDestroyed()) w.destroy()
+      }
+      activeAuthWindows.clear()
+    })
+  }
   await extNet.initExtNet({
     onBadgeCount: (extId, tabId, text) => {
       try {
@@ -132,9 +208,8 @@ export async function initExtensions(h: Hooks): Promise<void> {
         // бадж расширения может быть неинициализирован или вкладка уже закрылась
       }
     },
-    onWebRequestEvent: (extId, listenerId, event, details, reqId) => {
-      sendToExtension(extId, 'ext:wr-event', listenerId, event, details, reqId)
-    },
+    onWebRequestEvent: (extId, listenerId, event, details, reqId, target) =>
+      sendToExtensionTarget(extId, 'ext:wr-event', target, listenerId, event, details, reqId),
     onTopologyChanged: h.onWebRequestTopologyChanged
   })
 
@@ -153,7 +228,8 @@ export async function initExtensions(h: Hooks): Promise<void> {
       if (!wc.isDestroyed()) hooks.send({ type: 'close-wc', wcId: wc.id })
     },
     async createWindow(details) {
-      const urls = Array.isArray(details.url) ? details.url : details.url ? [details.url] : []
+      const rawUrls = Array.isArray(details.url) ? details.url : details.url ? [details.url] : []
+      const urls = rawUrls.filter((u) => typeof u === 'string' && (/^https?:\/\//i.test(u) || /^chrome-extension:\/\/[a-p]{32}\//i.test(u) || u === 'about:blank'))
       // Окно-«попап» (вход, мастер настройки) — отдельным окном, как в Chrome; обычное окно — вкладками.
       if (details.type === 'popup' || details.type === 'panel') {
         const w = new BrowserWindow({
@@ -301,6 +377,15 @@ export async function initExtensions(h: Hooks): Promise<void> {
   ElectronChromeExtensions.handleCRXProtocol(session.defaultSession)
   const ext = h.session.extensions
   ext.on('extension-loaded', (_e, extension) => {
+    // Отключённые расширения снимаем сразу, не будя их Service Worker и не фиксируя onInstalled.
+    if (h.disabled().includes(extension.id)) {
+      try {
+        ext.removeExtension(extension.id)
+      } catch {
+        // могло уже выгрузиться
+      }
+      return
+    }
     onExtensionLoaded(h.session, extension)
     h.changed()
   })
@@ -315,7 +400,7 @@ export async function initExtensions(h: Hooks): Promise<void> {
     session: h.session,
     extensionsPath: storeDir,
     autoUpdate: true,
-    // Отключённые расширения ниже снимаем; распакованные Masaki загружает сам (настройка addons.extensions).
+    // Отключённые расширения фильтруем в extension-loaded; распакованные Masaki загружает сам (addons.extensions).
     loadExtensions: true,
     allowUnpackedExtensions: false,
     minimumManifestVersion: 2,
@@ -332,7 +417,6 @@ export async function initExtensions(h: Hooks): Promise<void> {
   })
 
   for (const id of h.disabled()) if (ext.getExtension(id)) ext.removeExtension(id)
-  for (const loaded of ext.getAllExtensions()) onExtensionLoaded(h.session, loaded)
 }
 
 function runningWorker(
@@ -351,34 +435,82 @@ function runningWorker(
   }
 }
 
-function sendToExtension(extId: string, channel: string, ...args: unknown[]): void {
-  if (!hooks?.session) return
+async function sendToExtensionTarget(
+  extId: string,
+  channel: string,
+  target: { wcId?: number; swScope?: string } | undefined,
+  ...args: unknown[]
+): Promise<number> {
+  if (!hooks?.session) return 0
   const ses = hooks.session
   const prefix = `chrome-extension://${extId}/`
+
+  // 1) Подписчик из конкретной страницы расширения (popup/options/background page) — шлём ТОЛЬКО туда.
+  if (typeof target?.wcId === 'number') {
+    const wc = webContents.fromId(target.wcId)
+    if (wc && !wc.isDestroyed() && wc.session === ses && wc.getURL().startsWith(prefix)) {
+      try {
+        wc.send(channel, ...args)
+        return 1
+      } catch {
+        return 0
+      }
+    }
+    return 0
+  }
+
+  // 2) Подписчик из MV3 Service Worker: шлём только в этот SW; если уснул — пробуем разбудить.
+  const scope = target?.swScope || prefix
+  const deliverToSw = (): number => {
+    let sws: Record<string, Electron.ServiceWorkerInfo>
+    try {
+      sws = ses.serviceWorkers.getAllRunning()
+    } catch {
+      return 0
+    }
+    let delivered = 0
+    for (const [key, info] of Object.entries(sws)) {
+      if (info?.scope !== scope) continue
+      const sw = runningWorker(ses, key, info)
+      if (!sw) continue
+      try {
+        sw.send(channel, ...args)
+        delivered++
+      } catch {
+        // воркер остановлен
+      }
+    }
+    return delivered
+  }
+
+  if (target?.swScope) {
+    const sent = deliverToSw()
+    if (sent > 0) return sent
+    try {
+      await Promise.race([
+        ses.serviceWorkers.startWorkerForScope(scope),
+        new Promise<void>((_, rej) => setTimeout(() => rej(new Error('sw-wake-timeout')), 800))
+      ])
+    } catch {
+      return 0
+    }
+    return deliverToSw()
+  }
+
+  // Fallback (без указания цели): считаем живых получателей без дублирования на чужие контексты.
+  let count = deliverToSw()
+  if (count > 0) return count
   for (const wc of webContents.getAllWebContents()) {
     if (!wc.isDestroyed() && wc.session === ses && wc.getURL().startsWith(prefix)) {
       try {
         wc.send(channel, ...args)
+        count++
       } catch {
         // страница могла закрыться
       }
     }
   }
-  let sws: Record<string, Electron.ServiceWorkerInfo>
-  try {
-    sws = ses.serviceWorkers.getAllRunning()
-  } catch {
-    return
-  }
-  for (const [key, info] of Object.entries(sws)) {
-    if (info?.scope !== prefix) continue
-    const sw = runningWorker(ses, key, info)
-    try {
-      sw?.send(channel, ...args)
-    } catch {
-      // воркер остановлен
-    }
-  }
+  return count
 }
 
 function onExtensionLoaded(ses: Session, extension: Electron.Extension): void {
@@ -610,24 +742,81 @@ function isolatedUserScriptWrapper(code: string): string {
   return `;(() => {\n${code}\n})();`
 }
 
+// ---------- Проверка разрешений manifest.json (permissions и host_permissions) ----------
+
+function extPermissions(ext: Electron.Extension): Set<string> {
+  const m = ext.manifest as Manifest | undefined
+  const out = new Set<string>()
+  for (const p of m?.permissions ?? []) if (typeof p === 'string') out.add(p)
+  return out
+}
+
+function extHostPatterns(ext: Electron.Extension): string[] {
+  const m = ext.manifest as Manifest | undefined
+  const out: string[] = []
+  for (const h of m?.host_permissions ?? []) if (typeof h === 'string') out.push(h)
+  // В MV2 host-паттерны могут лежать внутри permissions.
+  for (const p of m?.permissions ?? []) {
+    if (typeof p === 'string' && (p === '<all_urls>' || p.includes('://'))) out.push(p)
+  }
+  return out
+}
+
+export function hasPermission(ext: Electron.Extension, ...anyOf: string[]): boolean {
+  const perms = extPermissions(ext)
+  return anyOf.some((p) => perms.has(p))
+}
+
+export function hasHostAccess(ext: Electron.Extension, targetUrl: string, allowActiveTab = false): boolean {
+  if (!/^https?:/i.test(targetUrl)) return false
+  if (allowActiveTab && hasPermission(ext, 'activeTab')) return true
+  const patterns = extHostPatterns(ext)
+  return patterns.some((p) => matchPatternToRegex(p)?.test(targetUrl))
+}
+
+function hasAnyHostAccess(ext: Electron.Extension): boolean {
+  return extHostPatterns(ext).length > 0
+}
+
+function canUseDnr(ext: Electron.Extension): boolean {
+  const m = ext.manifest as (Manifest & { declarative_net_request?: unknown }) | undefined
+  return (
+    hasPermission(ext, 'declarativeNetRequest', 'declarativeNetRequestWithHostAccess', 'declarativeNetRequestFeedback') ||
+    !!m?.declarative_net_request
+  )
+}
+
+function canUseWebRequest(ext: Electron.Extension): boolean {
+  return hasPermission(ext, 'webRequest', 'webRequestBlocking')
+}
+
 async function runUserScriptsForPhase(wc: WebContents, phase: 'document_start' | 'document_end' | 'document_idle'): Promise<void> {
   if (wc.isDestroyed()) return
-  const url = wc.getURL()
-  if (!/^https?:/i.test(url)) return
+  const mainUrl = wc.getURL()
+  if (!/^https?:/i.test(mainUrl)) return
   for (const ext of hooks.session.extensions.getAllExtensions()) {
+    if (!hasPermission(ext, 'userScripts')) continue
     const scripts = extNet.getStoredState(ext.id).userScripts
     if (!scripts?.length) continue
     for (const script of scripts) {
       const runAt = script.runAt ?? 'document_idle'
-      if (runAt !== phase || !userScriptMatchesUrl(script, url)) continue
-      for (const css of readScriptSources(ext.path, script.css)) {
-        void wc.insertCSS(css, { cssOrigin: 'user' }).catch(() => undefined)
+      if (runAt !== phase) continue
+      const frames = script.allFrames ? wc.mainFrame.framesInSubtree : [wc.mainFrame]
+      const matchedFrames = frames.filter((frame) => {
+        if (frame.detached) return false
+        const fUrl = frame === wc.mainFrame ? mainUrl : frame.url
+        return !!fUrl && userScriptMatchesUrl(script, fUrl) && hasHostAccess(ext, fUrl)
+      })
+      if (!matchedFrames.length) continue
+      if (matchedFrames.includes(wc.mainFrame)) {
+        for (const css of readScriptSources(ext.path, script.css)) {
+          void wc.insertCSS(css, { cssOrigin: 'user' }).catch(() => undefined)
+        }
       }
       for (const code of readScriptSources(ext.path, script.js)) {
-        const frames = script.allFrames ? wc.mainFrame.framesInSubtree : [wc.mainFrame]
         const wrapped = script.world === 'MAIN' ? code : isolatedUserScriptWrapper(code)
-        for (const frame of frames) {
-          void frame.executeJavaScript(wrapped, false).catch(() => undefined)
+        for (const frame of matchedFrames) {
+          if (!frame.detached) void frame.executeJavaScript(wrapped, false).catch(() => undefined)
         }
       }
     }
@@ -661,38 +850,67 @@ async function getSystemFontList(): Promise<{ fontId: string; displayName: strin
 
 // ---------- IPC расширений (DNR, webRequest, жизненный цикл, ext:api) ----------
 
-function callerExtension(ses: Session, event: { type?: string; sender?: WebContents; serviceWorker?: { scope?: string } }, extId?: string): Electron.Extension | null {
-  if (!extId) {
-    try {
-      const rawUrl = event.type === 'service-worker' ? event.serviceWorker?.scope : event.sender?.getURL?.()
-      if (rawUrl) {
-        const u = new URL(rawUrl)
-        if (u.protocol === 'chrome-extension:') extId = u.hostname
-      }
-    } catch {
-      return null
-    }
+interface ExtIpcEvent {
+  type?: string
+  sender?: WebContents
+  senderFrame?: Electron.WebFrameMain | null
+  serviceWorker?: { scope?: string }
+}
+
+/**
+ * Извлекает id расширения ИСКЛЮЧИТЕЛЬНО из проверенного источника IPC (senderFrame.url или serviceWorker.scope).
+ * Переданный рендерером extId НИКОГДА не используется для авторизации — это закрывает подмену extId.
+ */
+export function verifiedExtIdFromEvent(event: ExtIpcEvent | null | undefined): string | null {
+  if (!event) return null
+  try {
+    const rawUrl = event.type === 'service-worker' ? event.serviceWorker?.scope : event.senderFrame?.url || event.sender?.getURL?.()
+    if (!rawUrl) return null
+    const u = new URL(rawUrl)
+    if (u.protocol !== 'chrome-extension:' || !/^[a-p]{32}$/.test(u.hostname)) return null
+    return u.hostname
+  } catch {
+    return null
   }
-  return extId ? ses.extensions.getExtension(extId) ?? null : null
+}
+
+function callerExtension(ses: Session, event: ExtIpcEvent): Electron.Extension | null {
+  const verifiedId = verifiedExtIdFromEvent(event)
+  if (!verifiedId) return null
+  if (event.type !== 'service-worker' && event.sender && event.sender.session !== ses) return null
+  return ses.extensions.getExtension(verifiedId) ?? null
+}
+
+function wrTargetFromEvent(event: ExtIpcEvent): { wcId?: number; swScope?: string } | undefined {
+  if (event.type === 'service-worker' && event.serviceWorker?.scope) {
+    return { swScope: event.serviceWorker.scope }
+  }
+  if (event.sender && !event.sender.isDestroyed()) {
+    return { wcId: event.sender.id }
+  }
+  return undefined
 }
 
 function registerExtensionIpc(ses: Session): void {
-  const onLifecycleReady = (_e: unknown, extId: unknown) => {
-    if (typeof extId !== 'string' || !extId) return null
-    const pending = pendingLifecycle.get(extId)
+  const onLifecycleReady = (e: ExtIpcEvent) => {
+    const ext = callerExtension(ses, e)
+    if (!ext) return null
+    const pending = pendingLifecycle.get(ext.id)
     if (!pending) return null
-    pendingLifecycle.delete(extId)
+    pendingLifecycle.delete(ext.id)
     return pending
   }
-  const onDnrSync = (e: { type?: string; sender?: WebContents; serviceWorker?: { scope?: string } }, extId: unknown, payload: unknown) => {
-    const ext = callerExtension(ses, e, typeof extId === 'string' ? extId : undefined)
-    if (!ext || !payload || typeof payload !== 'object') return false
+  const onDnrSync = (e: ExtIpcEvent, _extId: unknown, payload: unknown) => {
+    const ext = callerExtension(ses, e)
+    if (!ext || !canUseDnr(ext) || !payload || typeof payload !== 'object') return false
     extNet.syncDnrFromExtension(ext, payload as Parameters<typeof extNet.syncDnrFromExtension>[1])
     return true
   }
-  const onDnrMatched = (e: { type?: string; sender?: WebContents; serviceWorker?: { scope?: string } }, extId: unknown, filter: unknown) => {
-    const ext = callerExtension(ses, e, typeof extId === 'string' ? extId : undefined)
-    if (!ext) return { rulesMatchedInfo: [] }
+  const onDnrMatched = (e: ExtIpcEvent, _extId: unknown, filter: unknown) => {
+    const ext = callerExtension(ses, e)
+    if (!ext || !hasPermission(ext, 'declarativeNetRequestFeedback', 'declarativeNetRequest', 'declarativeNetRequestWithHostAccess')) {
+      return { rulesMatchedInfo: [] }
+    }
     return {
       rulesMatchedInfo: extNet.getMatchedRulesForExtension(
         ext.id,
@@ -700,33 +918,38 @@ function registerExtensionIpc(ses: Session): void {
       )
     }
   }
-  const onWrAdd = (e: { type?: string; sender?: WebContents; serviceWorker?: { scope?: string } }, extId: unknown, payload: unknown) => {
-    const ext = callerExtension(ses, e, typeof extId === 'string' ? extId : undefined)
-    if (!ext || !payload || typeof payload !== 'object') return
-    extNet.registerWebRequestListener(ext.id, payload as Parameters<typeof extNet.registerWebRequestListener>[1])
+  const onWrAdd = (e: ExtIpcEvent, _extId: unknown, payload: unknown) => {
+    const ext = callerExtension(ses, e)
+    if (!ext || !canUseWebRequest(ext) || !payload || typeof payload !== 'object') return
+    const p = payload as Parameters<typeof extNet.registerWebRequestListener>[1]
+    // Блокирующие слушатели требуют webRequestBlocking (или webRequest в MV2/MV3 с host_permissions)
+    if (!hasAnyHostAccess(ext) && !hasPermission(ext, 'webRequestBlocking')) return
+    extNet.registerWebRequestListener(ext.id, p, wrTargetFromEvent(e))
   }
-  const onWrRemove = (e: { type?: string; sender?: WebContents; serviceWorker?: { scope?: string } }, extId: unknown, listenerId: unknown) => {
-    const ext = callerExtension(ses, e, typeof extId === 'string' ? extId : undefined)
+  const onWrRemove = (e: ExtIpcEvent, _extId: unknown, listenerId: unknown) => {
+    const ext = callerExtension(ses, e)
     if (!ext) return
     extNet.unregisterWebRequestListener(ext.id, typeof listenerId === 'string' ? listenerId : undefined)
   }
-  const onWrAnswer = (_e: unknown, reqId: unknown, res: unknown) => {
-    if (typeof reqId === 'string') extNet.answerWebRequestBlocking(reqId, res)
+  const onWrAnswer = (e: ExtIpcEvent, reqId: unknown, res: unknown) => {
+    const ext = callerExtension(ses, e)
+    if (!ext || typeof reqId !== 'string') return
+    extNet.answerWebRequestBlocking(reqId, res, ext.id)
   }
-  const onExtApi = async (e: { type?: string; sender?: WebContents; serviceWorker?: { scope?: string } }, extId: unknown, method: unknown, ...args: unknown[]) => {
-    const ext = callerExtension(ses, e, typeof extId === 'string' ? extId : undefined)
+  const onExtApi = async (e: ExtIpcEvent, _extId: unknown, method: unknown, ...args: unknown[]) => {
+    const ext = callerExtension(ses, e)
     if (!ext || typeof method !== 'string') return undefined
     return dispatchExtApi(ses, ext, method, args)
   }
 
   // Обработчики для страниц расширений (frame через ipcMain)
-  ipcMain.handle('ext:lifecycle-ready', onLifecycleReady)
-  ipcMain.handle('ext:dnr-sync', onDnrSync)
-  ipcMain.handle('ext:dnr-matched', onDnrMatched)
-  ipcMain.on('ext:wr-add', onWrAdd)
-  ipcMain.on('ext:wr-remove', onWrRemove)
-  ipcMain.on('ext:wr-answer', onWrAnswer)
-  ipcMain.handle('ext:api', onExtApi)
+  ipcMain.handle('ext:lifecycle-ready', (e) => onLifecycleReady(e))
+  ipcMain.handle('ext:dnr-sync', (e, extId, payload) => onDnrSync(e, extId, payload))
+  ipcMain.handle('ext:dnr-matched', (e, extId, filter) => onDnrMatched(e, extId, filter))
+  ipcMain.on('ext:wr-add', (e, extId, payload) => onWrAdd(e, extId, payload))
+  ipcMain.on('ext:wr-remove', (e, extId, listenerId) => onWrRemove(e, extId, listenerId))
+  ipcMain.on('ext:wr-answer', (e, reqId, res) => onWrAnswer(e, reqId, res))
+  ipcMain.handle('ext:api', (e, extId, method, ...args) => onExtApi(e, extId, method, ...args))
 
   // В Electron 44 IPC из Service Worker (serviceWorker.ipc) НЕ доходит до глобального ipcMain —
   // нужно подключаться к sw.ipc каждого запускающегося воркера chrome-extension://!
@@ -735,7 +958,7 @@ function registerExtensionIpc(ses: Session): void {
   const hookWorker = (sw: Electron.ServiceWorkerMain | undefined): void => {
     if (!sw?.scope?.startsWith('chrome-extension://') || hookedWorkers.has(sw)) return
     hookedWorkers.add(sw)
-    sw.ipc.handle('ext:lifecycle-ready', (e, extId) => onLifecycleReady(e, extId))
+    sw.ipc.handle('ext:lifecycle-ready', (e) => onLifecycleReady(e))
     sw.ipc.handle('ext:dnr-sync', (e, extId, payload) => onDnrSync(e, extId, payload))
     sw.ipc.handle('ext:dnr-matched', (e, extId, filter) => onDnrMatched(e, extId, filter))
     sw.ipc.on('ext:wr-add', (e, extId, payload) => onWrAdd(e, extId, payload))
@@ -761,7 +984,7 @@ function registerExtensionIpc(ses: Session): void {
   })
 }
 
-async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: string, args: unknown[]): Promise<unknown> {
+export async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: string, args: unknown[]): Promise<unknown> {
   const store = (crx as unknown as {
     ctx?: {
       store?: {
@@ -789,26 +1012,40 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
   const getTab = (tabId?: unknown): WebContents | undefined =>
     typeof tabId === 'number' ? store.ctx?.store?.getTabById(tabId) : store.ctx?.store?.getActiveTabOfCurrentWindow()
 
+  const requirePerm = (...anyOf: string[]): void => {
+    if (!hasPermission(ext, ...anyOf)) {
+      throw new Error(`Расширению не хватает разрешения: ${anyOf.join(' / ')}`)
+    }
+  }
+
   switch (method) {
     case 'dnr.getEnabledRulesets':
+      if (!canUseDnr(ext)) return []
       return extNet.getEnabledRulesetsForExtension(ext.id)
     case 'dnr.getDisabledRuleIds':
+      if (!canUseDnr(ext)) return []
       return extNet.getDisabledRuleIdsForExtension(ext.id, String((args[0] as { rulesetId?: string } | undefined)?.rulesetId ?? ''))
 
     case 'fontSettings.getFontList':
+      requirePerm('fontSettings')
       return getSystemFontList()
     case 'fontSettings.getFont':
+      requirePerm('fontSettings')
       return { fontId: '', levelOfControl: 'controllable_by_this_extension' }
     case 'fontSettings.setFont':
     case 'fontSettings.clearFont':
     case 'fontSettings.setDefaultFontSize':
     case 'fontSettings.setDefaultFixedFontSize':
     case 'fontSettings.setMinimumFontSize':
+      requirePerm('fontSettings')
       return undefined
 
     case 'tabs.captureVisibleTab': {
       const target = getTab()
       if (!target || target.isDestroyed()) return undefined
+      if (!hasHostAccess(ext, target.getURL(), true)) {
+        throw new Error('Для captureVisibleTab нужно разрешение activeTab или доступ к хосту вкладки')
+      }
       const opts = (typeof args[1] === 'object' ? args[1] : typeof args[0] === 'object' ? args[0] : {}) as {
         format?: 'png' | 'jpeg'
         quality?: number
@@ -823,8 +1060,9 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
       const props = (typeof args[0] === 'object' ? args[0] : args[1]) as { url?: string; muted?: boolean; active?: boolean } | undefined
       const tab = getTab(tabId)
       if (!tab || tab.isDestroyed()) return undefined
-      if (props?.url && !/^(chrome|javascript):/i.test(props.url)) {
-        const targetUrl = new URL(props.url, ext.url).href
+      if (props?.url) {
+        const targetUrl = isAllowedExtNavUrl(props.url, ext.id)
+        if (!targetUrl) throw new Error('Недопустимая схема URL для tabs.update')
         // Не роняем промис при прерванном переходе (ERR_ABORTED) или редиректе
         await tab.loadURL(targetUrl).catch(() => undefined)
       }
@@ -847,7 +1085,9 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
     case 'tabs.duplicate': {
       const tab = getTab(args[0])
       if (!tab || tab.isDestroyed()) return undefined
-      const created = await store.ctx?.store?.createTab({ url: tab.getURL(), active: true })
+      const safeDup = isAllowedExtNavUrl(tab.getURL(), ext.id)
+      if (!safeDup) return undefined
+      const created = await store.ctx?.store?.createTab({ url: safeDup, active: true })
       return created ? store.api?.tabs?.getTabDetails(created) : undefined
     }
 
@@ -861,6 +1101,9 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
       }
       const tab = getTab(tabId)
       if (!tab || tab.isDestroyed() || !details) return undefined
+      if (!hasHostAccess(ext, tab.getURL(), true)) {
+        throw new Error('Нет доступа к сайту для tabs.insertCSS')
+      }
       let css = details.code
       if (!css && details.file) {
         try {
@@ -890,6 +1133,7 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
       const tabId = typeof args[0] === 'number' ? args[0] : undefined
       const tab = getTab(tabId)
       if (!tab || tab.isDestroyed()) return undefined
+      if (!hasHostAccess(ext, tab.getURL(), true)) return undefined
       const keys = insertedCss.get(tab.id)?.get(ext.id)
       if (keys?.length) {
         for (const k of keys) await tab.removeInsertedCSS(k).catch(() => undefined)
@@ -902,6 +1146,7 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
       return 'und'
 
     case 'contextMenus.update': {
+      requirePerm('contextMenus', 'menus')
       const id = String(args[0] ?? '')
       const props = (args[1] ?? {}) as Record<string, unknown>
       const itemMap = store.api?.contextMenus?.menus?.get(ext.id)
@@ -944,9 +1189,10 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
     case 'extension.isAllowedIncognitoAccess':
       return false
     case 'extension.isAllowedFileSchemeAccess':
-      return true
+      return false
 
     case 'notifications.create': {
+      requirePerm('notifications')
       const id = typeof args[0] === 'string' ? args[0] : randomUUID()
       const opts = (typeof args[0] === 'object' ? args[0] : args[1]) as {
         title?: string
@@ -969,6 +1215,7 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
     }
 
     case 'userScripts.register': {
+      requirePerm('userScripts')
       const scripts = Array.isArray(args[0]) ? (args[0] as extNet.StoredUserScript[]) : []
       const prev = extNet.getStoredState(ext.id).userScripts ?? []
       const map = new Map(prev.map((s) => [s.id, s]))
@@ -978,6 +1225,7 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
     }
 
     case 'userScripts.unregister': {
+      requirePerm('userScripts')
       const filter = (args[0] ?? {}) as { ids?: string[] }
       const prev = extNet.getStoredState(ext.id).userScripts ?? []
       const next = filter.ids?.length ? prev.filter((s) => !filter.ids!.includes(s.id)) : []
@@ -986,6 +1234,7 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
     }
 
     case 'userScripts.update': {
+      requirePerm('userScripts')
       const updates = Array.isArray(args[0]) ? (args[0] as extNet.StoredUserScript[]) : []
       const prev = extNet.getStoredState(ext.id).userScripts ?? []
       const map = new Map(prev.map((s) => [s.id, s]))
@@ -995,12 +1244,14 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
     }
 
     case 'userScripts.getScripts': {
+      requirePerm('userScripts')
       const filter = (args[0] ?? {}) as { ids?: string[] }
       const list = extNet.getStoredState(ext.id).userScripts ?? []
       return filter.ids?.length ? list.filter((s) => filter.ids!.includes(s.id)) : list
     }
 
     case 'userScripts.configureWorld': {
+      requirePerm('userScripts')
       const opts = (args[0] ?? {}) as { worldId?: string; csp?: string; messaging?: boolean }
       const prev = extNet.getStoredState(ext.id).userScriptWorld ?? {}
       prev[opts.worldId ?? ''] = { csp: opts.csp, messaging: opts.messaging }
@@ -1009,11 +1260,13 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
     }
 
     case 'userScripts.getWorldConfigurations': {
+      requirePerm('userScripts')
       const map = extNet.getStoredState(ext.id).userScriptWorld ?? {}
       return Object.entries(map).map(([worldId, cfg]) => ({ ...(worldId ? { worldId } : {}), ...cfg }))
     }
 
     case 'userScripts.resetWorldConfiguration': {
+      requirePerm('userScripts')
       const worldId = typeof args[0] === 'string' ? args[0] : ''
       const prev = extNet.getStoredState(ext.id).userScriptWorld ?? {}
       delete prev[worldId]
@@ -1022,9 +1275,13 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
     }
 
     case 'userScripts.execute': {
+      requirePerm('userScripts')
       const inj = (args[0] ?? {}) as { target?: { tabId?: number }; world?: 'MAIN' | 'USER_SCRIPT'; js?: { file?: string; code?: string }[] }
       const tab = getTab(inj.target?.tabId)
       if (!tab || tab.isDestroyed()) return []
+      if (!hasHostAccess(ext, tab.getURL())) {
+        throw new Error('Нет доступа к хосту вкладки для userScripts.execute')
+      }
       const results: { result: unknown }[] = []
       for (const code of readScriptSources(ext.path, inj.js)) {
         const wrapped = inj.world === 'MAIN' ? code : isolatedUserScriptWrapper(code)
@@ -1035,32 +1292,59 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
     }
 
     case 'identity.launchWebAuthFlow': {
+      requirePerm('identity')
       const opts = (args[0] ?? {}) as { url?: string; interactive?: boolean }
       if (!opts.url) throw new Error('Требуется url для launchWebAuthFlow')
-      const redirectPrefix = `https://${ext.id}.chromiumapp.org`
+      let parsedUrl: URL
+      try {
+        parsedUrl = new URL(opts.url)
+      } catch {
+        throw new Error('Некорректный URL для launchWebAuthFlow')
+      }
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        throw new Error('launchWebAuthFlow разрешает только http(s) URL')
+      }
+      const interactive = opts.interactive !== false
+      // Точная проверка origin с завершающим слэшем, чтобы https://<extId>.chromiumapp.org.evil.com не прошёл.
+      const redirectOrigin = `https://${ext.id}.chromiumapp.org`
+      const redirectPrefix = `${redirectOrigin}/`
       return new Promise<string>((resolve, reject) => {
         const authWin = new BrowserWindow({
-          show: opts.interactive !== false && !testHeadless,
+          show: interactive && !testHeadless,
           width: 520,
           height: 680,
           parent: hooks.win() ?? undefined,
           autoHideMenuBar: true,
           webPreferences: { session: ses, sandbox: true, contextIsolation: true }
         })
+        activeAuthWindows.add(authWin)
         let settled = false
+        let timer: NodeJS.Timeout | undefined
         const done = (err: Error | null, res?: string): void => {
           if (settled) return
           settled = true
-          if (!authWin.isDestroyed()) authWin.close()
+          if (timer) clearTimeout(timer)
+          activeAuthWindows.delete(authWin)
+          if (!authWin.isDestroyed()) authWin.destroy()
           if (err) reject(err)
           else resolve(res!)
         }
         const checkUrl = (target: string): boolean => {
-          if (target.startsWith(redirectPrefix)) {
+          if (target === redirectOrigin || target.startsWith(redirectPrefix)) {
             done(null, target)
             return true
           }
           return false
+        }
+        if (!interactive) {
+          timer = setTimeout(() => done(new Error('Таймаут неинтерактивной авторизации')), 15_000)
+          timer.unref?.()
+          authWin.webContents.on('did-finish-load', () => {
+            if (!settled) done(new Error('Требуется интерактивный вход пользователя'))
+          })
+          authWin.webContents.on('did-fail-load', () => {
+            if (!settled) done(new Error('Не удалось загрузить страницу авторизации'))
+          })
         }
         authWin.webContents.on('will-redirect', (ev, u) => {
           if (checkUrl(u)) ev.preventDefault()
@@ -1069,33 +1353,39 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
           if (checkUrl(u)) ev.preventDefault()
         })
         authWin.on('closed', () => done(new Error('Пользователь закрыл окно авторизации')))
-        void authWin.loadURL(opts.url!).catch((err) => done(err instanceof Error ? err : new Error(String(err))))
+        void authWin.loadURL(parsedUrl.href).catch((err) => done(err instanceof Error ? err : new Error(String(err))))
       })
     }
 
     case 'sidePanel.setOptions': {
+      requirePerm('sidePanel')
       const opts = (args[0] ?? {}) as { path?: string; enabled?: boolean }
       const prev = extNet.getStoredState(ext.id).sidePanel ?? {}
       extNet.updateStoredState(ext.id, { sidePanel: { ...prev, ...opts } })
       return undefined
     }
     case 'sidePanel.getOptions':
+      requirePerm('sidePanel')
       return extNet.getStoredState(ext.id).sidePanel ?? { enabled: false }
     case 'sidePanel.setPanelBehavior': {
+      requirePerm('sidePanel')
       const opts = (args[0] ?? {}) as { openPanelOnActionClick?: boolean }
       const prev = extNet.getStoredState(ext.id).sidePanel ?? {}
       extNet.updateStoredState(ext.id, { sidePanel: { ...prev, ...opts } })
       return undefined
     }
     case 'sidePanel.getPanelBehavior':
+      requirePerm('sidePanel')
       return { openPanelOnActionClick: !!extNet.getStoredState(ext.id).sidePanel?.openPanelOnActionClick }
     case 'sidePanel.open': {
+      requirePerm('sidePanel')
       const rel = extNet.getStoredState(ext.id).sidePanel?.path ?? (ext.manifest as { side_panel?: { default_path?: string } })?.side_panel?.default_path
       if (rel) hooks.send({ type: 'open-url', url: `chrome-extension://${ext.id}/${rel.replace(/^\//, '')}`, eager: true })
       return undefined
     }
 
     case 'history.search': {
+      requirePerm('history')
       const q = ((args[0] ?? {}) as { text?: string; maxResults?: number }).text?.toLowerCase() ?? ''
       const max = ((args[0] ?? {}) as { maxResults?: number }).maxResults ?? 100
       const list = hooks.historyList?.() ?? []
@@ -1106,16 +1396,20 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
         .map((h, idx) => ({ id: String(idx), url: h.url, title: h.title, lastVisitTime: h.time, visitCount: 1 }))
     }
     case 'history.deleteAll':
+      requirePerm('history')
       hooks.clearHistory?.()
       return undefined
     case 'history.getVisits':
+      requirePerm('history')
       return []
     case 'history.addUrl':
     case 'history.deleteUrl':
     case 'history.deleteRange':
+      requirePerm('history')
       return undefined
 
     case 'bookmarks.get': {
+      requirePerm('bookmarks')
       const id = String(args[0] ?? '')
       const favs = hooks.favoritesList?.() ?? []
       const idx = /^fav-(\d+)$/.exec(id)?.[1]
@@ -1126,17 +1420,20 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
       return []
     }
     case 'bookmarks.getRecent': {
+      requirePerm('bookmarks')
       const count = typeof args[0] === 'number' ? args[0] : 20
       const favs = hooks.favoritesList?.() ?? []
       return favs.slice(-count).reverse().map((f, i) => ({ id: `fav-${i}`, parentId: '1', title: f.title, url: f.url }))
     }
     case 'bookmarks.getTree':
     case 'bookmarks.getChildren': {
+      requirePerm('bookmarks')
       const favs = hooks.favoritesList?.() ?? []
       const children = favs.map((f, i) => ({ id: `fav-${i}`, parentId: '1', index: i, title: f.title, url: f.url }))
       return [{ id: '0', title: '', children: [{ id: '1', parentId: '0', index: 0, title: 'Избранное', children }] }]
     }
     case 'bookmarks.search': {
+      requirePerm('bookmarks')
       const arg = args[0]
       const q = (typeof arg === 'string' ? arg : (arg as { query?: string })?.query ?? '').toLowerCase()
       return (hooks.favoritesList?.() ?? [])
@@ -1144,8 +1441,9 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
         .map((f, i) => ({ id: `fav-${i}`, title: f.title, url: f.url }))
     }
     case 'bookmarks.create': {
+      requirePerm('bookmarks')
       const d = (args[0] ?? {}) as { title?: string; url?: string }
-      if (d.url && hooks.favoritesList && hooks.setFavorites) {
+      if (d.url && /^https?:\/\//i.test(d.url) && hooks.favoritesList && hooks.setFavorites) {
         const list = hooks.favoritesList()
         hooks.setFavorites([...list, { title: d.title || d.url, url: d.url }])
         return { id: `fav-${list.length}`, title: d.title || d.url, url: d.url }
@@ -1154,12 +1452,15 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
     }
     case 'bookmarks.update':
     case 'bookmarks.remove':
+      requirePerm('bookmarks')
       return undefined
 
     case 'topSites.get':
+      requirePerm('topSites')
       return (hooks.favoritesList?.() ?? []).slice(0, 12).map((f) => ({ url: f.url, title: f.title }))
 
     case 'downloads.search': {
+      requirePerm('downloads')
       const list = (await hooks.downloadsList?.()) ?? []
       return list.map((d, i) => ({
         id: i + 1,
@@ -1171,29 +1472,42 @@ async function dispatchExtApi(ses: Session, ext: Electron.Extension, method: str
       }))
     }
     case 'downloads.download': {
+      requirePerm('downloads')
       const d = (args[0] ?? {}) as { url?: string }
-      const target = hooks.win()?.webContents ?? webContents.getAllWebContents().find((c) => !c.isDestroyed())
-      if (d.url && target) target.downloadURL(d.url)
+      if (d.url && /^https?:\/\//i.test(d.url)) {
+        // Качаем через сессию вкладок (а не defaultSession главного окна), чтобы работали куки и обработчик загрузок Masaki.
+        ses.downloadURL(d.url)
+      }
       return 1
     }
     case 'downloads.showDefaultFolder':
+      requirePerm('downloads')
       void shell.openPath(app.getPath('downloads'))
       return undefined
 
     case 'browsingData.removeCache':
+      requirePerm('browsingData')
       await ses.clearCache()
       return undefined
     case 'browsingData.removeCookies':
+      requirePerm('browsingData')
       await ses.clearStorageData({ storages: ['cookies'] })
       return undefined
     case 'browsingData.removeLocalStorage':
+      requirePerm('browsingData')
       await ses.clearStorageData({ storages: ['localstorage'] })
       return undefined
+    case 'browsingData.removeHistory':
+      requirePerm('browsingData')
+      hooks.clearHistory?.()
+      return undefined
     case 'browsingData.remove':
+      requirePerm('browsingData')
       await ses.clearStorageData()
       return undefined
 
     case 'search.query': {
+      requirePerm('search')
       const q = ((args[0] ?? {}) as { text?: string }).text ?? ''
       if (q) hooks.searchQuery?.('https://www.google.com/search?q=' + encodeURIComponent(q))
       return undefined
@@ -1208,12 +1522,25 @@ export function trackTab(wc: WebContents): void {
   const w = hooks.win()
   if (!w || w.isDestroyed()) return
   quiet(() => crx!.addTab(wc, w))
-  wc.on('did-start-navigation', () => void runUserScriptsForPhase(wc, 'document_start'))
+  // Не запускаем document_start на pre-commit did-start-navigation (там ещё старый DOM предыдущей страницы):
+  // используем did-commit-navigation / did-navigate для свежего документа, затем dom-ready и did-finish-load.
+  wc.on('did-navigate', () => void runUserScriptsForPhase(wc, 'document_start'))
   wc.on('dom-ready', () => void runUserScriptsForPhase(wc, 'document_end'))
   wc.on('did-finish-load', () => void runUserScriptsForPhase(wc, 'document_idle'))
   wc.once('destroyed', () => extNet.resetTabDnrState(wc.id))
-  const next = waiting.shift()
-  if (next) next(wc)
+
+  // Сопоставляем открытую вкладку с ожидающим chrome.tabs.create по URL (а не слепым waiting.shift()).
+  if (waiting.length) {
+    claimWaitingTab(wc)
+    if (waiting.length) {
+      const onStart = (_ev: unknown, navUrl: string, _inPlace: boolean, isMainFrame: boolean): void => {
+        if (!isMainFrame) return
+        claimWaitingTab(wc, navUrl)
+      }
+      wc.once('did-start-navigation', onStart)
+      wc.once('destroyed', () => wc.removeListener('did-start-navigation', onStart))
+    }
+  }
 }
 
 /** Интерфейс переключил вкладку — расширения узнают об этом (chrome.tabs.onActivated, кнопки). */
@@ -1225,8 +1552,43 @@ export function selectTab(wcId: number): void {
 
 // ---------- Установка расширений из локальных файлов (.crx / .zip) ----------
 
-/** Распаковка ZIP из буфера на встроенном node:zlib (без внешних зависимостей и path traversal). */
-function extractZipEntries(buf: Buffer): { name: string; data: Buffer }[] {
+const MAX_ZIP_ENTRIES = 4000
+const MAX_ZIP_TOTAL_BYTES = 150 * 1024 * 1024
+const MAX_ZIP_ENTRY_BYTES = 50 * 1024 * 1024
+
+/** Ограниченная потоковая распаковка deflate-потока с защитой от zip-бомб (прерывается до OOM). */
+function boundedInflateRaw(raw: Buffer, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const inf = createInflateRaw()
+    const chunks: Buffer[] = []
+    let total = 0
+    let done = false
+    const fail = (err: Error): void => {
+      if (done) return
+      done = true
+      inf.destroy()
+      reject(err)
+    }
+    inf.on('data', (chunk: Buffer) => {
+      total += chunk.length
+      if (total > maxBytes) {
+        fail(new Error('Архив превышает допустимый размер после распаковки (zip-бомба).'))
+        return
+      }
+      chunks.push(chunk)
+    })
+    inf.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))))
+    inf.on('end', () => {
+      if (done) return
+      done = true
+      resolve(Buffer.concat(chunks, total))
+    })
+    inf.end(raw)
+  })
+}
+
+/** Распаковка ZIP из буфера на потоковом node:zlib с жёсткими лимитами числа файлов, размеров и границ буфера. */
+export async function extractZipEntries(buf: Buffer): Promise<{ name: string; data: Buffer }[]> {
   let eocd = -1
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
     if (buf.readUInt32LE(i) === 0x06054b50) {
@@ -1236,18 +1598,25 @@ function extractZipEntries(buf: Buffer): { name: string; data: Buffer }[] {
   }
   if (eocd < 0) throw new Error('Архив повреждён: не найден заголовок ZIP.')
   const entriesCount = buf.readUInt16LE(eocd + 10)
+  if (entriesCount > MAX_ZIP_ENTRIES) {
+    throw new Error(`Слишком много файлов в архиве (${entriesCount} > ${MAX_ZIP_ENTRIES}).`)
+  }
   let cdOffset = buf.readUInt32LE(eocd + 16)
   const out: { name: string; data: Buffer }[] = []
+  let totalDecompressed = 0
+
   for (let i = 0; i < entriesCount; i++) {
     if (cdOffset + 46 > buf.length || buf.readUInt32LE(cdOffset) !== 0x02014b50) {
       throw new Error('Повреждена таблица файлов ZIP.')
     }
     const method = buf.readUInt16LE(cdOffset + 10)
     const compSize = buf.readUInt32LE(cdOffset + 20)
+    const uncompSize = buf.readUInt32LE(cdOffset + 24)
     const nameLen = buf.readUInt16LE(cdOffset + 28)
     const extraLen = buf.readUInt16LE(cdOffset + 30)
     const commentLen = buf.readUInt16LE(cdOffset + 32)
     const localOffset = buf.readUInt32LE(cdOffset + 42)
+    if (cdOffset + 46 + nameLen > buf.length) throw new Error('Повреждено имя файла в таблице ZIP.')
     const name = buf.subarray(cdOffset + 46, cdOffset + 46 + nameLen).toString('utf8')
     cdOffset += 46 + nameLen + extraLen + commentLen
     if (name.endsWith('/')) continue
@@ -1257,64 +1626,239 @@ function extractZipEntries(buf: Buffer): { name: string; data: Buffer }[] {
     const locNameLen = buf.readUInt16LE(localOffset + 26)
     const locExtraLen = buf.readUInt16LE(localOffset + 28)
     const dataStart = localOffset + 30 + locNameLen + locExtraLen
+    if (dataStart < 0 || compSize < 0 || dataStart + compSize > buf.length) {
+      throw new Error('Повреждённый диапазон данных записи ZIP.')
+    }
+    const remainingBudget = MAX_ZIP_TOTAL_BYTES - totalDecompressed
+    const entryBudget = Math.min(MAX_ZIP_ENTRY_BYTES, remainingBudget)
+    if (entryBudget <= 0 || uncompSize > MAX_ZIP_ENTRY_BYTES || uncompSize > remainingBudget) {
+      throw new Error('Архив превышает допустимый размер после распаковки.')
+    }
     const raw = buf.subarray(dataStart, dataStart + compSize)
-    const data = method === 0 ? Buffer.from(raw) : method === 8 ? inflateRawSync(raw) : null
-    if (!data) throw new Error(`Неподдерживаемый метод сжатия ZIP: ${method}`)
+    let data: Buffer
+    if (method === 0) {
+      if (raw.length > entryBudget) throw new Error('Архив превышает допустимый размер.')
+      data = Buffer.from(raw)
+    } else if (method === 8) {
+      data = await boundedInflateRaw(raw, entryBudget)
+    } else {
+      throw new Error(`Неподдерживаемый метод сжатия ZIP: ${method}`)
+    }
+    totalDecompressed += data.length
+    if (totalDecompressed > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error('Архив превышает общий лимит распаковки.')
+    }
     out.push({ name, data })
   }
   return out
 }
 
-/** Распаковать .crx (CRX2/CRX3) или .zip в папку Extensions/<id>/<version>_0 и загрузить в сессию. */
-export async function installPackageFile(filePath: string): Promise<{ ok: boolean; ext?: ExtensionInfo; error?: string }> {
+/** Извлечь DER публичного ключа из protobuf-заголовка CRX3 (CrxFileHeader -> sha256_with_rsa[0].public_key / signed_header_data.crx_id). */
+function readProtoVarint(buf: Buffer, pos: number): { val: number; next: number } | null {
+  let val = 0
+  let shift = 0
+  let p = pos
+  while (p < buf.length && shift <= 35) {
+    const b = buf[p++]
+    val += (b & 0x7f) * 2 ** shift
+    if ((b & 0x80) === 0) return { val, next: p }
+    shift += 7
+  }
+  return null
+}
+
+function crx3PublicKeyOrId(headerBuf: Buffer): { publicKey?: Buffer; crxId?: Buffer } {
+  let pos = 0
+  let publicKey: Buffer | undefined
+  let crxId: Buffer | undefined
+  while (pos < headerBuf.length) {
+    const tag = readProtoVarint(headerBuf, pos)
+    if (!tag) break
+    pos = tag.next
+    const fieldNum = tag.val >>> 3
+    const wireType = tag.val & 7
+    if (wireType === 0) {
+      const v = readProtoVarint(headerBuf, pos)
+      if (!v) break
+      pos = v.next
+    } else if (wireType === 2) {
+      const len = readProtoVarint(headerBuf, pos)
+      if (!len || pos + len.val > headerBuf.length) break
+      const slice = headerBuf.subarray(len.next, len.next + len.val)
+      pos = len.next + len.val
+      // field 2: sha256_with_rsa (AsymmetricKeyProof { field 1: bytes public_key }), field 3: sha256_with_ecdsa
+      if ((fieldNum === 2 || fieldNum === 3) && !publicKey) {
+        let p2 = 0
+        while (p2 < slice.length) {
+          const t2 = readProtoVarint(slice, p2)
+          if (!t2) break
+          p2 = t2.next
+          const fn2 = t2.val >>> 3
+          const wt2 = t2.val & 7
+          if (wt2 === 2) {
+            const l2 = readProtoVarint(slice, p2)
+            if (!l2 || l2.next + l2.val > slice.length) break
+            if (fn2 === 1) {
+              publicKey = slice.subarray(l2.next, l2.next + l2.val)
+              break
+            }
+            p2 = l2.next + l2.val
+          } else if (wt2 === 0) {
+            const v2 = readProtoVarint(slice, p2)
+            if (!v2) break
+            p2 = v2.next
+          } else break
+        }
+      } else if (fieldNum === 10000 && !crxId) {
+        // signed_header_data (SignedData { field 1: bytes crx_id (16 bytes) })
+        let p2 = 0
+        while (p2 < slice.length) {
+          const t2 = readProtoVarint(slice, p2)
+          if (!t2) break
+          p2 = t2.next
+          if ((t2.val & 7) === 2) {
+            const l2 = readProtoVarint(slice, p2)
+            if (!l2 || l2.next + l2.val > slice.length) break
+            if ((t2.val >>> 3) === 1 && l2.val === 16) {
+              crxId = slice.subarray(l2.next, l2.next + l2.val)
+              break
+            }
+            p2 = l2.next + l2.val
+          } else break
+        }
+      }
+    } else if (wireType === 5) {
+      pos += 4
+    } else if (wireType === 1) {
+      pos += 8
+    } else {
+      break
+    }
+  }
+  return { publicKey, crxId }
+}
+
+function crxIdFromRawBytes(bytes16: Buffer): string {
+  let out = ''
+  for (let i = 0; i < 16; i++) {
+    out += String.fromCharCode('a'.charCodeAt(0) + (bytes16[i] >> 4))
+    out += String.fromCharCode('a'.charCodeAt(0) + (bytes16[i] & 0xf))
+  }
+  return out
+}
+
+/** Распаковать .crx (CRX2/CRX3) или .zip в LocalExtensions/<id>/<version>_0 (вне storeDir!) через staging и загрузить в сессию. */
+export async function installPackageFile(
+  filePath: string,
+  opts?: { skipConfirm?: boolean }
+): Promise<{ ok: boolean; ext?: ExtensionInfo; error?: string }> {
+  let stageDir = ''
   try {
+    const stat = await fs.promises.stat(filePath)
+    if (stat.size > MAX_ZIP_TOTAL_BYTES) return { ok: false, error: 'Файл архива слишком большой.' }
     const buf = await fs.promises.readFile(filePath)
     let zipBuf = buf
+    let crxKeyDer: Buffer | undefined
+    let crx3IdBytes: Buffer | undefined
     if (buf.subarray(0, 4).toString('ascii') === 'Cr24') {
       const version = buf.readUInt32LE(4)
       let headerOffset = 0
       if (version === 2 && buf.length >= 16) {
         const pubLen = buf.readUInt32LE(8)
         const sigLen = buf.readUInt32LE(12)
+        if (16 + pubLen <= buf.length && pubLen > 0) crxKeyDer = buf.subarray(16, 16 + pubLen)
         headerOffset = 16 + pubLen + sigLen
       } else if (version === 3 && buf.length >= 12) {
         const hdrLen = buf.readUInt32LE(8)
         headerOffset = 12 + hdrLen
+        if (headerOffset <= buf.length && hdrLen > 0) {
+          const parsed = crx3PublicKeyOrId(buf.subarray(12, headerOffset))
+          crxKeyDer = parsed.publicKey
+          crx3IdBytes = parsed.crxId
+        }
       }
       if (!headerOffset || headerOffset >= buf.length) return { ok: false, error: 'Некорректный заголовок CRX-файла.' }
       zipBuf = buf.subarray(headerOffset)
     }
-    const entries = extractZipEntries(zipBuf)
+    const entries = await extractZipEntries(zipBuf)
     const manifestEntry = entries.find((e) => e.name === 'manifest.json')
     if (!manifestEntry) return { ok: false, error: 'В архиве не найден manifest.json.' }
     const manifest = JSON.parse(manifestEntry.data.toString('utf8')) as Manifest & { key?: string }
+
     const id = manifest.key
       ? crxIdFromPublicKey(Buffer.from(manifest.key, 'base64'))
-      : createHash('sha256')
-          .update(path.basename(filePath))
-          .digest('hex')
-          .slice(0, 32)
-          .replace(/[0-9a-f]/g, (c) => String.fromCharCode('a'.charCodeAt(0) + parseInt(c, 16)))
+      : crxKeyDer
+        ? crxIdFromPublicKey(crxKeyDer)
+        : crx3IdBytes
+          ? crxIdFromRawBytes(crx3IdBytes)
+          : createHash('sha256')
+              .update(path.basename(filePath))
+              .update(manifestEntry.data)
+              .digest('hex')
+              .slice(0, 32)
+              .replace(/[0-9a-f]/g, (c) => String.fromCharCode('a'.charCodeAt(0) + parseInt(c, 16)))
+
+    // Спрашиваем подтверждение пользователя, если установка идёт интерактивно (не в автоматическом тесте с нулевыми правами или без UI).
+    if (!opts?.skipConfirm && !testHeadless && hooks?.confirmInstall) {
+      const ok = await hooks.confirmInstall({
+        id,
+        name: resolveLocalized(null, manifest.name, manifest) || manifest.name || id,
+        permissions: describePermissions(manifest)
+      })
+      if (!ok) return { ok: false, error: 'Установка отменена пользователем.' }
+    }
+
+    const basePkgDir = localPkgDir || path.join(app.getPath('userData'), 'LocalExtensions')
     const verDir = `${(manifest.version || '1.0').replace(/[^\w.-]/g, '_')}_0`
-    const targetDir = path.join(storeDir, id, verDir)
-    const rootDir = path.resolve(targetDir)
+    const extBaseDir = path.join(basePkgDir, id)
+    const targetDir = path.join(extBaseDir, verDir)
+    stageDir = path.join(basePkgDir, `.stage-${id}-${randomUUID()}`)
+    const stageRoot = path.resolve(stageDir)
+
     for (const entry of entries) {
-      const dest = path.resolve(rootDir, entry.name)
-      if (!isInsideDir(dest, rootDir)) {
+      const dest = path.resolve(stageRoot, entry.name)
+      if (!isInsideDir(dest, stageRoot)) {
         return { ok: false, error: 'Небезопасный путь внутри архива.' }
       }
     }
-    await fs.promises.rm(path.join(storeDir, id), { recursive: true, force: true })
-    await fs.promises.mkdir(targetDir, { recursive: true })
+    await fs.promises.mkdir(stageRoot, { recursive: true })
     for (const entry of entries) {
-      const dest = path.resolve(rootDir, entry.name)
+      const dest = path.resolve(stageRoot, entry.name)
       await fs.promises.mkdir(path.dirname(dest), { recursive: true })
       await fs.promises.writeFile(dest, entry.data)
     }
-    const loaded = await hooks.session.extensions.loadExtension(targetDir, { allowFileAccess: false })
-    return { ok: true, ext: infoOf(loaded) }
+
+    // Проверяем загрузку из временного каталога не трогая рабочую установку, либо сначала снимаем старую и атомарно меняем.
+    const existing = hooks.session.extensions.getExtension(id)
+    const backupDir = path.join(basePkgDir, `.bak-${id}-${randomUUID()}`)
+    let movedOld = false
+    try {
+      if (existing) hooks.session.extensions.removeExtension(id)
+      if (fs.existsSync(extBaseDir)) {
+        await fs.promises.rename(extBaseDir, backupDir)
+        movedOld = true
+      }
+      await fs.promises.mkdir(extBaseDir, { recursive: true })
+      await fs.promises.rename(stageRoot, targetDir)
+      stageDir = ''
+      const loaded = await hooks.session.extensions.loadExtension(targetDir, { allowFileAccess: false })
+      if (movedOld) await fs.promises.rm(backupDir, { recursive: true, force: true }).catch(() => undefined)
+      return { ok: true, ext: infoOf(loaded) }
+    } catch (loadErr) {
+      // Откат при сбое загрузки: возвращаем прежнюю рабочую версию на место.
+      await fs.promises.rm(extBaseDir, { recursive: true, force: true }).catch(() => undefined)
+      if (movedOld && fs.existsSync(backupDir)) {
+        await fs.promises.rename(backupDir, extBaseDir).catch(() => undefined)
+        if (existing) {
+          await hooks.session.extensions.loadExtension(existing.path, { allowFileAccess: false }).catch(() => undefined)
+        }
+      }
+      throw loadErr
+    }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    if (stageDir) await fs.promises.rm(stageDir, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 

@@ -31,6 +31,14 @@ export function startOfDay(t: number): number {
   return cachedDayStart
 }
 
+/** Календарный сдвиг на delta дней с сохранением локальной полуночи (корректно переживает переход на летнее/зимнее время). */
+function addDays(dayStart: number, delta: number): number {
+  const d = new Date(dayStart)
+  d.setDate(d.getDate() + delta)
+  d.setHours(0, 0, 0, 0)
+  return d.getTime()
+}
+
 /** Диапазон времени [from, to) для фильтра периода — считается один раз на проход, а не на каждую строку. */
 export function periodRange(p: Period, now = Date.now()): [number, number] {
   if (p === 'all') return [-Infinity, Infinity]
@@ -39,11 +47,11 @@ export function periodRange(p: Period, now = Date.now()): [number, number] {
     case 'today':
       return [today, Infinity]
     case 'yesterday':
-      return [today - DAY, today]
+      return [addDays(today, -1), today]
     case 'week':
-      return [today - 6 * DAY, Infinity]
+      return [addDays(today, -6), Infinity]
     case 'month':
-      return [today - 29 * DAY, Infinity]
+      return [addDays(today, -29), Infinity]
   }
 }
 
@@ -53,7 +61,7 @@ export function dayLabel(day: number, today = startOfDay(Date.now()), currentYea
   const d = new Date(day)
   const date = (d.getFullYear() === currentYear ? DATE_FMT : DATE_YEAR_FMT).format(d)
   if (day === today) return ['Сегодня', date]
-  if (day === today - DAY) return ['Вчера', date]
+  if (day === addDays(today, -1)) return ['Вчера', date]
   const wd = WEEKDAY_FMT.format(d)
   return [wd.charAt(0).toUpperCase() + wd.slice(1), date]
 }

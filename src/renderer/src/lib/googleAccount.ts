@@ -17,20 +17,40 @@ export function continueGoogleAccountEntry(id: string): void {
   const view = wv(id)
   if (!view) return
   let url: URL
-  try { url = new URL(view.getURL()) } catch { return }
+  try {
+    url = new URL(view.getURL())
+  } catch {
+    pending.delete(id)
+    return
+  }
   // Если сначала нужен выбор cookie Google, пользователь проходит его на самом сайте.
   if (url.origin === 'https://consent.google.com') return
   pending.delete(id)
   if (url.origin !== 'https://www.google.com' || url.pathname !== '/') return
   void view.executeJavaScript(String.raw`(() => {
     if (location.origin !== 'https://www.google.com' || location.pathname !== '/') return;
-    const find = () => [...document.querySelectorAll('a[href]')].find(a => {
-      const u = new URL(a.href);
-      return u.origin === 'https://accounts.google.com' &&
-        /^\/(?:ServiceLogin|AccountChooser|SignOutOptions|AddSession|v3\/signin)(?:\/|$)/.test(u.pathname) &&
-        a.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true }) &&
-        [...a.getClientRects()].some(r => r.width > 0 && r.height > 0);
-    });
+    const rankOf = (pathname) => {
+      if (/^\/(?:AddSession|ServiceLogin|AccountChooser|v3\/signin)(?:\/|$)/.test(pathname)) return 2;
+      if (/^\/SignOutOptions(?:\/|$)/.test(pathname)) return 1;
+      return 0;
+    };
+    const find = () => {
+      let best = null;
+      let bestRank = 0;
+      for (const a of document.querySelectorAll('a[href]')) {
+        let u;
+        try { u = new URL(a.href); } catch { continue; }
+        if (u.origin !== 'https://accounts.google.com') continue;
+        const rank = rankOf(u.pathname);
+        if (rank <= bestRank) continue;
+        if (!a.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })) continue;
+        if (![...a.getClientRects()].some(r => r.width > 0 && r.height > 0)) continue;
+        best = a;
+        bestRank = rank;
+        if (bestRank === 2) break;
+      }
+      return best;
+    };
     const click = () => {
       if (location.origin !== 'https://www.google.com' || location.pathname !== '/') return false;
       const a = find();

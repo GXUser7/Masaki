@@ -229,27 +229,36 @@ export function installPasskeys(bridge: (op: string, json: string) => Promise<st
   }
   method(proto, 'create', create)
   method(proto, 'get', get)
+  // Спрашиваем у главного процесса, доступен ли платформенный аутентификатор (в инкогнито — false).
+  const checkPlatformAvailable = (): Promise<boolean> =>
+    bridge('signal', JSON.stringify({ kind: 'capabilities' }))
+      .then((text) => {
+        try {
+          const parsed = JSON.parse(text) as { available?: boolean }
+          return parsed.available !== false
+        } catch {
+          return true
+        }
+      })
+      .catch(() => false)
   // Сайты показывают «Создать ключ доступа» и вход по ключу в автозаполнении, только если платформа это умеет.
-  method(PKC, 'isUserVerifyingPlatformAuthenticatorAvailable', () => Promise.resolve(true))
-  method(PKC, 'isConditionalMediationAvailable', () => Promise.resolve(true))
+  method(PKC, 'isUserVerifyingPlatformAuthenticatorAvailable', () => checkPlatformAvailable())
+  method(PKC, 'isConditionalMediationAvailable', () => checkPlatformAvailable())
   const caps = (PKC as unknown as { getClientCapabilities?: () => Promise<Record<string, boolean>> }).getClientCapabilities
   if (caps) {
     method(PKC, 'getClientCapabilities', () =>
-      caps
-        .call(PKC)
-        .catch(() => ({}))
-        .then((c) => ({
-          ...c,
-          conditionalCreate: false,
-          conditionalGet: true,
-          hybridTransport: false,
-          passkeyPlatformAuthenticator: true,
-          userVerifyingPlatformAuthenticator: true,
-          prf: true,
-          largeBlob: true,
-          'extension:prf': true,
-          'extension:largeBlob': true
-        }))
+      Promise.all([caps.call(PKC).catch(() => ({})), checkPlatformAvailable()]).then(([c, available]) => ({
+        ...c,
+        conditionalCreate: false,
+        conditionalGet: available,
+        hybridTransport: false,
+        passkeyPlatformAuthenticator: available,
+        userVerifyingPlatformAuthenticator: available,
+        prf: available,
+        largeBlob: available,
+        'extension:prf': available,
+        'extension:largeBlob': available
+      }))
     )
   }
   // Signal API принимает строки base64url, в отличие от create/get, и возвращает Promise<void>.

@@ -11,7 +11,14 @@ import { Grain } from './parts'
  */
 export function ExtInstallSheet(): React.JSX.Element | null {
   const [queue, setQueue] = useState<ExtInstallPrompt[]>([])
-  useEffect(() => window.masaki.extensions.onInstallPrompt((p) => setQueue((q) => [...q.filter((x) => x.id !== p.id), p])), [])
+  useEffect(() => {
+    const offPrompt = window.masaki.extensions.onInstallPrompt((p) => setQueue((q) => [...q.filter((x) => x.id !== p.id), p]))
+    const offDismiss = window.masaki.extensions.onInstallDismiss?.((id) => setQueue((q) => q.filter((x) => x.id !== id)))
+    return () => {
+      offPrompt()
+      offDismiss?.()
+    }
+  }, [])
   const p = queue[0]
   const answer = (allow: boolean) => (): void => {
     if (!p) return

@@ -32,14 +32,53 @@ function firstHeader(headers: Record<string, string | string[]>, name: string): 
   return ''
 }
 
+const SENSITIVE_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie'])
+
+function makeTimeoutError(): Error {
+  const err = new Error('таймаут запроса') as NodeJS.ErrnoException
+  err.code = 'ETIMEDOUT'
+  return err
+}
+
+function isTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { code?: unknown; name?: unknown }
+  return e.code === 'ETIMEDOUT' || e.name === 'TimeoutError'
+}
+
+/** Пересчитываем Referer для следующего шага по политике strict-origin-when-cross-origin. */
+function hopReferer(rawReferer: string | undefined, fromUrl: string, toUrl: string): string | undefined {
+  if (!rawReferer) return undefined
+  try {
+    const ref = new URL(rawReferer)
+    const from = new URL(fromUrl)
+    const to = new URL(toUrl)
+    if (ref.protocol === 'https:' && to.protocol === 'http:') return undefined
+    if (from.protocol === 'https:' && to.protocol === 'http:') return undefined
+    if (ref.origin === to.origin) return rawReferer
+    return ref.origin + '/'
+  } catch {
+    return undefined
+  }
+}
+
 async function trySessionFetch(ses: Session, url: string, opts: SessionFetchOptions): Promise<SessionFetchResponse> {
   const ctrl = new AbortController()
+  let timedOut = false
   const onExtAbort = (): void => ctrl.abort()
   if (opts.signal) {
     if (opts.signal.aborted) throw new Error('отменено')
     opts.signal.addEventListener('abort', onExtAbort, { once: true })
   }
-  const timer = opts.timeoutMs ? setTimeout(() => ctrl.abort(), opts.timeoutMs) : null
+  const detachSignal = (): void => {
+    opts.signal?.removeEventListener('abort', onExtAbort)
+  }
+  const timer = opts.timeoutMs
+    ? setTimeout(() => {
+        timedOut = true
+        ctrl.abort()
+      }, opts.timeoutMs)
+    : null
   timer?.unref?.()
 
   try {
@@ -52,22 +91,54 @@ async function trySessionFetch(ses: Session, url: string, opts: SessionFetchOpti
     if (timer) clearTimeout(timer)
     const contentType = (res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
     const contentLength = Number(res.headers.get('content-length')) || 0
+
+    let body: ReadableStream<Uint8Array> | null = res.body as ReadableStream<Uint8Array> | null
+    if (!body) {
+      detachSignal()
+    } else if (opts.signal) {
+      const rawBody = body
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+      body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!reader) reader = rawBody.getReader()
+          try {
+            const { value, done } = await reader.read()
+            if (done) {
+              detachSignal()
+              controller.close()
+              return
+            }
+            controller.enqueue(value)
+          } catch (err) {
+            detachSignal()
+            controller.error(err)
+          }
+        },
+        cancel(reason) {
+          detachSignal()
+          const target = reader ?? rawBody
+          return target.cancel(reason).catch(() => undefined)
+        }
+      })
+    }
+
     return {
       status: res.status,
       ok: res.ok,
       url: res.url || url,
       contentType,
       contentLength,
-      body: res.body,
+      body,
       cancel: () => {
-        opts.signal?.removeEventListener('abort', onExtAbort)
+        detachSignal()
         ctrl.abort()
         void res.body?.cancel().catch(() => undefined)
       }
     }
   } catch (err) {
     if (timer) clearTimeout(timer)
-    opts.signal?.removeEventListener('abort', onExtAbort)
+    detachSignal()
+    if (timedOut) throw makeTimeoutError()
     throw err
   }
 }
@@ -75,10 +146,32 @@ async function trySessionFetch(ses: Session, url: string, opts: SessionFetchOpti
 async function netRequestWithSessionCookies(ses: Session, startUrl: string, opts: SessionFetchOptions): Promise<SessionFetchResponse> {
   const maxRedirects = opts.maxRedirects ?? 8
   let curUrl = startUrl
+  let prevUrl = startUrl
+  let startOrigin = ''
+  let startProtocol = ''
+  try {
+    const parsed = new URL(startUrl)
+    startOrigin = parsed.origin
+    startProtocol = parsed.protocol
+  } catch {
+    // проверится на первом шаге
+  }
+
+  // Начальный Referer из заголовков (если передан).
+  let initialReferer: string | undefined
+  if (opts.headers) {
+    for (const [k, v] of Object.entries(opts.headers)) {
+      if (k.toLowerCase() === 'referer' && v) initialReferer = v
+    }
+  }
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     if (opts.signal?.aborted) throw new Error('отменено')
     if (!/^https?:\/\//i.test(curUrl)) throw new Error('неподдерживаемая схема URL')
+
+    const curParsed = new URL(curUrl)
+    const crossOrigin = !!startOrigin && curParsed.origin !== startOrigin
+    const downgraded = startProtocol === 'https:' && curParsed.protocol === 'http:'
 
     let cookieHeader = ''
     try {
@@ -122,7 +215,7 @@ async function netRequestWithSessionCookies(ses: Session, startUrl: string, opts
 
         const timer = opts.timeoutMs
           ? setTimeout(() => {
-              fail(new Error('таймаут запроса'))
+              fail(makeTimeoutError())
               try {
                 req.abort()
               } catch {
@@ -134,9 +227,16 @@ async function netRequestWithSessionCookies(ses: Session, startUrl: string, opts
 
         if (opts.headers) {
           for (const [k, v] of Object.entries(opts.headers)) {
-            if (v && k.toLowerCase() !== 'cookie') req.setHeader(k, v)
+            if (!v) continue
+            const lower = k.toLowerCase()
+            if (lower === 'cookie') continue
+            if ((crossOrigin || downgraded) && SENSITIVE_HEADERS.has(lower)) continue
+            if (lower === 'referer') continue
+            req.setHeader(k, v)
           }
         }
+        const referer = hop === 0 ? initialReferer : hopReferer(initialReferer ?? prevUrl, prevUrl, curUrl)
+        if (referer) req.setHeader('Referer', referer)
         if (cookieHeader) req.setHeader('Cookie', cookieHeader)
 
         req.on('redirect', (_code, _method, redirectUrl) => {
@@ -191,58 +291,66 @@ async function netRequestWithSessionCookies(ses: Session, startUrl: string, opts
             opts.signal.addEventListener('abort', onStreamAbort, { once: true })
           }
 
-          const body = new ReadableStream<Uint8Array>({
-            start(controller) {
-              inc.on('data', (chunk: Buffer | Uint8Array) => {
-                if (closed) return
-                const u8 =
-                  chunk instanceof Uint8Array
-                    ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
-                    : new Uint8Array(Buffer.from(chunk))
-                controller.enqueue(u8)
-              })
-              inc.on('end', () => {
+          const flow = inc as unknown as { pause?: () => void; resume?: () => void }
+          const body = new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                inc.on('data', (chunk: Buffer | Uint8Array) => {
+                  if (closed) return
+                  const u8 =
+                    chunk instanceof Uint8Array
+                      ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+                      : new Uint8Array(Buffer.from(chunk))
+                  controller.enqueue(u8)
+                  if ((controller.desiredSize ?? 0) <= 0) flow.pause?.()
+                })
+                inc.on('end', () => {
+                  if (closed) return
+                  closed = true
+                  cleanupStream()
+                  try {
+                    controller.close()
+                  } catch {
+                    // контроллер уже закрыт
+                  }
+                })
+                inc.on('error', (err) => {
+                  if (closed) return
+                  closed = true
+                  cleanupStream()
+                  try {
+                    controller.error(err)
+                  } catch {
+                    // контроллер уже закрыт
+                  }
+                })
+                inc.on('aborted', () => {
+                  if (closed) return
+                  closed = true
+                  cleanupStream()
+                  try {
+                    controller.error(new Error('ответ прерван'))
+                  } catch {
+                    // контроллер уже закрыт
+                  }
+                })
+              },
+              pull() {
+                if (!closed) flow.resume?.()
+              },
+              cancel() {
                 if (closed) return
                 closed = true
                 cleanupStream()
                 try {
-                  controller.close()
+                  req.abort()
                 } catch {
-                  // контроллер уже закрыт
+                  // уже завершён
                 }
-              })
-              inc.on('error', (err) => {
-                if (closed) return
-                closed = true
-                cleanupStream()
-                try {
-                  controller.error(err)
-                } catch {
-                  // контроллер уже закрыт
-                }
-              })
-              inc.on('aborted', () => {
-                if (closed) return
-                closed = true
-                cleanupStream()
-                try {
-                  controller.error(new Error('ответ прерван'))
-                } catch {
-                  // контроллер уже закрыт
-                }
-              })
-            },
-            cancel() {
-              if (closed) return
-              closed = true
-              cleanupStream()
-              try {
-                req.abort()
-              } catch {
-                // уже завершён
               }
-            }
-          })
+            },
+            new ByteLengthQueuingStrategy({ highWaterMark: 512 * 1024 })
+          )
 
           resolve({
             kind: 'response',
@@ -272,6 +380,7 @@ async function netRequestWithSessionCookies(ses: Session, startUrl: string, opts
     )
 
     if (step.kind === 'response') return step.res
+    prevUrl = curUrl
     curUrl = step.nextUrl
   }
 
@@ -282,7 +391,7 @@ export async function fetchWithSession(ses: Session, url: string, opts: SessionF
   try {
     return await trySessionFetch(ses, url, opts)
   } catch (err) {
-    if (opts.signal?.aborted) throw err
+    if (opts.signal?.aborted || isTimeoutError(err)) throw err
     return await netRequestWithSessionCookies(ses, url, opts)
   }
 }

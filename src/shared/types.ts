@@ -272,7 +272,7 @@ export type PageAction =
   | { type: 'download'; url: string; saveAs?: boolean }
   | { type: 'download-video'; video: PageVideoHint }
   | { type: 'save-page' }
-  | { type: 'print' }
+  | { type: 'print'; wcId?: number }
   | { type: 'inspect'; x: number; y: number }
   | { type: 'back' }
   | { type: 'forward' }
@@ -688,7 +688,7 @@ export type Command =
   | { type: 'addons' }
   | { type: 'save-page' }
   | { type: 'view-source' }
-  | { type: 'print' }
+  | { type: 'print'; wcId?: number }
   | { type: 'escape' }
   | { type: 'open-url'; url: string; background?: boolean; eager?: boolean; referrer?: string }
   | { type: 'search'; text: string; ai?: boolean }
@@ -723,7 +723,7 @@ export type Command =
   /** Чистый экран: скрыть и боковую панель, и док, убрать скруглённые углы — только сайт (Ctrl+Shift+B). */
   | { type: 'toggle-clean-view' }
   /** Запрос главного процесса немедленно усыпить безопасные вкладки (из трея, глубокого сна или кнопки в настройках). */
-  | { type: 'sleep-tabs'; includeActive?: boolean }
+  | { type: 'sleep-tabs'; includeActive?: boolean; reqId?: string }
 
 export interface CertErrorInfo {
   url: string
@@ -829,6 +829,8 @@ export interface UpdateState {
 export interface MasakiApi {
   /** Окно установленного сайта: локальная оболочка с webview и теми же диалогами Masaki. */
   appUrl: string | null
+  /** Партиция сессии вкладок: 'persist:frost' обычно, 'frost-incognito' (только в памяти) в инкогнито. */
+  partition: string
   platform: string
   versions: { electron: string; chrome: string; node: string }
   win: {
@@ -912,12 +914,16 @@ export interface MasakiApi {
   site: {
     /** Только куки сайта открытой вкладки и его поддоменов; хранилища и кэш остаются. */
     clearCookies(wcId: number, expectedOrigin: string): Promise<{ ok: boolean; site?: string; reloaded?: boolean; error?: string }>
-    clearData(origin: string): Promise<void>
+    clearData(origin: string, opts?: { keepCookies?: boolean }): Promise<void>
     clearCache(): Promise<void>
     certError(wcId: number): Promise<CertErrorInfo | null>
     allowCert(url: string): Promise<{ ok: boolean }>
     revokeCert(url: string): Promise<{ ok: boolean }>
     certAllowed(url: string): Promise<boolean>
+  }
+  cert: {
+    /** Уведомление всех окон об отзыве исключения SSL-сертификата для хоста. */
+    onRevoked(cb: (host: string) => void): () => void
   }
   /** Стилизованная печать Masaki с живым предпросмотром и настройкой масштаба. */
   print: {
@@ -932,10 +938,12 @@ export interface MasakiApi {
     stats(): Promise<MemorySummary>
     purge(): Promise<{ beforeMb: number; afterMb: number; unloaded: number; liveAfter: number }>
     clearUiCache(): void
+    ackSleepTabs(reqId: string, count: number): void
   }
   tray: {
     hide(): void
     show(): void
+    uiReady(): void
     onPowerMode(cb: (mode: PowerMode) => void): () => void
   }
   adblock: {
@@ -957,6 +965,7 @@ export interface MasakiApi {
     onChanged(cb: () => void): () => void
     /** Магазин спрашивает, ставить ли расширение; ответ — answerInstall. */
     onInstallPrompt(cb: (p: ExtInstallPrompt) => void): () => void
+    onInstallDismiss(cb: (id: string) => void): () => void
     answerInstall(id: string, allow: boolean): void
     /** Активная вкладка поменялась (id её webContents) — для chrome.tabs и состояния кнопок. */
     activeTab(wcId: number): void
@@ -1087,9 +1096,9 @@ export interface MasakiApi {
     prompts(): Promise<PasskeyPrompt[]>
     /** ok — создать / войти выбранным аккаунтом (account — id записи); other — ключ безопасности. */
     answer(id: string, action: 'ok' | 'cancel' | 'other', account?: string, pin?: string): void
-    /** Включён ли PIN сейфа; setPin(null) — убрать. */
+    /** Включён ли PIN сейфа; setPin(null, currentPin) — убрать. */
     pinSet(): Promise<boolean>
-    setPin(pin: string | null): Promise<{ ok: boolean; error?: string }>
+    setPin(pin: string | null, currentPin?: string): Promise<{ ok: boolean; error?: string }>
     onPinWrong(cb: (id: string) => void): () => void
     /** Ключ выбран в списке автозаполнения у поля входа (wcId — webContents вкладки). */
     useConditional(wcId: number, id: string): void
@@ -1116,14 +1125,17 @@ export interface MasakiApi {
   devices: {
     displayAsks(): Promise<DisplayAsk[]>
     onDisplayAsk(cb: (a: DisplayAsk) => void): () => void
+    onDisplayDismiss(cb: (id: string) => void): () => void
     /** sourceId null — отказ. */
     answerDisplay(id: string, sourceId: string | null): void
     deviceAsks(): Promise<DeviceAsk[]>
     onDeviceAsk(cb: (a: DeviceAsk) => void): () => void
+    onDeviceDismiss(cb: (id: string) => void): () => void
     /** Без deviceId — отказ. */
     answerDevice(id: string, deviceId?: string): void
     authAsks(): Promise<AuthAsk[]>
     onAuthAsk(cb: (a: AuthAsk) => void): () => void
+    onAuthDismiss(cb: (id: string) => void): () => void
     /** Без логина и пароля — отказ (страница покажет ошибку 401). */
     answerAuth(id: string, username?: string, password?: string): void
   }

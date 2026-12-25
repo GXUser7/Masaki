@@ -13,8 +13,20 @@ const root = (): string =>
   process.env.MASAKI_CHROME_DIR ??
   (process.platform === 'darwin'
     ? path.join(os.homedir(), 'Library', 'Application Support', 'Google', 'Chrome')
-    : path.join(process.env.LOCALAPPDATA ?? '', 'Google', 'Chrome', 'User Data'))
+    : process.platform === 'win32'
+      ? path.join(process.env.LOCALAPPDATA ?? '', 'Google', 'Chrome', 'User Data')
+      : path.join(process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), '.config'), 'google-chrome'))
 const web = (url: unknown): url is string => typeof url === 'string' && /^https?:\/\//i.test(url)
+
+/** Проверка, что dir — ровно один безопасный сегмент внутри папки Chrome (без ../ и разделителей). */
+export function safeChromeProfileDir(dir: string): string | null {
+  if (typeof dir !== 'string' || !dir || dir === '.' || dir === '..' || /[\\/\0]/.test(dir)) return null
+  const base = path.resolve(root())
+  const target = path.resolve(base, dir)
+  const rel = path.relative(base, target)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || /[\\/]/.test(rel)) return null
+  return target
+}
 
 function readJson(file: string): unknown {
   try {
@@ -72,13 +84,17 @@ function extractShortcuts(prefs: { custom_links?: { list?: { title?: string; url
 
 /** Все закладки по порядку: панель закладок, «Другие», с телефона. Папки раскрываются. */
 export function chromeBookmarks(dir: string): Shortcut[] {
-  const data = readJson(path.join(root(), dir, 'Bookmarks')) as { roots?: Record<string, BookmarkNode> } | null
+  const profileDir = safeChromeProfileDir(dir)
+  if (!profileDir) return []
+  const data = readJson(path.join(profileDir, 'Bookmarks')) as { roots?: Record<string, BookmarkNode> } | null
   return extractBookmarks(data)
 }
 
 /** Ярлыки, которые пользователь сам добавил на новую вкладку Chrome. */
 export function chromeShortcuts(dir: string): Shortcut[] {
-  const prefs = readJson(path.join(root(), dir, 'Preferences')) as { custom_links?: { list?: { title?: string; url?: string }[] } } | null
+  const profileDir = safeChromeProfileDir(dir)
+  if (!profileDir) return []
+  const prefs = readJson(path.join(profileDir, 'Preferences')) as { custom_links?: { list?: { title?: string; url?: string }[] } } | null
   return extractShortcuts(prefs)
 }
 
@@ -96,8 +112,8 @@ export async function chromeProfiles(): Promise<ChromeProfile[]> {
   }
   const results = await Promise.all(
     dirs.map(async (dir): Promise<ChromeProfile | null> => {
-      const profileDir = path.join(base, dir)
-      if (!(await existsAsync(profileDir))) return null
+      const profileDir = safeChromeProfileDir(dir)
+      if (!profileDir || !(await existsAsync(profileDir))) return null
       const [bmData, prefData, hasHistory] = await Promise.all([
         readJsonAsync(path.join(profileDir, 'Bookmarks')) as Promise<{ roots?: Record<string, BookmarkNode> } | null>,
         readJsonAsync(path.join(profileDir, 'Preferences')) as Promise<{ custom_links?: { list?: { title?: string; url?: string }[] } } | null>,
@@ -116,18 +132,25 @@ export async function chromeProfiles(): Promise<ChromeProfile[]> {
 }
 
 /**
- * Последние посещённые страницы. Chrome держит базу открытой, поэтому читаем её копию.
- * Бросает понятную ошибку, если Chrome не даёт скопировать файл.
+ * Последние посещённые страницы. Chrome держит базу открытой в WAL-режиме, поэтому асинхронно копируем
+ * History вместе с -wal/-shm во временную папку и открываем временную копию для чтения-записи (чтобы SQLite
+ * корректно накатил WAL). Бросает понятную ошибку, если Chrome не даёт скопировать файл.
  */
-export function chromeHistory(dir: string, limit: number): HistoryEntry[] {
-  const tmp = path.join(os.tmpdir(), `masaki-chrome-history-${process.pid}-${Date.now()}`)
+export async function chromeHistory(dir: string, limit: number): Promise<HistoryEntry[]> {
+  const profileDir = safeChromeProfileDir(dir)
+  if (!profileDir) throw new Error('Некорректный профиль Chrome')
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'masaki-chrome-history-'))
+  const tmpHistory = path.join(tmpDir, 'History')
   try {
-    fs.copyFileSync(path.join(root(), dir, 'History'), tmp)
-  } catch {
-    throw new Error('Chrome не отдаёт историю — закройте его и попробуйте ещё раз')
-  }
-  try {
-    const db = new DatabaseSync(tmp, { readOnly: true })
+    try {
+      await fs.promises.copyFile(path.join(profileDir, 'History'), tmpHistory)
+    } catch {
+      throw new Error('Chrome не отдаёт историю — закройте его и попробуйте ещё раз')
+    }
+    for (const suffix of ['-wal', '-shm']) {
+      await fs.promises.copyFile(path.join(profileDir, 'History' + suffix), tmpHistory + suffix).catch(() => undefined)
+    }
+    const db = new DatabaseSync(tmpHistory)
     try {
       const rows = db
         // Время в Chrome — микросекунды от 1601 года; переводим в миллисекунды Unix прямо в SQL,
@@ -145,6 +168,6 @@ export function chromeHistory(dir: string, limit: number): HistoryEntry[] {
       db.close()
     }
   } finally {
-    fs.rmSync(tmp, { force: true })
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)
   }
 }

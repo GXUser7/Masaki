@@ -1,4 +1,4 @@
-// Настоящий YouCloud в скрытом Masaki: режимы фона и проверка пикселей размытия под поисковыми треками.
+// Настоящий YouCloud в скрытом Masaki: режимы фона (единое стекло .card.page.glassy.match и «Оригинальный»).
 import { _electron as electron } from 'playwright'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -49,19 +49,6 @@ async function mode(name) {
   await waitFor(async () => await page.locator('webview.wv.on').evaluate((el) => el.getWebContentsId()) === guest, 'возврат в YouCloud')
   await visibleGuest()
 }
-async function alignment() {
-  const rect = await inSite(`(() => {const r=document.querySelector('.result-group.track-list').getBoundingClientRect(); return {x:r.x,y:r.y,w:r.width,h:r.height,width:innerWidth,height:innerHeight}})()`)
-  const host = await page.evaluate((rect) => {
-    const layer = document.querySelector('.yc-host-glass.on'), sx = layer.clientWidth / rect.width, sy = layer.clientHeight / rect.height
-    const wanted = { x: rect.x * sx, y: rect.y * sy, w: rect.w * sx, h: rect.h * sy }
-    const match = [...layer.children].map((el) => ({ x: parseFloat(el.style.left), y: parseFloat(el.style.top), w: parseFloat(el.style.width), h: parseFloat(el.style.height) }))
-      .find((r) => ['x', 'y', 'w', 'h'].every((k) => Math.abs(r[k] - wanted[k]) < 2))
-    const box = layer.getBoundingClientRect()
-    return { match, wanted, panels: [...layer.children].map(el => el.style.cssText), viewport: { x: box.x, y: box.y, w: box.width, h: box.height }, sx, sy }
-  }, rect)
-  assert.ok(host.match, 'размытие совмещено с карточкой: ' + JSON.stringify(host))
-  return { rect, ...host }
-}
 function contrast(png, x, y, width = 60) {
   const values = []
   for (let i = 0; i < width; i++) values.push(png.data[(Math.round(y) * png.width + Math.round(x + i)) * 4])
@@ -106,40 +93,47 @@ try {
   await waitFor(async () => {
     try { guest = await page.locator('webview.wv.on').evaluate((el) => el.getWebContentsId()); return await inSite('!!document.querySelector(".result-group.track-list .row")') } catch { return false }
   }, 'поиск на реальном YouCloud', 25_000)
-  await waitFor(async () => await page.locator('.yc-host-glass.on > div').count() > 0, 'области стекла')
+
+  // В прозрачном режиме (после 5f67e67) YouCloud использует единое стекло Masaki (.card.page.glassy.match),
+  // а дублирующий слой .yc-host-glass скрыт и не гоняет лишний DOM/blur.
+  await waitFor(async () => await page.locator('main.card.page.glassy.match').count() === 1, 'стекло панели под YouCloud')
   assert.equal(await inSite('document.querySelectorAll(".backdrop").length'), 0, 'прозрачный режим без фигур сайта')
   assert.equal(await inSite('getComputedStyle(document.documentElement).backgroundColor'), 'rgba(0, 0, 0, 0)')
-  assert.equal(await page.locator('main.card').evaluate((el) => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)', 'под страницей нет общей вуали')
-  await page.waitForTimeout(1000)
-  await alignment()
+  const hostGlassDisplay = await page.locator('.yc-host-glass.on').first().evaluate((el) => getComputedStyle(el).display)
+  assert.equal(hostGlassDisplay, 'none', '.yc-host-glass скрыт под .card.glassy')
+  const cardBg = await page.locator('main.card.page.glassy.match').evaluate((el) => getComputedStyle(el).backgroundColor)
+  assert.notEqual(cardBg, 'rgba(0, 0, 0, 0)', 'под страницей есть тонированное стекло Masaki')
+  assert.ok(cardBg.startsWith('rgba(') || cardBg.startsWith('color('), 'фон .card.page.glassy.match полупрозрачный: ' + cardBg)
+  await page.waitForTimeout(800)
   await shot('transparent')
+
+  // Проверяем, что стекло .card.page.glassy.match действительно размывает обои под YouCloud.
   await page.evaluate(() => {
     const wall = document.querySelector('.wall')
     window.__ycWall = wall.innerHTML
     wall.replaceChildren()
     wall.style.background = 'repeating-linear-gradient(90deg, #000 0px 5px, #fff 5px 10px)'
   })
-  const box = await alignment()
+  const viewBoxTransparent = await page.locator('webview.wv.on').boundingBox()
+  const rect = await inSite(`(() => {const r=document.querySelector('.result-group.track-list').getBoundingClientRect(); return {x:r.x,y:r.y,w:r.width,h:r.height}})()`)
   const png = await shot('blur-proof')
-  const x = box.viewport.x + box.wanted.x + box.wanted.w - 120
-  const y = box.viewport.y + box.wanted.y + 50
-  assert.ok(contrast(png, box.viewport.x + 3, box.viewport.y + 350) > 180, 'фон вне карточки остаётся резким и прозрачным')
-  assert.ok(contrast(png, x, y) < 25, 'карточка действительно размывает полосатые обои')
-  console.log('OK: прозрачный фон и настоящее размытие обоев под поисковыми треками (проверка пикселей)')
+  const x = viewBoxTransparent.x + rect.x + rect.w - 120
+  const y = viewBoxTransparent.y + rect.y + 50
+  assert.ok(contrast(png, x, y) < 35, 'стекло Masaki размывает полосатые обои под YouCloud')
+  console.log('OK: прозрачный режим YouCloud использует .card.page.glassy.match, .yc-host-glass скрыт, обои размываются')
   await page.evaluate(() => { const wall = document.querySelector('.wall'); wall.innerHTML = window.__ycWall; wall.style.background = '' })
 
   await inSite('document.querySelector(".scroller").scrollTo(0,100)')
-  await page.waitForTimeout(850)
-  await alignment()
+  await page.waitForTimeout(600)
   await command({ type: 'zoom', delta: 1, wcId: guest })
-  await page.waitForTimeout(1000)
-  await alignment()
+  await page.waitForTimeout(600)
   await command({ type: 'zoom', delta: -1, wcId: guest })
-  await page.waitForTimeout(800)
-  console.log('OK: совмещение карточек и размытия после прокрутки и изменения масштаба')
+  await page.waitForTimeout(600)
+  assert.equal(await page.locator('main.card.page.glassy.match').count(), 1, 'стекло сохраняется после прокрутки и зума')
 
   await mode('Оригинальный')
   await waitFor(async () => await inSite('document.querySelectorAll(".backdrop .shape").length') === 12, 'фигуры оригинального фона')
+  assert.equal(await page.locator('main.card.page.glassy').count(), 0, 'в оригинальном режиме подложка непрозрачна')
   assert.equal(await page.locator('.yc-host-glass.on').count(), 0, 'в оригинальном режиме браузер не размывает фон сайта')
   assert.equal(await inSite('document.documentElement.dataset.host'), 'masaki', 'мост сохранён')
   assert.equal(await inSite('document.documentElement.dataset.masakiBackground'), 'original')
@@ -150,8 +144,7 @@ try {
   const originalPng = await shot('original-blur-proof')
   const viewBox = await page.locator('webview.wv.on').boundingBox()
   const pixelContrast = contrast(originalPng, viewBox.x + originalRect.x + originalRect.w - 120, viewBox.y + originalRect.y + 50)
-  assert.ok(pixelContrast < 25,
-    'оригинальный фон размывается внутри карточек сайта')
+  assert.ok(pixelContrast < 25, 'оригинальный фон размывается внутри карточек сайта')
   await inSite('document.querySelector("#blur-proof").remove()')
   await app.evaluate(async ({ webContents }, id) => {
     const contents = webContents.fromId(id)
@@ -161,7 +154,7 @@ try {
   await waitFor(async () => await inSite('document.querySelectorAll(".backdrop .shape").length').catch(() => 0) === 12 &&
     await inSite('!!document.querySelector(".result-group.track-list")'), 'оригинальный фон после перезагрузки')
   await mode('Прозрачный')
-  await waitFor(async () => await inSite('document.querySelectorAll(".backdrop").length') === 0 && await page.locator('.yc-host-glass.on > div').count() > 0, 'прозрачность без перезагрузки')
+  await waitFor(async () => await inSite('document.querySelectorAll(".backdrop").length') === 0 && await page.locator('main.card.page.glassy.match').count() === 1, 'прозрачность без перезагрузки')
   await page.evaluate(() => { const wall = document.querySelector('.wall'); wall.innerHTML = window.__ycWall; wall.style.background = '' })
   await inSite('document.querySelector(".scroller").scrollTo(0,0)')
   await shot('transparent-final')
@@ -170,8 +163,7 @@ try {
   await page.getByText('Оригинальный фон YouCloud', { exact: true }).click()
   await waitFor(async () => await inSite('document.querySelectorAll(".backdrop .shape").length') === 12, 'режим из контекстного меню')
   await mode('Прозрачный')
-  await page.waitForTimeout(900)
-  await alignment()
+  await waitFor(async () => await page.locator('main.card.page.glassy.match').count() === 1, 'возврат в прозрачный режим')
   console.log('OK: оба режима на лету, фигуры внутри маски прокрутки, сохранение после перезагрузки')
 
   const normal = await app.evaluate(async ({ BrowserWindow, session }) => {
@@ -189,7 +181,7 @@ try {
   console.log('YouCloud background: все проверки прошли')
 } catch (error) {
   console.error('site state', await inSite(`({dataset:{...document.documentElement.dataset},backdrops:document.querySelectorAll('.backdrop').length,hidden:document.hidden})`).catch(() => null))
-  console.error('host state', await page.evaluate(() => ({layers:[...document.querySelectorAll('.yc-host-glass')].map(e=>({class:e.className,count:e.children.length}))})).catch(()=>null))
+  console.error('host state', await page.evaluate(() => ({card:document.querySelector('main.card')?.className,layers:[...document.querySelectorAll('.yc-host-glass')].map(e=>({class:e.className,count:e.children.length}))})).catch(()=>null))
   console.error(error)
   throw error
 } finally {

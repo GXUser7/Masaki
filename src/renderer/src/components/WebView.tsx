@@ -40,15 +40,33 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
   const transparent = youcloudTransparent(tab.url)
   const resumeSrc = useRef(tab.resumeKey ? 'about:blank#masaki-resume=' + tab.resumeKey : null)
   const initialReferrer = useRef(tab.resumeKey ? undefined : tab.referrer)
+  const initialUrlRef = useRef(tab.initialUrl)
+  if (tab.initialUrl !== initialUrlRef.current) {
+    initialUrlRef.current = tab.initialUrl
+    if (!tab.resumeKey) resumeSrc.current = null
+  }
+  const enteredFsRef = useRef(false)
+  const thumbTimerRef = useRef<number | undefined>(undefined)
 
   useEffect(() => {
     const el = ref.current
     if (!el) return
     registerWebview(id, el)
-    const resize = new ResizeObserver(() => paintHostGlass(glassRef.current, geometry.current))
+    const isCardGlassy = (): boolean => !!el.closest('.card.glassy')
+    const resize = new ResizeObserver(() => {
+      if (isCardGlassy()) return
+      paintHostGlass(glassRef.current, geometry.current)
+    })
     if (glassRef.current) resize.observe(glassRef.current)
     const store = useStore.getState
+    const liveTab = (): Tab | undefined => store().tabs.find((x) => x.id === id)
     const up = (patch: Partial<Tab>): void => store().updateTab(id, patch)
+    const clearThumbTimer = (): void => {
+      if (thumbTimerRef.current !== undefined) {
+        window.clearTimeout(thumbTimerRef.current)
+        thumbTimerRef.current = undefined
+      }
+    }
     const syncNav = (): void => {
       try {
         up({ url: el.getURL(), canBack: el.canGoBack(), canFwd: el.canGoForward() })
@@ -62,16 +80,17 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
         'dom-ready',
         () => {
           markReady(id)
-          if (tab.resumeKey && el.getURL() === 'about:blank') {
+          const t = liveTab()
+          const rk = t?.resumeKey
+          if (rk && el.getURL() === 'about:blank') {
             // Снимок уже исчез (например, после перезагрузки интерфейса): хотя бы вернём адрес.
             up({ resumeKey: undefined })
-            void el.loadURL(tab.url).catch(() => undefined)
+            if (t?.url && t.url !== 'about:blank') void el.loadURL(t.url).catch(() => undefined)
             return
           }
-          if (tab.resumeKey) up({ resumeKey: undefined })
+          if (rk) up({ resumeKey: undefined })
           syncNav()
           if (store().activeId === id) window.masaki.extensions.activeTab(el.getWebContentsId())
-          const t = store().tabs.find((x) => x.id === id)
           const curUrl = el.getURL()
           // Масштаб — строго для текущего хоста (при переходе на другой сайт сбрасывается на его собственный).
           const targetZoom = siteZoomFor(curUrl, store().settings.siteZooms)
@@ -88,6 +107,7 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
       [
         'did-start-loading',
         () => {
+          clearThumbTimer()
           up({ loading: true, error: undefined })
           if (store().autofill?.tabId === id) useStore.setState({ autofill: null })
         }
@@ -99,7 +119,7 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
           const st = store()
           switch (e.channel) {
             case 'yc:glass':
-              if (isYouCloud(el.getURL()) && youcloudTransparent(el.getURL())) {
+              if (!isCardGlassy() && isYouCloud(el.getURL()) && youcloudTransparent(el.getURL())) {
                 geometry.current = parseHostGlass(e.args[0])
                 paintHostGlass(glassRef.current, geometry.current)
               }
@@ -114,9 +134,17 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
               if (typeof bg === 'string' && /^\d{1,3},\d{1,3},\d{1,3}$/.test(bg)) up({ glassBg: bg })
               break
             }
-            case 'pw:show':
-              if (st.activeId === id) useStore.setState({ autofill: { tabId: id, wcId: el.getWebContentsId(), req: e.args[0] as AutofillRequest } })
+            case 'pw:show': {
+              const inSplit =
+                !!st.split &&
+                (st.split.a === st.activeId || st.split.b === st.activeId) &&
+                (st.split.a === id || st.split.b === id)
+              if (st.activeId === id || inSplit) {
+                if (st.activeId !== id) st.activate(id)
+                useStore.setState({ autofill: { tabId: id, wcId: el.getWebContentsId(), req: e.args[0] as AutofillRequest } })
+              }
               break
+            }
             case 'pw:hide':
               if (st.autofill?.tabId === id) useStore.setState({ autofill: null })
               break
@@ -143,10 +171,14 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
             case 'swipe-end':
               finishSwipe(id, Number(e.args[0]) || 0)
               break
-            case 'media':
+            case 'media': {
               // Что играет на странице (Media Session) — для мини-плеера с обложкой и кнопками.
-              up({ media: parseMedia(e.args[0]) })
+              const nextMedia = parseMedia(e.args[0])
+              const prevPlaying = liveTab()?.media?.playing === true
+              const becamePlaying = !prevPlaying && nextMedia?.playing === true
+              up(becamePlaying ? { media: nextMedia, pausedByUs: false } : { media: nextMedia })
               break
+            }
             case 'drag-end':
               // Перенос со страницы или на страницу закончился — снимаем состояние переноса в интерфейсе.
               window.dispatchEvent(new CustomEvent('masaki:drag-end'))
@@ -166,18 +198,22 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
         up({ loading: false })
         syncNav()
         continueGoogleAccountEntry(id)
+        // Повторно проверяем базу стекла после загрузки внешних CSS (поздний тёмный CSS мог прийти после dom-ready).
+        void syncGlass(id)
         // Снимок для превью, пока вкладка видна: потом, в фоне, она не рисуется.
-        window.setTimeout(() => {
+        clearThumbTimer()
+        thumbTimerRef.current = window.setTimeout(() => {
+          thumbTimerRef.current = undefined
           if (store().activeId === id) captureThumb(id)
         }, 1200)
       }],
       [
         'did-navigate',
         (e: Electron.DidNavigateEvent) => {
-          if (e.url === 'about:blank' && (tab.resumeKey || tab.initialUrl.startsWith('about:blank#masaki-'))) return
+          const prev = liveTab()
+          if (e.url === 'about:blank' && (prev?.resumeKey || prev?.initialUrl.startsWith('about:blank#masaki-'))) return
           geometry.current = null
-          paintHostGlass(glassRef.current, null)
-          const prev = store().tabs.find((x) => x.id === id)
+          if (!isCardGlassy()) paintHostGlass(glassRef.current, null)
           const sameHost = prev && hostOf(prev.url) === hostOf(e.url)
           const targetZoom = siteZoomFor(e.url, store().settings.siteZooms)
           try {
@@ -191,7 +227,11 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
           syncNav()
           store().addHistory(e.url, el.getTitle())
           // После входа или выхода из Google обновляем аватар в панели.
-          if (/(^|\.)google\.com$/.test(new URL(e.url).hostname)) store().loadAccounts()
+          try {
+            if (/(^|\.)google\.com$/i.test(new URL(e.url).hostname)) store().loadAccounts()
+          } catch {
+            // нестандартный или пустой URL
+          }
         }
       ],
       [
@@ -206,6 +246,7 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
         'did-navigate-in-page',
         (e: Electron.DidNavigateInPageEvent) => {
           if (!e.isMainFrame) return
+          if (store().autofill?.tabId === id) useStore.setState({ autofill: null })
           up({ url: e.url })
           syncNav()
         }
@@ -213,7 +254,7 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
       [
         'page-title-updated',
         (e: Electron.PageTitleUpdatedEvent) => {
-          if (tab.resumeKey && el.getURL() === 'about:blank') return
+          if (liveTab()?.resumeKey && el.getURL() === 'about:blank') return
           up({ title: e.title })
           store().addHistory(el.getURL(), e.title)
         }
@@ -244,6 +285,7 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
       [
         'enter-html-full-screen',
         () => {
+          enteredFsRef.current = true
           useStore.setState({ htmlFullscreen: true })
           window.masaki.win.setFullScreen(true)
         }
@@ -251,6 +293,7 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
       [
         'leave-html-full-screen',
         () => {
+          enteredFsRef.current = false
           useStore.setState({ htmlFullscreen: false })
           window.masaki.win.setFullScreen(false)
         }
@@ -265,8 +308,20 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
     ]
     for (const [name, fn] of handlers) el.addEventListener(name, fn as EventListener)
     return () => {
+      clearThumbTimer()
       resize.disconnect()
       for (const [name, fn] of handlers) el.removeEventListener(name, fn as EventListener)
+      if (store().autofill?.tabId === id) useStore.setState({ autofill: null })
+      if (enteredFsRef.current) {
+        enteredFsRef.current = false
+        if (document.fullscreenElement) {
+          void document.exitFullscreen().catch(() => undefined)
+        }
+        if (store().htmlFullscreen) {
+          useStore.setState({ htmlFullscreen: false })
+          window.masaki.win.setFullScreen(false)
+        }
+      }
       cancelGoogleAccountEntry(id)
       unregisterWebview(id)
     }
@@ -274,6 +329,7 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
 
   useEffect(() => {
     if (!transparent) geometry.current = null
+    if (ref.current?.closest('.card.glassy')) return
     paintHostGlass(glassRef.current, geometry.current)
   }, [transparent, active, pane, ratio])
 
@@ -286,7 +342,7 @@ export function WebView({ tab, active, pane, ratio = 0.5 }: { tab: Tab; active: 
     ref,
     src: resumeSrc.current ?? tab.initialUrl,
     ...(initialReferrer.current ? { httpreferrer: initialReferrer.current } : {}),
-    partition: 'persist:frost', // старое имя сессии: в ней куки и входы, не менять
+    partition: window.masaki.partition || 'persist:frost',
     allowpopups: 'true',
     webpreferences: 'spellcheck=yes',
     className: 'wv' + (active || pane ? ' on' : '') + (tab.glassBg || transparent ? ' clear' : '') + (transparent ? ' yc-clear' : '') + (pane ? ' pane' : '') + (pane && active ? ' focused' : ''),

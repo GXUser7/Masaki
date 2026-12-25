@@ -5,15 +5,25 @@
 import { app, shell } from 'electron'
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import type { DefaultBrowserState } from '../shared/types'
 
+function allowTestRegName(): boolean {
+  if (!app.isPackaged) return true
+  const prof = process.env.MASAKI_PROFILE
+  if (!prof) return false
+  const tmp = path.resolve(os.tmpdir()).toLowerCase()
+  const resolved = path.resolve(prof).toLowerCase()
+  return resolved === tmp || resolved.startsWith(tmp + path.sep)
+}
+
 // Имя для тестов другое, чтобы они не трогали настоящую регистрацию и не открывали Параметры.
-const TEST_NAME = process.env.MASAKI_REG_NAME
-const NAME = TEST_NAME || 'Masaki'
-const CLIENT = `Software\\Clients\\StartMenuInternet\\${NAME}`
-const PROG_URL = `${NAME}URL`
-const PROG_HTML = `${NAME}HTML`
+const testName = (): string | undefined => (allowTestRegName() ? process.env.MASAKI_REG_NAME : undefined)
+const appName = (): string => testName() || 'Masaki'
+const clientKey = (): string => `Software\\Clients\\StartMenuInternet\\${appName()}`
+const progUrl = (): string => `${appName()}URL`
+const progHtml = (): string => `${appName()}HTML`
 const FILES = ['.htm', '.html', '.shtml', '.xht', '.xhtml', '.pdf', '.svg', '.webp']
 
 function reg(args: string[]): Promise<string> {
@@ -37,6 +47,10 @@ async function regValue(key: string, name: string | null): Promise<string | null
 const q = (s: string): string => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'
 
 function registryScript(exe: string): string {
+  const NAME = appName()
+  const CLIENT = clientKey()
+  const PROG_URL = progUrl()
+  const PROG_HTML = progHtml()
   const icon = `${exe},0`
   const out = ['Windows Registry Editor Version 5.00', '']
   const key = (k: string, values: Record<string, string>): void => {
@@ -63,7 +77,7 @@ function registryScript(exe: string): string {
     key(`Software\\Classes\\${prog}`, { '@': title, ...(isUrl ? { 'URL Protocol': '' } : {}) })
     key(`Software\\Classes\\${prog}\\Application`, { ApplicationName: NAME, ApplicationIcon: icon })
     key(`Software\\Classes\\${prog}\\DefaultIcon`, { '@': icon })
-    key(`Software\\Classes\\${prog}\\shell\\open\\command`, { '@': `"${exe}" "%1"` })
+    key(`Software\\Classes\\${prog}\\shell\\open\\command`, { '@': `"${exe}" -- "%1"` })
   }
   // «Открыть с помощью» для файлов страниц.
   for (const ext of FILES) key(`Software\\Classes\\${ext}\\OpenWithProgids`, { [PROG_HTML]: '' })
@@ -81,10 +95,10 @@ async function register(): Promise<void> {
   }
 }
 
-const canRegister = (): boolean => process.platform === 'win32' && (app.isPackaged || !!TEST_NAME)
+const canRegister = (): boolean => process.platform === 'win32' && (app.isPackaged || !!testName())
 
 async function registeredExe(): Promise<string | null> {
-  return regValue(`${CLIENT}\\shell\\open\\command`, null)
+  return regValue(`${clientKey()}\\shell\\open\\command`, null)
 }
 
 /**
@@ -102,10 +116,13 @@ export async function refreshRegistration(): Promise<void> {
 export async function defaultBrowserState(): Promise<DefaultBrowserState> {
   if (process.platform !== 'win32') return { supported: false, registered: false, isDefault: false }
   const registered = (await registeredExe()) !== null
-  // Windows 11 24H2 хранит выбор в UserChoiceLatest, раньше — в UserChoice.
+  // Windows 11 24H2 хранит выбор в подключе UserChoiceLatest\ProgId (значение ProgId), раньше — в UserChoice.
   const base = 'Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https'
-  const prog = (await regValue(`${base}\\UserChoiceLatest`, 'ProgId')) ?? (await regValue(`${base}\\UserChoice`, 'ProgId'))
-  return { supported: true, registered, isDefault: prog === PROG_URL }
+  const prog =
+    (await regValue(`${base}\\UserChoiceLatest\\ProgId`, 'ProgId')) ??
+    (await regValue(`${base}\\UserChoiceLatest`, 'ProgId')) ??
+    (await regValue(`${base}\\UserChoice`, 'ProgId'))
+  return { supported: true, registered, isDefault: prog === progUrl() }
 }
 
 /** Зарегистрироваться (если надо) и открыть страницу Masaki в «Приложениях по умолчанию». */
@@ -117,6 +134,6 @@ export async function makeDefault(): Promise<{ ok: boolean; error?: string }> {
   } catch (e) {
     return { ok: false, error: 'Windows не дал записать регистрацию: ' + (e instanceof Error ? e.message : String(e)) }
   }
-  if (!TEST_NAME) await shell.openExternal(`ms-settings:defaultapps?registeredAppUser=${encodeURIComponent(NAME)}`)
+  if (!testName()) await shell.openExternal(`ms-settings:defaultapps?registeredAppUser=${encodeURIComponent(appName())}`)
   return { ok: true }
 }

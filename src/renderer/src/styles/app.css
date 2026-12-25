@@ -3040,6 +3040,12 @@ input {
   height: 20px;
   fill: var(--on-pc);
 }
+.ct-ic.err {
+  background: var(--err-bg-hi);
+}
+.ct-ic.err svg {
+  fill: var(--err);
+}
 @keyframes ctPop {
   from {
     transform: scale(0.4) rotate(-40deg);
@@ -3192,12 +3198,29 @@ input {
 }
 
 /* ---------- Плавность сворачивания панели ---------- */
-.side {
+/* will-change держим только во время реальной анимации/перехода, чтобы не закреплять GPU-слои у скрытых панелей. */
+.app.animating .side {
   will-change: transform, opacity;
 }
 /* opacity здесь создавала постоянный backdrop root: стекло островов переставало размывать фон. */
-.capz {
+.app.animating .capz,
+.capz.morph {
   will-change: transform;
+}
+/* Плавающие оверлеи поверх живого <webview>: ограничиваем радиус blur, чтобы не гонять 52px проходы поверх видео/скролла. */
+.pop,
+.cmd,
+.findbar,
+.perm,
+.copy-toast,
+.tprev,
+.snap,
+.capz > *,
+.capz .dk-tabs,
+.capz .dk-dl,
+.capz .dk-dl-list,
+.capz .mplayer.dock {
+  backdrop-filter: blur(min(var(--blur), 20px)) saturate(160%);
 }
 /* Фон и размытие панели одинаковы во всех кадрах: замена на --glass-pop во время
    FLIP давала серую вспышку на полсекунды. Движение по-прежнему идёт через transform. */
@@ -4382,7 +4405,6 @@ svg[data-stroke='1'] {
   inset: 0;
   border-radius: 0 999px 999px 0;
   transform: translate3d(-100%, 0, 0);
-  will-change: transform;
   /* Мягкая заливка цветом темы и чуть более яркая передняя кромка. */
   background: linear-gradient(
     90deg,
@@ -4391,6 +4413,11 @@ svg[data-stroke='1'] {
     color-mix(in srgb, var(--primary) 46%, transparent) 100%
   );
   box-shadow: inset -2px 0 0 color-mix(in srgb, var(--primary) 55%, transparent);
+}
+.abar-fill[data-p='start'] > i,
+.abar-fill[data-p='crawl'] > i,
+.abar-fill[data-p='finish'] > i {
+  will-change: transform;
 }
 .abar-fill[data-p='start'],
 .abar-fill[data-p='crawl'],
@@ -5410,7 +5437,7 @@ svg[data-stroke='1'] {
   align-items: center;
   background: var(--glass);
   color: var(--on-surface);
-  backdrop-filter: blur(var(--blur)) saturate(140%);
+  backdrop-filter: blur(min(var(--blur), 20px)) saturate(140%);
   border: 1px solid var(--glass-line);
   box-shadow: var(--lift);
   animation: pop 0.45s var(--spring);
@@ -5477,7 +5504,7 @@ svg[data-stroke='1'] {
   flex-direction: column;
   gap: 2px;
   background: var(--glass-pop);
-  backdrop-filter: blur(var(--blur)) saturate(140%);
+  backdrop-filter: blur(min(var(--blur), 20px)) saturate(140%);
   border: 1px solid var(--glass-line);
   box-shadow: var(--lift);
   transform-origin: bottom right;
@@ -5770,7 +5797,7 @@ svg[data-stroke='1'] {
   border-radius: 26px;
   background: var(--glass);
   color: var(--on-surface);
-  backdrop-filter: blur(var(--blur)) saturate(140%);
+  backdrop-filter: blur(min(var(--blur), 20px)) saturate(140%);
   border: 1px solid var(--glass-line);
   box-shadow: var(--lift);
   transition:
@@ -6390,7 +6417,6 @@ svg[data-stroke='1'] {
   border: 0;
   padding: 0;
   background: var(--scrim);
-  backdrop-filter: blur(3px);
   animation: mkFade 0.25s ease-out;
 }
 @keyframes mkFade {
@@ -6443,9 +6469,13 @@ svg[data-stroke='1'] {
 }
 
 /* ---------- Две вкладки рядом ---------- */
-.card.split {
+.card.split,
+.card.page.glassy.split,
+.card.page.glassy.match.split,
+.light .card.page.glassy.match.split {
   background: transparent;
   box-shadow: none;
+  backdrop-filter: none;
 }
 .wv.pane {
   visibility: visible;
@@ -6613,6 +6643,17 @@ svg[data-stroke='1'] {
   place-items: center;
   border-radius: var(--r-l);
   overflow: hidden;
+}
+/* Когда открыт «Взгляд» (.gl-layer, fixed z-index: 50), диалоги/разрешения/выборщики его webview
+   должны всплывать поверх .gl-layer, иначе .gl-wv перекрывает их и блокирует клики. */
+.app.glance-open .pk-layer {
+  position: fixed;
+  z-index: 55;
+  border-radius: 0;
+}
+.app.glance-open .perm {
+  position: fixed;
+  z-index: 54;
 }
 .pk-scrim {
   position: absolute;
@@ -8291,7 +8332,7 @@ svg[data-ic='history'] > :is(path, .ic-p) {
   padding: 18px;
   border-radius: 24px;
   background: var(--glass-pop);
-  backdrop-filter: blur(var(--blur));
+  backdrop-filter: blur(min(var(--blur), 20px));
   box-shadow: var(--lift);
   display: flex;
   flex-direction: column;
@@ -8667,7 +8708,7 @@ svg[data-ic='history'] > :is(path, .ic-p) {
   height: min(780px, calc(100vh - 40px));
   border-radius: 28px;
   background: var(--glass-pop);
-  backdrop-filter: blur(var(--blur)) saturate(170%);
+  backdrop-filter: blur(min(var(--blur), 20px)) saturate(170%);
   box-shadow: var(--lift);
   overflow: hidden;
   display: flex;

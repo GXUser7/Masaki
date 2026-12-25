@@ -183,11 +183,16 @@ try {
   const after = await app.firstWindow()
   await after.waitForSelector('.stage', { timeout: 30000 })
   check((await app.evaluate(({ app }) => app.getVersion())) === '0.0.2', 'работает 0.0.2')
-  const restored = await waitFor(
+  // Фоновые вкладки восстанавливаются лениво (активной перед обновлением была вкладка настроек),
+  // поэтому проверяем восстановление вкладки в списке и кликаем её, чтобы убедиться в загрузке webview.
+  const tabItem = after.locator('.tab-main').filter({ hasText: /Сайт-приложение|app-like\.html/ }).first()
+  const tabRestored = await waitFor(() => tabItem.count().then((n) => n > 0), 'вкладка в списке после обновления', 20000).catch(() => false)
+  if (tabRestored) await tabItem.click()
+  const restored = tabRestored && (await waitFor(
     () => app.evaluate(({ webContents }) => webContents.getAllWebContents().some((w) => w.getURL().includes('app-like.html'))),
     'вкладка, открытая до обновления',
     20000
-  ).catch(() => false)
+  ).catch(() => false))
   check(restored, 'вкладки вернулись после обновления')
   await waitFor(() => after.locator('.ib.has-update').count().then((n) => n === 0), 'точки больше нет', 10000).catch(() => null)
   check((await after.locator('.ib.has-update').count()) === 0, 'новее версии нет — точки на меню нет')

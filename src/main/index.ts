@@ -20,16 +20,17 @@ import {
 } from 'electron'
 import { randomUUID } from 'crypto'
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
-import { getDomain } from 'tldts'
+import { getDomain, parse as parseDomain } from 'tldts'
 import { ElectronBlocker } from '@ghostery/adblocker-electron'
-import { JsonFile } from './store'
+import { JsonFile, markStoreQuitting } from './store'
 import { keepTestWindowHidden, testFakeMedia, testHeadless, testPlainStorage } from './testMode'
 import { chromeBookmarks, chromeHistory, chromeProfiles, chromeShortcuts } from './chromeImport'
 import * as sync from './sync'
 import * as passwords from './passwords'
 import * as passkeys from './passkeys'
-import { answerExternal, initExternalProtocols, requestExternal, watchExternalProtocols } from './externalProtocols'
+import { answerExternal, dropExternalPending, initExternalProtocols, requestExternal, watchExternalProtocols } from './externalProtocols'
 import { dropDevicePending, initDevices } from './devices'
 import { appFromArgv, flushApps, initApps, launchApp } from './apps'
 import * as autofill from './autofill'
@@ -38,7 +39,15 @@ import { initDndGuard, watchDndContents, watchDndWindow } from './dndGuard'
 import { searchImage } from './searchImage'
 import { copyPageImage } from './copyImage'
 import { clearTabMedia, downloadPageVideo, noteMediaResponse } from './videoDownload'
-import { initTabMemory, noteTabCreation, prepareTabRestore, preserveForHibernation, restoreAttachedTab } from './tabMemory'
+import {
+  clearSavedTabSnapshots,
+  initTabMemory,
+  noteTabAttach,
+  noteTabCreation,
+  prepareTabRestore,
+  preserveForHibernation,
+  restoreAttachedTab
+} from './tabMemory'
 import {
   initYouCloud,
   isYouCloudExtension,
@@ -78,17 +87,23 @@ import {
 } from './downloads'
 import { registerPrintIpc } from './print'
 import {
+  ackSleepTabs,
   clearTrayState,
   destroyTray,
   emitPowerMode,
   getMemorySummary,
   hideToTray,
   initTray,
+  isCreatingMainWindow,
   isInTray,
   isQuitting,
   markQuitting,
+  markUiReady,
   onMainWindowReady,
   purgeMemoryNow,
+  queueCommand,
+  resetUiReady,
+  setCreatingMainWindow,
   showFromTray,
   syncTrayEnabled
 } from './tray'
@@ -116,8 +131,14 @@ import {
 } from '../shared/types'
 
 // Имя сессии осталось от старого названия (Frost): в ней куки и входы пользователя, не менять.
-const PARTITION = 'persist:frost'
+// В инкогнито используем чисто in-memory партицию без префикса 'persist:' — никаких файлов сессии на диске.
+const TABS_PARTITION_NORMAL = 'persist:frost'
+const TABS_PARTITION_INCOGNITO = 'frost-incognito'
+const activePartition = (): string => (profiles.isIncognito() ? TABS_PARTITION_INCOGNITO : TABS_PARTITION_NORMAL)
 const HISTORY_LIMIT = 50_000
+const HISTORY_REMOVED_LIMIT = 5_000
+const FAVICON_MAX = 800
+const ALLOWED_EDIT_CMDS = new Set<('cut' | 'copy' | 'paste' | 'selectAll' | 'undo' | 'redo')>(['cut', 'copy', 'paste', 'selectAll', 'undo', 'redo'])
 
 const settingsFile = new JsonFile<Settings>('settings.json')
 const sessionFile = new JsonFile<SavedSession>('session.json')
@@ -127,8 +148,24 @@ const faviconFile = new JsonFile<Record<string, string>>('favicons.json')
 let favicons: Record<string, string> = {}
 const windowFile = new JsonFile<{ bounds: Electron.Rectangle; maximized: boolean }>('window.json')
 
-const allowedCertHosts = new Set<string>()
-const lastCertErrors = new Map<number, CertErrorInfo>()
+/** Исключения SSL привязаны к хосту + отпечатку конкретного сертификата и только к сессии вкладок. */
+const allowedCerts = new Map<string, Set<string>>()
+const lastCertErrors = new Map<number, CertErrorInfo & { fingerprint?: string }>()
+const lastCertErrorByHost = new Map<string, { fingerprint: string; at: number }>()
+
+function allowTestEnvOverrides(): boolean {
+  if (!app.isPackaged) return true
+  const prof = process.env.MASAKI_PROFILE
+  if (!prof) return false
+  const tmp = path.resolve(os.tmpdir()).toLowerCase()
+  const resolved = path.resolve(prof).toLowerCase()
+  return resolved === tmp || resolved.startsWith(tmp + path.sep)
+}
+
+function isGoogleHost(hostname: string): boolean {
+  const p = parseDomain(hostname)
+  return !!p.publicSuffix && p.domainWithoutSuffix === 'google'
+}
 
 function certHostKey(raw: string): string | null {
   try {
@@ -140,27 +177,52 @@ function certHostKey(raw: string): string | null {
   }
 }
 
+function isCertBypassedOrigin(raw: string | undefined): boolean {
+  if (!raw) return false
+  const key = certHostKey(raw)
+  if (!key) return false
+  const fps = allowedCerts.get(key)
+  return !!fps && fps.size > 0
+}
+
 app.on('certificate-error', (event, wc, url, error, certificate, callback) => {
+  const ses = session.fromPartition(activePartition())
+  if (!wc || wc.isDestroyed() || wc.session !== ses) {
+    callback(false)
+    return
+  }
   const key = certHostKey(url)
-  if (key && allowedCertHosts.has(key)) {
+  const fp = certificate?.fingerprint || ''
+  if (key && fp && allowedCerts.get(key)?.has(fp)) {
     event.preventDefault()
     callback(true)
     return
   }
-  if (key && wc && !wc.isDestroyed()) {
+  const isMainFrame = (event as unknown as { isMainFrame?: boolean }).isMainFrame !== false
+  if (key && isMainFrame) {
     lastCertErrors.set(wc.id, {
       url,
       host: key,
       error,
       issuer: certificate?.issuerName || undefined,
       subject: certificate?.subjectName || undefined,
-      validExpiry: certificate?.validExpiry || undefined
+      validExpiry: certificate?.validExpiry || undefined,
+      fingerprint: fp || undefined
     })
+    if (fp) {
+      lastCertErrorByHost.set(key, { fingerprint: fp, at: Date.now() })
+      if (lastCertErrorByHost.size > 200) {
+        const first = lastCertErrorByHost.keys().next().value
+        if (first) lastCertErrorByHost.delete(first)
+      }
+    }
   }
   callback(false)
 })
 
 let win: BrowserWindow | null = null
+let mainUiWc: WebContents | null = null
+const liveWinWc = (): WebContents | null => (win && !win.isDestroyed() ? win.webContents : null)
 if (testHeadless) app.on('browser-window-created', (_event, window) => keepTestWindowHidden(window))
 let history: HistoryEntry[] = []
 let historyRemoved: string[] = []
@@ -263,8 +325,9 @@ function effectiveReferrer(targetUrl: string, ref?: Electron.Referrer): string |
 }
 
 const OPEN_MARKER = 'about:blank#masaki-open='
+const PENDING_OPEN_ATTACH_STALE_MS = 10_000
 const pendingOpens = new Map<string, { url: string; referrer?: Electron.Referrer; postBody: Electron.PostBody; timer: NodeJS.Timeout }>()
-let attachingOpenKey: string | undefined
+const pendingOpenQueues = new WeakMap<WebContents, { key: string; stale: NodeJS.Timeout }[]>()
 const pendingOpenForWc = new WeakMap<WebContents, string>()
 
 function queuePendingOpen(url: string, referrer: Electron.Referrer | undefined, postBody: Electron.PostBody): string {
@@ -275,16 +338,55 @@ function queuePendingOpen(url: string, referrer: Electron.Referrer | undefined, 
   return key
 }
 
-function preparePendingOpen(params: Record<string, string>): void {
-  attachingOpenKey = undefined
+function enqueuePendingOpen(host: WebContents, key: string): void {
+  let queue = pendingOpenQueues.get(host)
+  if (!queue) {
+    queue = []
+    pendingOpenQueues.set(host, queue)
+  }
+  const entry = {
+    key,
+    stale: setTimeout(() => {
+      const q = pendingOpenQueues.get(host)
+      if (!q) return
+      const idx = q.indexOf(entry)
+      if (idx >= 0) q.splice(idx, 1)
+      if (!q.length) pendingOpenQueues.delete(host)
+    }, PENDING_OPEN_ATTACH_STALE_MS)
+  }
+  entry.stale.unref()
+  queue.push(entry)
+}
+
+function dequeuePendingOpen(host: WebContents | null | undefined): string | undefined {
+  if (!host) return undefined
+  const queue = pendingOpenQueues.get(host)
+  if (!queue || !queue.length) return undefined
+  const entry = queue.shift()!
+  clearTimeout(entry.stale)
+  if (!queue.length) pendingOpenQueues.delete(host)
+  return entry.key
+}
+
+function preparePendingOpen(host: WebContents, params: Record<string, string>): void {
   if (!params.src?.startsWith(OPEN_MARKER)) return
-  attachingOpenKey = params.src.slice(OPEN_MARKER.length)
+  const key = params.src.slice(OPEN_MARKER.length)
   params.src = ''
+  enqueuePendingOpen(host, key)
 }
 
 function notePendingOpen(contents: WebContents): void {
-  if (attachingOpenKey) pendingOpenForWc.set(contents, attachingOpenKey)
-  attachingOpenKey = undefined
+  if (pendingOpenForWc.has(contents)) return
+  const key = dequeuePendingOpen(contents.hostWebContents)
+  if (key) pendingOpenForWc.set(contents, key)
+}
+
+function notePendingOpenAttach(host: WebContents, contents: WebContents): void {
+  if (pendingOpenForWc.has(contents)) return
+  const url = contents.getURL()
+  if (url && url !== 'about:blank') return
+  const key = dequeuePendingOpen(host)
+  if (key) pendingOpenForWc.set(contents, key)
 }
 
 function loadPendingOpen(contents: WebContents): void {
@@ -429,17 +531,22 @@ function startupLog(): void {
 if (!profiles.isIncognito()) startupLog()
 
 const appWindows = new Set<BrowserWindow>()
-const trustedUi = (sender: WebContents): boolean => sender === win?.webContents || [...appWindows].some((w) => !w.isDestroyed() && w.webContents === sender)
+const trustedUi = (sender: WebContents): boolean =>
+  sender === liveWinWc() || [...appWindows].some((w) => !w.isDestroyed() && w.webContents === sender)
 function sendUi(channel: string, payload?: unknown): void {
   const id = (payload as { wcId?: number } | null)?.wcId
   const guest = typeof id === 'number' ? webContents.fromId(id) : undefined
-  if (guest?.hostWebContents && trustedUi(guest.hostWebContents)) guest.hostWebContents.send(channel, payload)
-  else for (const w of [win, ...appWindows]) if (w && !w.isDestroyed()) w.webContents.send(channel, payload)
+  if (guest && !guest.isDestroyed() && guest.hostWebContents && trustedUi(guest.hostWebContents) && !guest.hostWebContents.isDestroyed()) {
+    guest.hostWebContents.send(channel, payload)
+  } else {
+    for (const w of [win, ...appWindows]) if (w && !w.isDestroyed() && !w.webContents.isDestroyed()) w.webContents.send(channel, payload)
+  }
 }
 
 function send(c: Command): void {
   const source = 'wcId' in c && typeof c.wcId === 'number' ? webContents.fromId(c.wcId) : undefined
-  ;(source?.hostWebContents ?? win?.webContents)?.send('command', c)
+  const target = (source && !source.isDestroyed() ? source.hostWebContents : undefined) ?? liveWinWc()
+  if (target && !target.isDestroyed()) target.send('command', c)
 }
 
 function mergeSettings(saved: Partial<Settings> | null): Settings {
@@ -478,7 +585,7 @@ function attachShortcuts(contents: WebContents, isGuest: boolean): void {
     }
     // Горячие клавиши расширений (chrome.commands): проверяем до общих клавиш только когда
     // клавиша действительно забиндена за активным расширением, чтобы не ломать хоткеи Masaki.
-    if (isGuest || contents === win?.webContents) {
+    if (isGuest || contents === liveWinWc()) {
       if (extensions.handleCommandShortcut({ code: input.code, key: input.key, ctrl: input.control, shift: input.shift, alt: input.alt, meta: input.meta })) {
         event.preventDefault()
         return
@@ -606,7 +713,7 @@ function emitPageMenu(contents: WebContents, p: ContextMenuParams): void {
     canGoForward: nav.canGoForward(),
     extItems: extensions.contextMenuItems(contents, p)
   }
-  ;(contents.hostWebContents ?? win?.webContents)?.send('page-menu', params)
+  ;(contents.hostWebContents ?? liveWinWc())?.send('page-menu', params)
 }
 
 function sendPageMenu(contents: WebContents, p: ContextMenuParams): void {
@@ -640,22 +747,24 @@ async function savePage(contents: WebContents): Promise<void> {
 }
 
 function runPageAction(contents: WebContents, a: PageAction): void {
+  const ownerWin = BrowserWindow.fromWebContents(contents.hostWebContents ?? contents) ?? win
+  const ownerUi = contents.hostWebContents ?? liveWinWc()
   switch (a.type) {
     case 'edit':
-      contents[a.cmd]()
+      if (ALLOWED_EDIT_CMDS.has(a.cmd)) contents[a.cmd]()
       break
     case 'replace':
-      contents.replaceMisspelling(a.word)
+      if (typeof a.word === 'string') contents.replaceMisspelling(a.word)
       break
     case 'add-word':
-      contents.session.addWordToSpellCheckerDictionary(a.word)
+      if (typeof a.word === 'string') contents.session.addWordToSpellCheckerDictionary(a.word)
       break
     case 'copy-image':
       void copyPageImage(
         contents,
         { x: a.x, y: a.y, srcURL: a.srcURL, frameURL: a.frameURL },
-        win,
-        (img) => notifyCopied({ title: 'Картинка скопирована', image: thumbOf(img) })
+        ownerWin,
+        (img) => notifyCopied({ title: 'Картинка скопирована', image: thumbOf(img) }, ownerUi)
       )
       break
     case 'download':
@@ -663,13 +772,13 @@ function runPageAction(contents: WebContents, a: PageAction): void {
       contents.downloadURL(a.url)
       break
     case 'download-video':
-      void downloadPageVideo(contents, a.video, notifyCopied)
+      void downloadPageVideo(contents, a.video, (info) => notifyCopied(info, ownerUi))
       break
     case 'save-page':
       void savePage(contents)
       break
     case 'print':
-      ;(contents.hostWebContents ?? win?.webContents)?.send('command', { type: 'print' })
+      ;(contents.hostWebContents ?? liveWinWc())?.send('command', { type: 'print', wcId: contents.id })
       break
     case 'inspect':
       contents.inspectElement(Math.round(a.x), Math.round(a.y))
@@ -706,9 +815,25 @@ function runPageAction(contents: WebContents, a: PageAction): void {
   }
 }
 
-/** Скрипт для видео/аудио под курсором: ищем медиа-элемент сквозь накрывающие его слои. */
+/** Скрипт для видео/аудио под курсором: ищем медиа-элемент сквозь оверлеи и открытые Shadow DOM. */
 function findMediaJs(x: number, y: number): string {
-  return `(document.elementsFromPoint(${x}, ${y}).find((e) => e instanceof HTMLMediaElement) || null)`
+  return `((px, py) => {
+    const seen = new Set();
+    const walk = (root, depth) => {
+      if (!root || depth > 8 || seen.has(root)) return null;
+      seen.add(root);
+      const list = typeof root.elementsFromPoint === 'function' ? root.elementsFromPoint(px, py) : [];
+      for (const el of list) {
+        if (el instanceof HTMLMediaElement) return el;
+        if (el && el.shadowRoot) {
+          const hit = walk(el.shadowRoot, depth + 1);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    return walk(document, 0);
+  })(${Number(x) || 0}, ${Number(y) || 0})`
 }
 
 function mediaScript(op: string, x: number, y: number): string {
@@ -721,6 +846,44 @@ function mediaScript(op: string, x: number, y: number): string {
     play: 'if (m.paused) m.play(); else m.pause()'
   }
   return `(() => { const m = ${m}; if (!m) return; ${body[op] ?? ''} })()`
+}
+
+/** Смещение вложенного фрейма относительно top-level viewport (для capturePage кросс-доменного видео). */
+async function frameViewportOffset(contents: WebContents, targetFrame: Electron.WebFrameMain): Promise<{ x: number; y: number }> {
+  let ox = 0
+  let oy = 0
+  let child: Electron.WebFrameMain | null = targetFrame
+  while (child && child !== contents.mainFrame) {
+    const parent: Electron.WebFrameMain | null = child.parent
+    if (!parent || parent.detached) break
+    const childUrl = child.url
+    try {
+      const delta = (await parent.executeJavaScript(
+        `((url) => {
+          const frames = [...document.querySelectorAll('iframe, frame')];
+          const match = frames.find((f) => {
+            try { return f.contentWindow && f.contentWindow.location && f.contentWindow.location.href === url } catch {}
+            return f.src === url;
+          }) || frames.find((f) => url && f.src && url.startsWith(f.src));
+          if (!match) return { x: 0, y: 0 };
+          const r = match.getBoundingClientRect();
+          const cs = getComputedStyle(match);
+          return {
+            x: r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0),
+            y: r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0)
+          };
+        })(${JSON.stringify(childUrl)})`
+      )) as { x: number; y: number } | null
+      if (delta && Number.isFinite(delta.x) && Number.isFinite(delta.y)) {
+        ox += delta.x
+        oy += delta.y
+      }
+    } catch {
+      break
+    }
+    child = parent
+  }
+  return { x: ox, y: oy }
 }
 
 /** Кадр видео в буфер обмена: сначала чисто через canvas, если сайт не даёт — снимком области. */
@@ -737,31 +900,50 @@ async function copyVideoFrame(contents: WebContents, x: number, y: number, frame
   let img: Electron.NativeImage | null = null
   if (res.data && res.data.length > 32) img = nativeImage.createFromDataURL(res.data)
   else if (res.rect) {
+    let rx = res.rect.x
+    let ry = res.rect.y
+    if (targetFrame && targetFrame !== contents.mainFrame) {
+      const off = await frameViewportOffset(contents, targetFrame)
+      rx += off.x
+      ry += off.y
+    }
     const z = contents.getZoomFactor()
     img = await contents.capturePage({
-      x: Math.round(res.rect.x * z),
-      y: Math.round(res.rect.y * z),
-      width: Math.round(res.rect.w * z),
-      height: Math.round(res.rect.h * z)
+      x: Math.max(0, Math.round(rx * z)),
+      y: Math.max(0, Math.round(ry * z)),
+      width: Math.max(1, Math.round(res.rect.w * z)),
+      height: Math.max(1, Math.round(res.rect.h * z))
     })
   }
   if (!img || img.isEmpty()) return
   await writeImage(img)
-  notifyCopied({ title: 'Кадр скопирован', image: thumbOf(img) })
+  notifyCopied({ title: 'Кадр скопирован', image: thumbOf(img) }, contents.hostWebContents ?? liveWinWc())
 }
 
 /** В Electron 44 буфер обмена асинхронный, как в вебе: картинка кладётся через ClipboardItem. */
 async function writeImage(img: Electron.NativeImage): Promise<void> {
   const png = img.toPNG()
-  await clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) })])
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) })])
+      return
+    } catch (err) {
+      if (attempt === 2) throw err
+      await new Promise((r) => setTimeout(r, 80))
+    }
+  }
 }
 
 // ---------- Плашка «Скопировано» ----------
 // Что именно попало в буфер, интерфейс показывает плашкой внизу страницы. Читаем сам буфер, а не слова
 // страницы: сайт мог подменить текст в обработчике copy, и показать надо то, что вставится.
 
-function notifyCopied(c: CopiedInfo): void {
-  win?.webContents.send('copied', c)
+function notifyCopied(c: CopiedInfo, targetUi?: WebContents | null): void {
+  if (targetUi && !targetUi.isDestroyed() && trustedUi(targetUi)) {
+    targetUi.send('copied', c)
+    return
+  }
+  sendUi('copied', c)
 }
 
 /** Уменьшенная копия для плашки: в интерфейс не тащим многомегабайтный PNG. */
@@ -795,9 +977,16 @@ async function saveAsPdf(contents: WebContents): Promise<void> {
     defaultPath: path.join(getDownloadDir(), title + '.pdf'),
     filters: [{ name: 'PDF', extensions: ['pdf'] }]
   })
-  if (canceled || !filePath) return
-  const pdf = await contents.printToPDF({ printBackground: true })
-  await fs.promises.writeFile(filePath, pdf)
+  if (canceled || !filePath || contents.isDestroyed()) return
+  await contents.executeJavaScript('window.__masakiGlass?.suspend?.()').catch(() => undefined)
+  try {
+    const pdf = await contents.printToPDF({ printBackground: true })
+    await fs.promises.writeFile(filePath, pdf)
+  } finally {
+    if (!contents.isDestroyed()) {
+      await contents.executeJavaScript('window.__masakiGlass?.resume?.()').catch(() => undefined)
+    }
+  }
 }
 
 // ---------- Аддоны: блокировщик рекламы и расширения Chrome ----------
@@ -812,22 +1001,35 @@ function applyAdblock(on: boolean): Promise<{ ok: boolean; error?: string }> {
   return run
 }
 
+const fetchWithTimeout: typeof fetch = (input, init) => {
+  const timeout = AbortSignal.timeout(15_000)
+  const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout
+  return fetch(input, { ...init, signal })
+}
+
 async function applyAdblockNow(on: boolean): Promise<{ ok: boolean; error?: string }> {
-  const ses = session.fromPartition(PARTITION)
+  const ses = session.fromPartition(activePartition())
   try {
     if (on) {
       if (!blocker) {
         // Фильтры Ghostery (реклама и трекеры) кэшируются в профиле, чтобы не качать их при каждом запуске.
         const cache = path.join(app.getPath('userData'), 'adblock-engine.bin')
-        blocker = await ElectronBlocker.fromPrebuiltAdsAndTracking(fetch, {
-          path: cache,
-          read: fs.promises.readFile,
-          write: fs.promises.writeFile
-        })
+        blocker = await ElectronBlocker.fromPrebuiltAdsAndTracking(
+          fetchWithTimeout,
+          profiles.isIncognito()
+            ? undefined
+            : {
+                path: cache,
+                read: fs.promises.readFile,
+                write: fs.promises.writeFile
+              }
+        )
       }
       if (!blocker.isBlockingEnabled(ses)) blocker.enableBlockingInSession(ses)
-    } else if (blocker?.isBlockingEnabled(ses)) {
-      blocker.disableBlockingInSession(ses)
+    } else if (blocker) {
+      if (blocker.isBlockingEnabled(ses)) blocker.disableBlockingInSession(ses)
+      // Освобождаем ~20–40 МБ кучи движка Ghostery, когда блокировщик выключен.
+      blocker = null
     }
     // Блокировщик ставит свой onHeadersReceived/onBeforeRequest и, выключаясь, снимает любой:
     // восстанавливаем общий сетевой конвейер (YouCloud, DNR и webRequest расширений).
@@ -844,7 +1046,7 @@ function extInfo(e: Electron.Extension): ExtensionInfo {
 
 /** Установленные расширения: загруженные и отключённые пользователем. */
 function extList(): ExtensionInfo[] {
-  const loaded = session.fromPartition(PARTITION).extensions.getAllExtensions().map(extInfo)
+  const loaded = session.fromPartition(activePartition()).extensions.getAllExtensions().map(extInfo)
   const ids = new Set(loaded.map((e) => e.id))
   const off = settings.addons.disabledExtensions.filter((d) => !ids.has(d.id)).map(extensions.infoOfDisabled)
   return [...loaded, ...off].sort((a, b) => a.name.localeCompare(b.name))
@@ -860,21 +1062,21 @@ const installPrompts = new Map<string, (allow: boolean) => void>()
 let extChangedTimer: NodeJS.Timeout | undefined
 function extChanged(): void {
   clearTimeout(extChangedTimer)
-  extChangedTimer = setTimeout(() => win?.webContents.send('ext:changed'), 150)
+  extChangedTimer = setTimeout(() => liveWinWc()?.send('ext:changed'), 150)
 }
 
 function startExtensions(): Promise<void> {
   return extensions.initExtensions({
-    session: session.fromPartition(PARTITION),
+    session: session.fromPartition(activePartition()),
     win: () => win,
     send,
     disabled: () => settings.addons.disabledExtensions.map((d) => d.id),
     changed: extChanged,
-    onWebRequestTopologyChanged: () => syncSessionWebRequest(session.fromPartition(PARTITION)),
+    onWebRequestTopologyChanged: () => syncSessionWebRequest(session.fromPartition(activePartition())),
     historyList: () => history,
     clearHistory: () => {
       history = []
-      historyFile.write(history, 0)
+      if (!profiles.isIncognito()) historyFile.write(history, 0)
       sync.onHistoryCleared()
     },
     favoritesList: () => settings.favorites,
@@ -885,14 +1087,21 @@ function startExtensions(): Promise<void> {
       const ok = await new Promise<boolean>((resolve) => {
         // Без ответа магазин ждёт вечно («навсегда устанавливает»): окно перезагрузилось, ответ утерян.
         // Через три минуты считаем отказом — кнопку «Установить» на сайте можно нажать снова.
-        const done = (allow: boolean): void => {
+        let settled = false
+        const done = (allow: boolean, dismiss = false): void => {
+          if (settled) return
+          settled = true
           clearTimeout(timer)
+          if (installPrompts.get(p.id) === handle) installPrompts.delete(p.id)
+          if (dismiss && win && !win.isDestroyed()) win.webContents.send('ext:install-dismiss', p.id)
           resolve(allow)
         }
-        const timer = setTimeout(() => done(false), 3 * 60_000)
-        if (!win) return done(false)
+        const handle = (allow: boolean): void => done(allow, false)
+        const timer = setTimeout(() => done(false, true), 3 * 60_000)
+        timer.unref()
+        if (!win) return done(false, false)
         installPrompts.get(p.id)?.(false)
-        installPrompts.set(p.id, done)
+        installPrompts.set(p.id, handle)
         if (win.isMinimized()) win.restore()
         win.webContents.send('ext:install-prompt', p)
       })
@@ -905,7 +1114,8 @@ function startExtensions(): Promise<void> {
 }
 
 async function loadSavedExtensions(): Promise<void> {
-  const ext = session.fromPartition(PARTITION).extensions
+  if (profiles.isIncognito()) return
+  const ext = session.fromPartition(activePartition()).extensions
   const off = new Set(settings.addons.disabledExtensions.map((d) => d.path))
   for (const p of settings.addons.extensions) {
     // YouCloud встроен в Masaki: его расширение здесь не работает и мешало бы мосту.
@@ -926,7 +1136,11 @@ const devicePermissions = new Set(['usb', 'hid', 'serial', 'bluetooth', 'display
 const permissionsFile = new JsonFile<Record<string, boolean>>('permissions.json')
 /** Решения «origin|право». Камера и микрофон — разные права: разрешённый микрофон не открывает камеру. */
 let decisions: Record<string, boolean> = {}
-const pendingPermissions = new Map<string, (allow: boolean, remember: boolean) => void>()
+/** Права и ожидающие ответы привязаны к владельцу UI-окна (главному или appWindow). */
+const pendingPermissions = new Map<
+  string,
+  { owner: WebContents; done: (allow: boolean, remember: boolean) => void; cleanup: () => void }
+>()
 
 /** Полный origin: http и https одного хоста, как и разные порты, — разные сайты. */
 function originOf(url: string): string {
@@ -970,7 +1184,7 @@ function migratePermissions(saved: Record<string, unknown>): Record<string, bool
       if (permission !== 'media') result[legacyOrigin(origin) + '|' + permission] = allow
     }
   }
-  if (changed) permissionsFile.write(result, 0)
+  if (changed && !profiles.isIncognito()) permissionsFile.write(result, 0)
   return result
 }
 
@@ -1034,7 +1248,8 @@ function syncSessionWebRequest(ses: Electron.Session): void {
   const uiId = (): number | undefined => (win && !win.isDestroyed() ? win.webContents.id : undefined)
 
   // 1. onBeforeRequest: очистка пустого pageId на Google, встроенный блокировщик + DNR/webRequest расширений.
-  const needBeforeReq = blocking() || extNet.hasAnyDnrRules() || extNet.hasListenersFor('onBeforeRequest')
+  const hasExtBeforeReq = extNet.hasAnyDnrRules() || extNet.hasListenersFor('onBeforeRequest')
+  const needBeforeReq = blocking() || hasExtBeforeReq
   const beforeReqUrls = needBeforeReq ? ['<all_urls>'] : ['https://*.google.com/*']
   ses.webRequest.onBeforeRequest({ urls: beforeReqUrls }, (details, callback) => {
     try {
@@ -1052,6 +1267,10 @@ function syncSessionWebRequest(ses: Electron.Session): void {
           }
         })
         if (handledByGhostery) return
+      }
+      if (!extNet.hasAnyDnrRules() && !extNet.hasListenersFor('onBeforeRequest')) {
+        callback({})
+        return
       }
       void extNet
         .handleBeforeRequest(details, uiId())
@@ -1107,48 +1326,53 @@ function syncSessionWebRequest(ses: Electron.Session): void {
   })
 
   // 3. onHeadersReceived: YouCloud (звук YouTube), встроенный Ghostery CSP и DNR/webRequest расширений.
-  const needHeadersOut = blocking() || extNet.hasAnyDnrHeaderRules() || extNet.hasListenersFor('onHeadersReceived')
-  ses.webRequest.onHeadersReceived(
-    { urls: needHeadersOut ? ['<all_urls>'] : YOUCLOUD_MEDIA_URLS },
-    (details, callback) => {
-      try {
-        const ycMedia = readableMedia(details)
-        if (ycMedia) return callback({ responseHeaders: ycMedia })
+  const hasExtHeadersOut = extNet.hasAnyDnrHeaderRules() || extNet.hasListenersFor('onHeadersReceived')
+  const needHeadersOut = blocking() || hasExtHeadersOut
+  const headersOutFilter: Electron.WebRequestFilter = hasExtHeadersOut
+    ? { urls: ['<all_urls>'] }
+    : blocking()
+      // Ghostery обрабатывает только mainFrame/subFrame, но YouCloud нужен CORS на медиа-потоках (xhr/media).
+      ? { urls: ['<all_urls>'], types: ['mainFrame', 'subFrame', 'xhr', 'media'] }
+      : { urls: YOUCLOUD_MEDIA_URLS }
+  ses.webRequest.onHeadersReceived(headersOutFilter, (details, callback) => {
+    try {
+      const ycMedia = readableMedia(details)
+      if (ycMedia) return callback({ responseHeaders: ycMedia })
+      if (!needHeadersOut) return callback({})
 
-        const afterGhostery = (res: Electron.HeadersReceivedResponse): void => {
-          const mergedDetails: Electron.OnHeadersReceivedListenerDetails = res?.responseHeaders
-            ? { ...details, responseHeaders: res.responseHeaders as Record<string, string[]> }
-            : details
-          if (!extNet.hasAnyDnrHeaderRules() && !extNet.hasListenersFor('onHeadersReceived')) {
-            return callback(res ?? {})
-          }
-          void extNet
-            .handleHeadersReceived(mergedDetails, uiId())
-            .then((next) => callback(next ? { responseHeaders: next } : (res ?? {})))
-            .catch(() => callback(res ?? {}))
+      const afterGhostery = (res: Electron.HeadersReceivedResponse): void => {
+        const mergedDetails: Electron.OnHeadersReceivedListenerDetails = res?.responseHeaders
+          ? { ...details, responseHeaders: res.responseHeaders as Record<string, string[]> }
+          : details
+        if (!extNet.hasAnyDnrHeaderRules() && !extNet.hasListenersFor('onHeadersReceived')) {
+          return callback(res ?? {})
         }
-
-        if (blocker && blocking()) {
-          try {
-            return blocker.onHeadersReceived(details, afterGhostery)
-          } catch {
-            return afterGhostery({})
-          }
-        }
-        afterGhostery({})
-      } catch {
-        callback({})
+        void extNet
+          .handleHeadersReceived(mergedDetails, uiId())
+          .then((next) => callback(next ? { responseHeaders: next } : (res ?? {})))
+          .catch(() => callback(res ?? {}))
       }
+
+      if (blocker && blocking() && (details.resourceType === 'mainFrame' || details.resourceType === 'subFrame')) {
+        try {
+          return blocker.onHeadersReceived(details, afterGhostery)
+        } catch {
+          return afterGhostery({})
+        }
+      }
+      afterGhostery({})
+    } catch {
+      callback({})
     }
-  )
+  })
 
   // 4. Остальные наблюдательные события chrome.webRequest и пассивный перехват видеопотоков вкладки.
-  extNet.attachWebRequestObservers(ses, () => win?.webContents, noteMediaResponse)
+  extNet.attachWebRequestObservers(ses, () => liveWinWc() ?? undefined, noteMediaResponse)
 }
 
 function setupBrowsingSession(): void {
-  const ses = session.fromPartition(PARTITION)
-  initExternalProtocols((channel, payload) => win?.webContents.send(channel, payload))
+  const ses = session.fromPartition(activePartition())
+  initExternalProtocols(sendUi, (url) => openBrowserTab(url))
   ses.setUserAgent(chromeUserAgent())
   // Всплывающим окнам вкладок preload из настроек окна Electron не даёт (окно открыто из webview), поэтому
   // скрипт входа Google — на всю сессию: во вкладках он повторяет guest.ts, в окне «Войти через Google» — один.
@@ -1192,8 +1416,9 @@ function setupBrowsingSession(): void {
       // Настоящие ворота — наш выборщик источника в devices.ts: пускаем без лишнего вопроса.
       return callback(true)
     }
-    const owner = wc?.hostWebContents
-    if (!owner || !trustedUi(owner)) return callback(false)
+    const rawOwner = wc?.hostWebContents
+    const owner = rawOwner && trustedUi(rawOwner) ? rawOwner : wc && wc.getType() === 'window' && win && !win.isDestroyed() ? win.webContents : null
+    if (!owner || owner.isDestroyed() || isInTray()) return callback(false)
     const origin = originOf(details.requestingUrl)
     const needs = permission === 'media' ? mediaPermissions((details as Electron.MediaAccessPermissionRequest).mediaTypes ?? []) : [permission]
     const known = needs.map((p) => decisions[origin + '|' + p] as boolean | undefined)
@@ -1204,22 +1429,38 @@ function setupBrowsingSession(): void {
     const prompt = describePermission(permission, asked)
     if (!prompt) return callback(false)
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-    pendingPermissions.set(id, (allow, remember) => {
+    let settled = false
+    const onNav = (_e: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean): void => {
+      if (isMainFrame && !isInPlace) drop()
+    }
+    const cleanup = (): void => {
+      if (wc && !wc.isDestroyed()) {
+        wc.removeListener('destroyed', drop)
+        wc.removeListener('render-process-gone', drop)
+        wc.removeListener('did-start-navigation', onNav)
+      }
+    }
+    const done = (allow: boolean, remember: boolean): void => {
+      if (settled) return
+      settled = true
+      pendingPermissions.delete(id)
+      cleanup()
       if (remember) {
         for (const p of asked) decisions[origin + '|' + p] = allow
-        permissionsFile.write(decisions, 300)
+        if (!profiles.isIncognito()) permissionsFile.write(decisions, 300)
       }
       callback(allow)
-    })
-    // Вкладку закрыли или увели со страницы — вопрос больше не актуален.
+    }
+    // Вкладку закрыли, упала или увели со страницы — вопрос больше не актуален.
     const drop = (): void => {
       if (!pendingPermissions.has(id)) return
-      pendingPermissions.delete(id)
-      callback(false)
+      done(false, false)
       if (!owner.isDestroyed()) owner.send('permission-dismiss', id)
     }
+    pendingPermissions.set(id, { owner, done, cleanup })
     wc.once('destroyed', drop)
-    wc.once('did-start-navigation', drop)
+    wc.on('render-process-gone', drop)
+    wc.on('did-start-navigation', onNav)
     owner.send('permission', { id, wcId: wc.id, origin: originLabel(origin), ...prompt })
   })
 
@@ -1256,6 +1497,8 @@ function windowState(): { maximized: boolean; fullscreen: boolean } {
 }
 
 function createWindow(saved: { bounds: Electron.Rectangle; maximized: boolean } | null): void {
+  setCreatingMainWindow(false)
+  resetUiReady()
   // Восстанавливаем размер и положение, если прошлый экран всё ещё подключён.
   const onScreen =
     saved && screen.getAllDisplays().some((d) => {
@@ -1264,6 +1507,10 @@ function createWindow(saved: { bounds: Electron.Rectangle; maximized: boolean } 
       return b.x < a.x + a.width && b.x + b.width > a.x && b.y < a.y + a.height && b.y + b.height > a.y
     })
   const dark = settings.scheme === 'dark' || (settings.scheme === 'system' && nativeTheme.shouldUseDarkColors)
+  const additionalArguments = [
+    `--masaki-partition=${activePartition()}`,
+    ...(profiles.isIncognito() ? ['--masaki-incognito'] : [])
+  ]
   win = new BrowserWindow({
     width: onScreen ? saved.bounds.width : 1360,
     height: onScreen ? saved.bounds.height : 860,
@@ -1285,8 +1532,8 @@ function createWindow(saved: { bounds: Electron.Rectangle; maximized: boolean } 
       offscreen: testHeadless,
       sandbox: true,
       spellcheck: true,
-      // Интерфейс узнаёт, что он в окне инкогнито, до первой отрисовки (preload читает process.argv).
-      additionalArguments: profiles.isIncognito() ? ['--masaki-incognito'] : []
+      // Интерфейс узнаёт про инкогнито и партицию вкладок до первой отрисовки (preload читает process.argv).
+      additionalArguments
     }
   })
 
@@ -1316,9 +1563,9 @@ function createWindow(saved: { bounds: Electron.Rectangle; maximized: boolean } 
   win.on('show', () => {
     if (!isInTray() && !testHeadless) emitPowerMode('active')
   })
-  if (process.env.MASAKI_SELFTEST_URL) runSelfTest()
+  if (allowTestEnvOverrides() && process.env.MASAKI_SELFTEST_URL) runSelfTest()
   for (const ev of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore'] as const) {
-    win.on(ev as 'maximize', () => win?.webContents.send('win-state', windowState()))
+    win.on(ev as 'maximize', () => liveWinWc()?.send('win-state', windowState()))
   }
   // Специальные клавиши клавиатуры (WM_APPCOMMAND). Боковые кнопки мыши сюда обычно не доходят: Chromium
   // разбирает WM_XBUTTON* сам и отдаёт странице как mouseup с button 3/4 — их ловит preload/guest.ts ('nav:mouse').
@@ -1361,21 +1608,29 @@ function createWindow(saved: { bounds: Electron.Rectangle; maximized: boolean } 
         break
     }
   })
+  const ui = win.webContents
+  mainUiWc = ui
   win.on('closed', () => {
     win = null
+    if (mainUiWc === ui) mainUiWc = null
+    dropUiPending(ui, true)
+    resetUiReady()
   })
   win.on('focus', () => sync.onFocus())
 
-  const ui = win.webContents
   attachShortcuts(ui, false)
   watchDndWindow(win)
   // Перезагрузка или краш интерфейса: он забыл про ждущие вопросы сайтов — снимаем их (иначе вкладка с
   // открытым alert осталась бы заблокированной навсегда). На первом старте ожидающих нет — не помешает.
   ui.on('did-finish-load', () => {
-    dropUiPending()
+    dropUiPending(ui, true)
     onMainWindowReady()
   })
-  ui.on('render-process-gone', dropUiPending)
+  ui.on('render-process-gone', () => {
+    dropUiPending(ui, true)
+    resetUiReady()
+  })
+  ui.once('destroyed', () => dropUiPending(ui, true))
   // Сам интерфейс никуда не уходит: ссылки и перетащенные файлы открываются вкладками.
   // Исключение — сорванный перенос собственного скачанного файла обратно в окно интерфейса.
   ui.on('will-navigate', (e, url) => {
@@ -1404,17 +1659,21 @@ function prepareWebviewHost(ui: WebContents): void {
     prefs.contextIsolation = true
     prefs.sandbox = true
     if (testHeadless) prefs.backgroundThrottling = false
-    params.partition = PARTITION
-    prepareTabRestore(params)
-    preparePendingOpen(params)
+    params.partition = activePartition()
+    prepareTabRestore(ui, params)
+    preparePendingOpen(ui, params)
   })
   // Даём Electron закончить attach: навигация прямо внутри этого события может заблокировать гостя.
-  ui.on('did-attach-webview', (_event, contents) => setImmediate(() => {
-    if (!contents.isDestroyed()) {
-      restoreAttachedTab(contents)
-      loadPendingOpen(contents)
-    }
-  }))
+  ui.on('did-attach-webview', (_event, contents) => {
+    noteTabAttach(ui, contents)
+    notePendingOpenAttach(ui, contents)
+    setImmediate(() => {
+      if (!contents.isDestroyed()) {
+        restoreAttachedTab(contents)
+        loadPendingOpen(contents)
+      }
+    })
+  })
 }
 
 const APP_AUTH_HOST = /^(accounts|consent|myaccount)\.google\.|^login\.microsoftonline\.com$|^login\.live\.com$|^appleid\.apple\.com$|^id\.vk\.|^oauth\.vk\.|^passport\.yandex\.|^(auth|sso|login|oauth|id)\./i
@@ -1456,10 +1715,18 @@ function createAppWindow(url: string, name: string, iconDataUrl?: string): Brows
     autoHideMenuBar: true, show: false, skipTaskbar: testHeadless,
     webPreferences: { preload: path.join(__dirname, '../preload/index.js'), sandbox: true, contextIsolation: true,
       nodeIntegration: false, webviewTag: true, offscreen: testHeadless, backgroundThrottling: !testHeadless,
-      additionalArguments: ['--masaki-app-url=' + encodeURIComponent(url)] }
+      additionalArguments: [
+        `--masaki-partition=${activePartition()}`,
+        '--masaki-app-url=' + encodeURIComponent(url),
+        ...(profiles.isIncognito() ? ['--masaki-incognito'] : [])
+      ] }
   })
   appWindows.add(owner)
-  owner.once('closed', () => appWindows.delete(owner))
+  const appUi = owner.webContents
+  owner.once('closed', () => {
+    appWindows.delete(owner)
+    dropUiPending(appUi)
+  })
   owner.once('ready-to-show', () => {
     if (testHeadless) return
     if (process.env.MASAKI_TEST_INACTIVE) owner.showInactive()
@@ -1473,12 +1740,15 @@ function createAppWindow(url: string, name: string, iconDataUrl?: string): Brows
       if (!owner.isDestroyed()) owner.webContents.send('win-state', { maximized: owner.isMaximized(), fullscreen: owner.isFullScreen() })
     })
   }
-  prepareWebviewHost(owner.webContents)
-  attachShortcuts(owner.webContents, false)
+  prepareWebviewHost(appUi)
+  attachShortcuts(appUi, false)
   watchDndWindow(owner)
-  owner.webContents.on('will-navigate', (event, target) => { event.preventDefault(); openBrowserTab(target) })
-  owner.webContents.setWindowOpenHandler(({ url: target }) => { openBrowserTab(target); return { action: 'deny' } })
-  owner.webContents.on('did-attach-webview', (_e, guest) => {
+  appUi.on('did-finish-load', () => dropUiPending(appUi))
+  appUi.on('render-process-gone', () => dropUiPending(appUi))
+  appUi.once('destroyed', () => dropUiPending(appUi))
+  appUi.on('will-navigate', (event, target) => { event.preventDefault(); openBrowserTab(target) })
+  appUi.setWindowOpenHandler(({ url: target }) => { openBrowserTab(target); return { action: 'deny' } })
+  appUi.on('did-attach-webview', (_e, guest) => {
     guest.on('page-title-updated', (_e, title) => {
       if (!owner.isDestroyed()) owner.setTitle(title ? `${title} — ${name}` : name)
     })
@@ -1495,17 +1765,25 @@ function createAppWindow(url: string, name: string, iconDataUrl?: string): Brows
 }
 
 function openBrowserTab(url: string, opts?: { eager?: boolean; referrer?: string }): void {
-  if (win) {
+  const cmd: Command = { type: 'open-url', url, eager: opts?.eager, referrer: opts?.referrer }
+  if (win && !win.isDestroyed()) {
     if (isInTray()) showFromTray()
     else {
       if (win.isMinimized()) win.restore()
       if (!testHeadless && !process.env.MASAKI_TEST_INACTIVE) win.show()
     }
-    send({ type: 'open-url', url, eager: opts?.eager, referrer: opts?.referrer })
+    queueCommand(cmd)
   } else {
     clearTrayState()
-    launchUrl = url
-    void windowFile.read().then((saved) => { if (!win) createWindow(saved) })
+    if (!launchUrl && !opts?.eager && !opts?.referrer) launchUrl = url
+    else queueCommand(cmd)
+    if (!isCreatingMainWindow()) {
+      setCreatingMainWindow(true)
+      void windowFile.read().then((saved) => {
+        if (!win) createWindow(saved)
+        else setCreatingMainWindow(false)
+      })
+    }
   }
 }
 
@@ -1541,27 +1819,34 @@ function runSelfTest(): void {
 // Вместо системного окна Windows — окно Masaki поверх вкладки. Как и настоящие, они останавливают страницу:
 // guest.ts спрашивает синхронно (sendSync), и поток страницы ждёт, пока здесь не поставят returnValue.
 type JsAnswer = { ok: boolean; value?: string }
-const jsDialogs = new Map<string, { wcId: number; reply: (a: JsAnswer) => void }>()
+const jsDialogs = new Map<string, { wcId: number; owner: WebContents; reply: (a: JsAnswer) => void }>()
 /** Вкладки, которым запретили окна («больше не показывать»), — до следующего перехода, как в Chrome. */
 const mutedDialogs = new Set<number>()
 
 /**
  * Интерфейс перезагрузился или его процесс упал: он забыл про ждущие вопросы, и повторных ответов на них
- * не придёт. Страница с открытым alert/confirm стоит (её поток ждёт returnValue) и осталась бы заблокированной
- * навсегда — снимаем все вопросы с ответом «отмена».
+ * не придёт. Снимаем вопросы только этого host UI-окна, не затрагивая независимые PWA-окна.
  */
-function dropUiPending(): void {
-  for (const d of [...jsDialogs.values()]) d.reply({ ok: false })
-  for (const [id, done] of [...pendingPermissions]) {
-    pendingPermissions.delete(id)
-    done(false, false)
+function dropUiPending(ownerWc?: WebContents, isMain = false): void {
+  for (const d of [...jsDialogs.values()]) {
+    if (!ownerWc || d.owner === ownerWc) d.reply({ ok: false })
   }
-  for (const [id, resolve] of [...installPrompts]) {
-    installPrompts.delete(id)
-    resolve(false)
+  for (const [id, p] of [...pendingPermissions]) {
+    if (!ownerWc || p.owner === ownerWc) {
+      pendingPermissions.delete(id)
+      p.done(false, false)
+    }
   }
-  // Экран, устройства и HTTP-вход: отказ — страница получит обычную ошибку, а не вечное ожидание.
-  dropDevicePending()
+  if (!ownerWc || isMain || ownerWc === mainUiWc || ownerWc === liveWinWc()) {
+    for (const [id, resolve] of [...installPrompts]) {
+      installPrompts.delete(id)
+      resolve(false)
+    }
+    clearSavedTabSnapshots()
+  }
+  // Внешние протоколы, экран, устройства и HTTP-вход: отказ для этого окна.
+  dropExternalPending(ownerWc)
+  dropDevicePending(ownerWc)
 }
 
 /**
@@ -1574,9 +1859,13 @@ function dropUiPending(): void {
 function watchUnload(contents: WebContents): void {
   contents.on('will-prevent-unload', (e) => {
     const owner = BrowserWindow.fromWebContents(contents.hostWebContents ?? contents)
-    if (!owner || testHeadless) return e.preventDefault()
-    // Синхронное окно останавливает весь главный процесс — его обязаны видеть: поднимаем окно,
-    // иначе свернутый Masaki «замер» бы без видимой причины.
+    if (!owner || owner.isDestroyed() || testHeadless) return e.preventDefault()
+    // Синхронное окно останавливает весь главный процесс — его обязаны видеть: если окно скрыто в трее,
+    // сначала поднимаем его (showFromTray / show), иначе OS-диалог на скрытом окне намертво повесит Masaki.
+    if (!owner.isVisible()) {
+      if (owner === win && isInTray()) showFromTray()
+      else owner.show()
+    }
     if (owner.isMinimized()) owner.restore()
     owner.focus()
     const choice = dialog.showMessageBoxSync(owner, {
@@ -1601,6 +1890,12 @@ function askJsDialog(e: Electron.IpcMainEvent, d: unknown): void {
     e.returnValue = null
     return
   }
+  const ownerWin = BrowserWindow.fromWebContents(owner)
+  // Окно в трее или скрыто (вне headless-тестов) — мгновенно отменяем, чтобы синхронный sendSync не вешал гостя.
+  if (isInTray() || !ownerWin || ownerWin.isDestroyed() || (!testHeadless && !ownerWin.isVisible())) {
+    e.returnValue = { ok: false }
+    return
+  }
   if (mutedDialogs.has(wc.id)) {
     e.returnValue = { ok: type === 'alert' }
     return
@@ -1619,11 +1914,13 @@ function askJsDialog(e: Electron.IpcMainEvent, d: unknown): void {
     if (!owner.isDestroyed()) owner.send('js-dialog-close', id)
     if (!wc.isDestroyed()) {
       wc.off('destroyed', cancel)
+      wc.off('render-process-gone', cancel)
       wc.off('did-start-navigation', away)
     }
   }
-  jsDialogs.set(id, { wcId: wc.id, reply })
+  jsDialogs.set(id, { wcId: wc.id, owner, reply })
   wc.once('destroyed', cancel)
+  wc.once('render-process-gone', cancel)
   // Ушли со страницы кнопкой «назад» или адресом — вопрос больше не к кому задавать.
   wc.on('did-start-navigation', away)
   owner.send('js-dialog', {
@@ -1633,6 +1930,49 @@ function askJsDialog(e: Electron.IpcMainEvent, d: unknown): void {
     message: String(x?.message ?? '').slice(0, 10_000),
     value: type === 'prompt' ? String(x?.value ?? '').slice(0, 10_000) : undefined,
     origin: originLabel(originOf(wc.getURL()))
+  })
+}
+
+/** Запросить подтверждение регистрации web+-обработчика протокола через плашку разрешений. */
+function confirmProtocolHandler(wc: WebContents, origin: string, scheme: string, _template: string): Promise<boolean> {
+  const owner = wc.hostWebContents
+  if (!owner || !trustedUi(owner) || owner.isDestroyed() || isInTray()) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    const id = 'ph-' + randomUUID()
+    let settled = false
+    const onNav = (_e: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean): void => {
+      if (isMainFrame && !isInPlace) drop()
+    }
+    const cleanup = (): void => {
+      if (!wc.isDestroyed()) {
+        wc.removeListener('destroyed', drop)
+        wc.removeListener('render-process-gone', drop)
+        wc.removeListener('did-start-navigation', onNav)
+      }
+    }
+    const done = (allow: boolean): void => {
+      if (settled) return
+      settled = true
+      pendingPermissions.delete(id)
+      cleanup()
+      resolve(allow)
+    }
+    const drop = (): void => {
+      if (!pendingPermissions.has(id)) return
+      done(false)
+      if (!owner.isDestroyed()) owner.send('permission-dismiss', id)
+    }
+    pendingPermissions.set(id, { owner, done: (allow) => done(allow), cleanup })
+    wc.once('destroyed', drop)
+    wc.on('render-process-gone', drop)
+    wc.on('did-start-navigation', onNav)
+    owner.send('permission', {
+      id,
+      wcId: wc.id,
+      origin: originLabel(origin),
+      kind: 'other',
+      text: `хочет открывать ссылки «${scheme}:»`
+    } satisfies PermissionPrompt)
   })
 }
 
@@ -1648,7 +1988,7 @@ const lensAsks = new Map<number, { query: string; until: number }>()
 function aiModeFromLens(url: string, query: string): string | null {
   try {
     const u = new URL(url)
-    if (!/(^|\.)google\.[a-z.]+$/.test(u.hostname) || u.pathname !== '/search' || !u.searchParams.get('vsrid')) return null
+    if (u.protocol !== 'https:' || !isGoogleHost(u.hostname) || u.pathname !== '/search' || !u.searchParams.get('vsrid')) return null
     u.searchParams.set('udm', '50')
     u.searchParams.set('q', query)
     if (!u.searchParams.has('aep')) u.searchParams.set('aep', '1')
@@ -1701,9 +2041,12 @@ app.on('web-contents-created', (_e, contents) => {
   // Всплывающее окно сайта (вход через Google, оплата) живёт в сессии вкладок, но это не webview.
   // А если ссылку с target="_blank" / window.open открывает страница расширения (например, попап),
   // открываем её вкладкой Masaki и закрываем лишнее окно, если оно не попап авторизации.
-  if (contents.getType() === 'window' && contents.session === session.fromPartition(PARTITION)) {
+  const wcId = contents.id
+  if (contents.getType() === 'window' && contents.session === session.fromPartition(activePartition())) {
     watchExternalProtocols(contents)
     watchUnload(contents)
+    contents.on('did-navigate', () => lastCertErrors.delete(wcId))
+    contents.once('destroyed', () => lastCertErrors.delete(wcId))
     contents.setWindowOpenHandler(({ url, disposition, features }) => {
       if (requestExternal(contents, url)) return { action: 'deny' }
       const openerUrl = contents.getURL()
@@ -1741,15 +2084,17 @@ app.on('web-contents-created', (_e, contents) => {
   contents.on('will-redirect', toAiMode)
   contents.on('will-navigate', toAiMode)
   contents.on('did-navigate', () => {
-    mutedDialogs.delete(contents.id)
-    clearTabMedia(contents.id)
-    videoHints.delete(contents.id)
+    lastCertErrors.delete(wcId)
+    mutedDialogs.delete(wcId)
+    clearTabMedia(wcId)
+    videoHints.delete(wcId)
   })
   contents.once('destroyed', () => {
-    lensAsks.delete(contents.id)
-    mutedDialogs.delete(contents.id)
-    clearTabMedia(contents.id)
-    videoHints.delete(contents.id)
+    lastCertErrors.delete(wcId)
+    lensAsks.delete(wcId)
+    mutedDialogs.delete(wcId)
+    clearTabMedia(wcId)
+    videoHints.delete(wcId)
   })
   // Настоящий звук вкладки (как значок динамика в Chrome): немые авто-видео (Яндекс Диск и др.) сюда не попадают.
   contents.on('audio-state-changed', (ev) => {
@@ -1816,8 +2161,14 @@ function applySettings(s: Settings, fromSync = false): void {
   setDownloadConfig(settings.downloadDir, settings.downloadAskPath)
   syncTrayEnabled(settings.trayEnabled)
   nativeTheme.themeSource = settings.scheme
-  settingsFile.write(settings)
-  if (fromSync) win?.webContents.send('settings-changed', settings)
+  if (!profiles.isIncognito()) settingsFile.write(settings)
+  if (fromSync) liveWinWc()?.send('settings-changed', settings)
+}
+
+function pruneHistoryRemoved(): void {
+  if (historyRemoved.length > HISTORY_REMOVED_LIMIT) {
+    historyRemoved = historyRemoved.slice(-HISTORY_REMOVED_LIMIT)
+  }
 }
 
 function startSync(): Promise<void> {
@@ -1827,13 +2178,13 @@ function startSync(): Promise<void> {
     history: () => history,
     historyRemoved: () => historyRemoved,
     applyHistoryRemoved: (keys) => {
-      historyRemoved = keys
-      historyRemovedFile.write(keys, 0)
+      historyRemoved = keys.slice(-HISTORY_REMOVED_LIMIT)
+      if (!profiles.isIncognito()) historyRemovedFile.write(historyRemoved, 0)
     },
     applyHistory: (h) => {
       history = h
-      historyFile.write(history, 500)
-      win?.webContents.send('history-changed', history)
+      if (!profiles.isIncognito()) historyFile.write(history, 500)
+      liveWinWc()?.send('history-changed', history)
     },
     tabs: () => lastTabs,
     openUrl: (url) => send({ type: 'open-url', url }),
@@ -1851,7 +2202,7 @@ function startSync(): Promise<void> {
         return false
       }
     },
-    state: (st) => win?.webContents.send('sync-state', st),
+    state: (st) => liveWinWc()?.send('sync-state', st),
     historyLimit: HISTORY_LIMIT,
     passwordsExport: () => [...passwords.syncExport(), ...passkeys.syncExport(), ...autofill.syncExport()],
     passwordsApply: (items) => {
@@ -1862,7 +2213,38 @@ function startSync(): Promise<void> {
   })
 }
 
-// ---------- Пароли ----------
+// ---------- Пароли и проверка отправителя UI IPC ----------
+
+const isTrustedUiEvent = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean =>
+  trustedUi(e.sender) && e.senderFrame === e.sender.mainFrame
+
+const isMainUiEvent = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean =>
+  !!win && !win.isDestroyed() && e.sender === win.webContents && e.senderFrame === e.sender.mainFrame
+
+function handleUi<T>(
+  channel: string,
+  fallback: T | (() => T),
+  handler: (e: Electron.IpcMainInvokeEvent, ...args: any[]) => T | Promise<T>,
+  mainOnly = false
+): void {
+  ipcMain.handle(channel, (e, ...args) => {
+    if (!(mainOnly ? isMainUiEvent(e) : isTrustedUiEvent(e))) {
+      return typeof fallback === 'function' ? (fallback as () => T)() : fallback
+    }
+    return handler(e, ...args)
+  })
+}
+
+function onUi(
+  channel: string,
+  handler: (e: Electron.IpcMainEvent, ...args: any[]) => void,
+  mainOnly = false
+): void {
+  ipcMain.on(channel, (e, ...args) => {
+    if (!(mainOnly ? isMainUiEvent(e) : isTrustedUiEvent(e))) return
+    handler(e, ...args)
+  })
+}
 
 /** Сообщения от скрипта страниц принимаем только из вкладок; сайт — по самому фрейму, а не со слов страницы.
  *  Фрейм подойдёт любой: у формы в iframe свой origin, и пароли/ключи сайта берутся по нему. */
@@ -1872,26 +2254,34 @@ function fromTab(e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): string
 }
 
 function registerPasswordIpc(): void {
-  ipcMain.handle('pw:logins', (e) => passwords.matchesFor(fromTab(e)))
+  ipcMain.handle('pw:logins', (e) => {
+    const origin = fromTab(e)
+    // Не подставляем сохранённые пароли на хостах с обойдённой ошибкой SSL (защита от MITM).
+    if (!origin || isCertBypassedOrigin(origin)) return []
+    return passwords.matchesFor(origin)
+  })
   ipcMain.on('pw:submit', (e, d: { username: string; password: string }) => {
     const origin = fromTab(e)
     // Инкогнито не предлагает сохранить пароль: его папка исчезнет вместе с окном.
     if (profiles.isIncognito()) return
-    if (origin && d && typeof d.password === 'string') passwords.onSubmit(e.sender, origin, { username: String(d.username ?? ''), password: d.password })
+    if (origin && !isCertBypassedOrigin(origin) && d && typeof d.password === 'string') {
+      passwords.onSubmit(e.sender, origin, { username: String(d.username ?? ''), password: d.password })
+    }
   })
   ipcMain.on('pw:username', (e, username: string) => {
+    if (profiles.isIncognito()) return
     const origin = fromTab(e)
-    if (origin && typeof username === 'string') passwords.onUsernameStep(e.sender, origin, username)
+    if (origin && !isCertBypassedOrigin(origin) && typeof username === 'string') passwords.onUsernameStep(e.sender, origin, username)
   })
 
-  ipcMain.handle('passwords:list', () => passwords.list())
-  ipcMain.handle('passwords:reveal', (_e, id: string) => passwords.reveal(String(id)))
-  ipcMain.handle('passwords:copy', (_e, id: string) => passwords.copy(String(id)))
-  ipcMain.handle('passwords:save', (_e, p: { id?: string; url: string; username: string; password?: string; note?: string }) =>
-    passwords.save({ id: p.id, url: String(p.url ?? ''), username: String(p.username ?? ''), password: p.password, note: p.note })
+  handleUi('passwords:list', [], () => passwords.list())
+  handleUi('passwords:reveal', null, (_e, id: string) => passwords.reveal(String(id)))
+  handleUi('passwords:copy', false, (_e, id: string) => passwords.copy(String(id)))
+  handleUi('passwords:save', { ok: false, error: 'Нет доступа' }, (_e, p: { id?: string; url: string; username: string; password?: string; note?: string }) =>
+    passwords.save({ id: p?.id, url: String(p?.url ?? ''), username: String(p?.username ?? ''), password: p?.password, note: p?.note })
   )
-  ipcMain.handle('passwords:remove', (_e, id: string) => passwords.remove(String(id)))
-  ipcMain.handle('passwords:import-file', async () => {
+  handleUi('passwords:remove', undefined, (_e, id: string) => passwords.remove(String(id)))
+  handleUi('passwords:import-file', null, async () => {
     if (!win) return null
     const { canceled, filePaths } = await dialog.showOpenDialog(win, {
       title: 'Файл экспорта паролей (CSV из Google Password Manager, Chrome, Firefox, Bitwarden)',
@@ -1900,20 +2290,22 @@ function registerPasswordIpc(): void {
     })
     if (canceled || !filePaths[0]) return null
     return passwords.importCsv(filePaths[0], true)
+  }, true)
+  handleUi('passwords:import-downloaded', { added: 0, updated: 0, skipped: 0, error: 'Нет доступа' }, (_e, id: string) => passwords.importDownloaded(String(id)))
+  onUi('passwords:dismiss-csv', (_e, id: string) => passwords.dismissCsv(String(id)))
+  onUi('passwords:answer', (_e, id: string, action: 'save' | 'never' | 'dismiss') => {
+    if (action === 'save' || action === 'never' || action === 'dismiss') passwords.answer(String(id), action)
   })
-  ipcMain.handle('passwords:import-downloaded', (_e, id: string) => passwords.importDownloaded(String(id)))
-  ipcMain.on('passwords:dismiss-csv', (_e, id: string) => passwords.dismissCsv(String(id)))
-  ipcMain.on('passwords:answer', (_e, id: string, action: 'save' | 'never' | 'dismiss') => passwords.answer(String(id), action))
-  ipcMain.on('passwords:fill', (e, wcId: number, id: string, token: unknown) => {
+  onUi('passwords:fill', (e, wcId: number, id: string, token: unknown) => {
     const wc = webContents.fromId(Number(wcId))
     const frame = wc && formTarget(wc, token)
-    if (wc && frame && wc.hostWebContents === e.sender) passwords.fill(wc, String(id), frame)
+    if (wc && frame && wc.hostWebContents === e.sender && !isCertBypassedOrigin(frame.origin)) passwords.fill(wc, String(id), frame)
   })
-  ipcMain.handle('passwords:never', () => passwords.neverList())
-  ipcMain.on('passwords:forget-never', (_e, origin: string) => passwords.forgetNever(String(origin)))
-  ipcMain.handle('passwords:generate', (_e, len: unknown) => passwords.generate(typeof len === 'number' ? len : 16))
-  ipcMain.handle('passwords:audit', () => passwords.audit())
-  ipcMain.handle('passwords:export', async () => {
+  handleUi('passwords:never', [], () => passwords.neverList())
+  onUi('passwords:forget-never', (_e, origin: string) => passwords.forgetNever(String(origin)))
+  handleUi('passwords:generate', '', (_e, len: unknown) => passwords.generate(typeof len === 'number' ? len : 16))
+  handleUi('passwords:audit', { weak: [], reused: [], old: [] }, () => passwords.audit())
+  handleUi('passwords:export', { ok: false, error: 'Нет доступа' }, async () => {
     if (!win) return { ok: false, error: 'Нет окна Masaki.' }
     const { canceled, filePath } = await dialog.showSaveDialog(win, {
       title: 'Экспорт паролей — в файле они открытым текстом, храните осторожно',
@@ -1922,45 +2314,66 @@ function registerPasswordIpc(): void {
     })
     if (canceled || !filePath) return { ok: true }
     return passwords.exportTo(filePath)
-  })
+  }, true)
 
   // Ключи доступа: запросы WebAuthn из вкладок (сайт — по фрейму) и ответы пользователя из интерфейса.
   for (const op of ['create', 'get', 'abort', 'signal'] as const) {
     ipcMain.handle('pk:' + op, (e, json: string) => {
-      // Ключ, созданный в инкогнито, пропал бы вместе с окном, а сайт ждал бы его всегда. Войти ключом —
-      // тоже нечем: ключи остались в профиле.
-      if (profiles.isIncognito() && op === 'create') {
-        return JSON.stringify({ ok: false, name: 'NotAllowedError', message: 'В окне инкогнито Masaki не создаёт ключи доступа — откройте сайт в обычном окне.' })
+      const origin = fromTab(e)
+      if (profiles.isIncognito()) {
+        if (op === 'signal') {
+          try {
+            const parsed = JSON.parse(String(json)) as { kind?: unknown }
+            if (parsed?.kind === 'capabilities') return JSON.stringify({ ok: true, available: false })
+          } catch {
+            // игнорируем некорректный payload
+          }
+          return JSON.stringify({ ok: true })
+        }
+        if (op === 'create') {
+          return JSON.stringify({ ok: false, name: 'NotAllowedError', message: 'В окне инкогнито Masaki не создаёт ключи доступа — откройте сайт в обычном окне.' })
+        }
       }
-      return passkeys.request(e.sender, fromTab(e), op, String(json), e.senderFrame ?? undefined)
+      if (origin && isCertBypassedOrigin(origin) && (op === 'create' || op === 'get')) {
+        return JSON.stringify({ ok: false, name: 'SecurityError', message: 'Ключи доступа отключены для сайтов с недоверенным сертификатом.' })
+      }
+      return passkeys.request(e.sender, origin, op, String(json), e.senderFrame ?? undefined)
     })
   }
-  ipcMain.handle('pk:conditional', (e) => (fromTab(e) ? passkeys.conditionalItems(e.sender, e.senderFrame ?? undefined) : []))
-  const fromUi = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean => trustedUi(e.sender)
-  ipcMain.handle('passkeys:list', (e) => (fromUi(e) ? passkeys.list() : []))
+  ipcMain.handle('pk:conditional', (e) => {
+    const origin = fromTab(e)
+    if (!origin || isCertBypassedOrigin(origin)) return []
+    return passkeys.conditionalItems(e.sender, e.senderFrame ?? undefined)
+  })
+  handleUi('passkeys:list', [], () => passkeys.list())
   // Окна ключей, которые уже ждут ответа: интерфейс перечитывает их при загрузке (иначе после его
   // перезапуска окно терялось, а сайт ждал до таймаута).
-  ipcMain.handle('passkeys:prompts', (e) => (fromUi(e) ? passkeys.prompts().filter((p) => webContents.fromId(p.wcId)?.hostWebContents === e.sender) : []))
-  ipcMain.handle('passkeys:remove', (e, id: string) => {
-    if (fromUi(e)) passkeys.remove(String(id))
-  })
-  ipcMain.on('passkeys:answer', (e, id: string, action: 'ok' | 'cancel' | 'other', account?: string, pin?: string) => {
-    if (fromUi(e) && ['ok', 'cancel', 'other'].includes(action))
+  handleUi('passkeys:prompts', [], (e) => passkeys.prompts().filter((p) => webContents.fromId(p.wcId)?.hostWebContents === e.sender))
+  handleUi('passkeys:remove', undefined, (_e, id: string) => passkeys.remove(String(id)))
+  onUi('passkeys:answer', (_e, id: string, action: 'ok' | 'cancel' | 'other', account?: string, pin?: string) => {
+    if (['ok', 'cancel', 'other'].includes(action))
       passkeys.answer(String(id), action, account === undefined ? undefined : String(account), pin === undefined ? undefined : String(pin))
   })
   // PIN сейфа ключей: задаётся и снимается из менеджера паролей, живёт только в профиле.
-  ipcMain.handle('passkeys:pin-state', (e) => (fromUi(e) ? passkeys.pinSet() : false))
-  ipcMain.handle('passkeys:set-pin', (e, pin: unknown) => (fromUi(e) ? passkeys.setPin(typeof pin === 'string' && pin ? String(pin) : null) : { ok: false }))
-  ipcMain.on('passkeys:use', (e, wcId: number, id: string) => {
+  handleUi('passkeys:pin-state', false, () => passkeys.pinSet())
+  handleUi('passkeys:set-pin', { ok: false }, (_e, pin: unknown, currentPin: unknown) =>
+    (passkeys.setPin as (p: string | null, c?: string) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>)(
+      typeof pin === 'string' && pin ? String(pin) : null,
+      typeof currentPin === 'string' ? currentPin : undefined
+    )
+  )
+  onUi('passkeys:use', (e, wcId: number, id: string) => {
     const wc = webContents.fromId(Number(wcId))
-    if (fromUi(e) && wc && wc.hostWebContents === e.sender && wc.getType() === 'webview') passkeys.useConditional(wc, String(id))
+    if (wc && wc.hostWebContents === e.sender && wc.getType() === 'webview' && !isCertBypassedOrigin(wc.getURL())) {
+      passkeys.useConditional(wc, String(id))
+    }
   })
 
   // Адреса и карты: список у поля страницы, заполнение формы, хранение (номер карты — safeStorage).
-  const fromAnyUi = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean => trustedUi(e.sender)
   // Список у поля формы (фрейм — любой, origin его же). Полный номер карты уходит только при заполнении.
   ipcMain.handle('af:list', (e, kind: unknown) => {
-    if (!fromTab(e) || (kind !== 'address' && kind !== 'card')) return []
+    const origin = fromTab(e)
+    if (!origin || isCertBypassedOrigin(origin) || (kind !== 'address' && kind !== 'card')) return []
     return kind === 'address'
       ? autofill.listAddresses().map((a) => ({ id: a.id, username: a.summary || a.name || 'Адрес', host: 'Адрес', kind: 'address' as const }))
       : autofill.listCards().map((c) => ({
@@ -1970,20 +2383,20 @@ function registerPasswordIpc(): void {
           kind: 'card' as const
         }))
   })
-  ipcMain.handle('af:addresses', (e) => (fromAnyUi(e) ? autofill.listAddresses() : []))
-  ipcMain.handle('af:cards', (e) => (fromAnyUi(e) ? autofill.listCards() : []))
-  ipcMain.handle('af:save-address', (e, p: Record<string, string>) => (fromAnyUi(e) ? autofill.saveAddress(p ?? {}) : { ok: false }))
-  ipcMain.handle('af:save-card', (e, p: { holder?: string; number?: string; exp?: string; nick?: string; id?: string }) =>
-    fromAnyUi(e) ? autofill.saveCard(p ?? {}) : { ok: false }
+  handleUi('af:addresses', [], () => autofill.listAddresses())
+  handleUi('af:cards', [], () => autofill.listCards())
+  handleUi('af:save-address', { ok: false }, (_e, p: Record<string, string>) => autofill.saveAddress(p ?? {}))
+  handleUi('af:save-card', { ok: false }, (_e, p: { holder?: string; number?: string; exp?: string; nick?: string; id?: string }) =>
+    autofill.saveCard(p ?? {})
   )
-  ipcMain.on('af:remove', (e, kind: unknown, id: unknown) => {
-    if (fromAnyUi(e) && (kind === 'address' || kind === 'card') && typeof id === 'string') autofill.remove(kind, id)
+  onUi('af:remove', (_e, kind: unknown, id: unknown) => {
+    if ((kind === 'address' || kind === 'card') && typeof id === 'string') autofill.remove(kind, id)
   })
-  ipcMain.on('af:fill', (e, wcId: unknown, kind: unknown, id: unknown, token: unknown) => {
-    if (!fromAnyUi(e) || typeof wcId !== 'number' || (kind !== 'address' && kind !== 'card') || typeof id !== 'string') return
+  onUi('af:fill', (e, wcId: unknown, kind: unknown, id: unknown, token: unknown) => {
+    if (typeof wcId !== 'number' || (kind !== 'address' && kind !== 'card') || typeof id !== 'string') return
     const wc = webContents.fromId(wcId)
     const frame = wc && formTarget(wc, token)
-    if (wc && frame && wc.hostWebContents === e.sender) autofill.fill(wcId, kind, id, frame)
+    if (wc && frame && wc.hostWebContents === e.sender && !isCertBypassedOrigin(frame.origin)) autofill.fill(wcId, kind, id, frame)
   })
 }
 
@@ -1991,26 +2404,26 @@ function registerPasswordIpc(): void {
 
 function registerIpc(): void {
   const targetWin = (sender: WebContents): BrowserWindow | null => (trustedUi(sender) ? (BrowserWindow.fromWebContents(sender) ?? win) : null)
-  ipcMain.on('win:minimize', (e) => targetWin(e.sender)?.minimize())
-  ipcMain.on('win:toggle-max', (e) => {
+  onUi('win:minimize', (e) => targetWin(e.sender)?.minimize())
+  onUi('win:toggle-max', (e) => {
     const w = targetWin(e.sender)
     if (!w) return
     if (w.isMaximized()) w.unmaximize()
     else w.maximize()
   })
-  ipcMain.on('win:close', (e) => { if (trustedUi(e.sender)) BrowserWindow.fromWebContents(e.sender)?.close() })
-  ipcMain.on('win:fullscreen', (e, on: boolean) => targetWin(e.sender)?.setFullScreen(on))
+  onUi('win:close', (e) => BrowserWindow.fromWebContents(e.sender)?.close())
+  onUi('win:fullscreen', (e, on: boolean) => targetWin(e.sender)?.setFullScreen(!!on))
   // Боковая кнопка мыши: от страницы вкладки (назад/вперёд именно в ней — важно при двух вкладках рядом)
   // или от самого интерфейса (тогда в активной). Страница шлёт только из главного фрейма.
   ipcMain.on('nav:mouse', (e, dir: unknown) => {
     if (dir !== 'back' && dir !== 'forward') return
     if (e.sender.getType() === 'webview') {
       if (e.senderFrame && !e.senderFrame.parent) navigateHistory('mouse', dir, e.sender.id)
-    } else if (win && e.sender === win.webContents) navigateHistory('mouse', dir)
+    } else if (isMainUiEvent(e)) navigateHistory('mouse', dir)
   })
   // Свои раскладки окна: Windows показывает Snap Layouts только у системных кнопок.
-  ipcMain.on('win:snap', (_e, r: { x: number; y: number; w: number; h: number }) => {
-    if (!win || win.isFullScreen()) return
+  onUi('win:snap', (_e, r: { x: number; y: number; w: number; h: number }) => {
+    if (!win || win.isFullScreen() || !r || typeof r !== 'object') return
     const clamp = (v: unknown): number => Math.min(1, Math.max(0, Number(v) || 0))
     const a = screen.getDisplayMatching(win.getBounds()).workArea
     if (win.isMaximized()) win.unmaximize()
@@ -2020,93 +2433,102 @@ function registerIpc(): void {
       width: Math.max(560, Math.round(clamp(r.w) * a.width)),
       height: Math.max(420, Math.round(clamp(r.h) * a.height))
     })
-  })
-  ipcMain.handle('win:state', (e) => {
+  }, true)
+  handleUi('win:state', () => ({ maximized: false, fullscreen: false }), (e) => {
     const w = targetWin(e.sender)
     return w ? { maximized: w.isMaximized(), fullscreen: w.isFullScreen() } : windowState()
   })
 
-  ipcMain.handle('system:launch-url', () => {
+  handleUi('system:launch-url', null, () => {
     const url = launchUrl
     launchUrl = null
     return url
-  })
-  ipcMain.on('system:relaunch', () => {
+  }, true)
+  onUi('system:relaunch', () => {
     markQuitting()
     // Без ссылки, с которой Masaki когда-то запустили: иначе после перезапуска она открылась бы снова.
     app.relaunch({ args: process.argv.slice(1).filter((a) => urlFromArgv(['', a]) === null) })
     app.quit()
-  })
-  ipcMain.handle('update:state', () => updater.updateState())
-  ipcMain.on('update:check', () => void updater.check())
-  ipcMain.on('update:install', () => {
-    markQuitting()
-    if (updater.install()) return
+  }, true)
+  handleUi('update:state', () => updater.updateState(), () => updater.updateState())
+  onUi('update:check', () => void updater.check(), true)
+  onUi('update:install', () => {
+    // Выставляем quitting ТОЛЬКО если автоустановка реально запускается (mode === 'auto' && status === 'ready').
+    if (updater.install(markQuitting)) return
     // Сам поставить не может (сборка без установщика, Mac): страница выпуска — там установщик и что нового.
     const u = updater.updateState()
     send({ type: 'open-url', url: u.version ? `${updater.RELEASES}/tag/v${u.version}` : updater.RELEASES })
-  })
-  ipcMain.handle('memory:stats', (e) => (trustedUi(e.sender) ? getMemorySummary() : null))
-  ipcMain.handle('memory:purge', (e) => (trustedUi(e.sender) ? purgeMemoryNow(false) : { beforeMb: 0, afterMb: 0, unloaded: 0, liveAfter: 0 }))
-  ipcMain.on('tray:hide', (e) => {
-    if (trustedUi(e.sender) && !profiles.isIncognito()) hideToTray()
-  })
-  ipcMain.on('tray:show', (e) => {
-    if (trustedUi(e.sender)) showFromTray()
-  })
-  ipcMain.handle('system:ai-control', () => aiControlState())
-  ipcMain.handle('system:default-browser', () => defaultBrowserState())
-  ipcMain.handle('system:make-default', () => makeDefault())
+  }, true)
+  handleUi('memory:stats', null, () => getMemorySummary())
+  handleUi('memory:purge', { beforeMb: 0, afterMb: 0, unloaded: 0, liveAfter: 0 }, () => purgeMemoryNow(false), true)
+  onUi('memory:sleep-tabs-ack', (_e, reqId: unknown, count: unknown) => {
+    if (typeof reqId === 'string') ackSleepTabs(reqId, typeof count === 'number' ? count : 0)
+  }, true)
+  onUi('tray:hide', () => {
+    if (!profiles.isIncognito()) hideToTray()
+  }, true)
+  onUi('tray:show', () => showFromTray(), true)
+  onUi('ui:ready', () => markUiReady(), true)
+  handleUi('system:ai-control', { port: 0, listening: false }, () => aiControlState())
+  handleUi('system:default-browser', { supported: false, registered: false, isDefault: false }, () => defaultBrowserState())
+  handleUi('system:make-default', { ok: false, error: 'Нет доступа' }, () => makeDefault(), true)
 
-  ipcMain.handle('settings:get', () => settings)
+  handleUi('settings:get', () => defaultSettings, () => settings)
   ipcMain.on('yc:appearance', (event, host: unknown) => {
     event.returnValue = typeof host === 'string' && !settings.addons.glass.exclude.includes(host)
   })
   initTabMemory(() => win)
-  ipcMain.on('settings:set', (_e, s: Settings) => {
+  onUi('settings:set', (_e, s: Settings) => {
+    if (!s || typeof s !== 'object') return
     applySettings(s)
-    sync.onSettingsChanged()
-  })
+    if (!profiles.isIncognito()) sync.onSettingsChanged()
+  }, true)
 
-  ipcMain.handle('session:load', () => sessionFile.read())
-  ipcMain.on('session:save', (e, s: SavedSession) => {
+  handleUi('session:load', null, () => (profiles.isIncognito() ? null : sessionFile.read()), true)
+  onUi('session:save', (_e, s: SavedSession) => {
     // Вкладки инкогнито не восстанавливаются и на диск не пишутся.
-    if (profiles.isIncognito() || e.sender !== win?.webContents) return
+    if (profiles.isIncognito() || !s || typeof s !== 'object') return
     sessionFile.write(s, 800)
     lastTabs = s.tabs
     sync.onTabsChanged()
-  })
+  }, true)
 
-  ipcMain.handle('history:list', () => history)
-  ipcMain.on('history:add', (_e, entry: HistoryEntry) => {
-    if (!/^https?:/i.test(entry.url) || profiles.isIncognito()) return
+  handleUi('history:list', [], () => (profiles.isIncognito() ? [] : history))
+  onUi('history:add', (_e, entry: HistoryEntry) => {
+    if (!entry || typeof entry.url !== 'string' || !/^https?:/i.test(entry.url) || profiles.isIncognito()) return
     const last = history[history.length - 1]
     if (last && last.url === entry.url) {
-      last.title = entry.title || last.title
-      last.time = entry.time
+      // Сохраняем last.time согласованно с renderer, чтобы history:remove всегда находил запись после смены заголовка.
+      const nextTitle = entry.title || last.title
+      if (nextTitle === last.title) return
+      last.title = nextTitle
     } else {
       history.push(entry)
       if (history.length > HISTORY_LIMIT) history = history.slice(-HISTORY_LIMIT)
     }
     historyFile.write(history, 1500)
     sync.onHistoryChanged()
-  })
-  ipcMain.on('history:clear', () => {
+  }, true)
+  onUi('history:clear', () => {
+    if (profiles.isIncognito()) return
     history = []
+    historyRemoved = []
     historyFile.write(history, 0)
+    historyRemovedFile.write(historyRemoved, 0)
     sync.onHistoryCleared()
-  })
-  ipcMain.on('history:remove', (_e, entry: HistoryEntry) => {
-    if (!entry || typeof entry.url !== 'string' || typeof entry.time !== 'number') return
+  }, true)
+  onUi('history:remove', (_e, entry: HistoryEntry) => {
+    if (profiles.isIncognito() || !entry || typeof entry.url !== 'string' || typeof entry.time !== 'number') return
     history = history.filter((h) => !(h.url === entry.url && h.time === entry.time))
-    historyRemoved = [...new Set([...historyRemoved, entry.url + '|' + entry.time])]
+    const key = entry.url + '|' + entry.time
+    if (!historyRemoved.includes(key)) historyRemoved.push(key)
+    pruneHistoryRemoved()
     historyRemovedFile.write(historyRemoved, 0)
     historyFile.write(history, 0)
     sync.onHistoryChanged()
-  })
+  }, true)
 
-  const downloadUi = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean =>
-    trustedUi(e.sender) && e.senderFrame === e.sender.mainFrame
+  const downloadUi = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean => isTrustedUiEvent(e)
   const completedDownload = (e: Electron.IpcMainEvent, p: unknown): p is string =>
     downloadUi(e) && typeof p === 'string' && isDownloadedFile(p) && fs.existsSync(p)
   ipcMain.handle('dl:cancel', (e, id: unknown) => downloadUi(e) && typeof id === 'string' && cancelDownload(id))
@@ -2114,7 +2536,7 @@ function registerIpc(): void {
   ipcMain.handle('dl:resume', (e, id: unknown) => downloadUi(e) && typeof id === 'string' && resumeDownload(id))
   ipcMain.handle('dl:list', (e) => (downloadUi(e) ? listDownloads() : []))
   ipcMain.handle('dl:remove', (e, id: unknown) => downloadUi(e) && typeof id === 'string' && removeDownload(id))
-  ipcMain.handle('dl:retry', (e, id: unknown) => downloadUi(e) && typeof id === 'string' && retryDownload(id, session.fromPartition(PARTITION)))
+  ipcMain.handle('dl:retry', (e, id: unknown) => downloadUi(e) && typeof id === 'string' && retryDownload(id, session.fromPartition(activePartition())))
   ipcMain.handle('dl:thumb', (e, id: unknown) => (downloadUi(e) && typeof id === 'string' ? downloadThumb(id) : null))
   ipcMain.on('dl:clear', (e) => {
     if (downloadUi(e)) clearDownloads()
@@ -2124,6 +2546,7 @@ function registerIpc(): void {
   })
   ipcMain.handle('dl:default-dir', (e) => (downloadUi(e) ? getSystemDownloadDir() : ''))
   ipcMain.handle('dl:pick-folder', async (e) => {
+    if (!downloadUi(e)) return null
     const owner = targetWin(e.sender)
     if (!owner) return null
     const res = await dialog.showOpenDialog(owner, {
@@ -2133,30 +2556,53 @@ function registerIpc(): void {
     })
     return res.canceled || !res.filePaths[0] ? null : res.filePaths[0]
   })
-  ipcMain.handle('site:cert-error', (e, wcId: unknown) => {
-    if (!trustedUi(e.sender) || typeof wcId !== 'number') return null
-    return lastCertErrors.get(wcId) ?? null
+  handleUi('site:cert-error', null, (e, wcId: unknown) => {
+    if (typeof wcId !== 'number') return null
+    const wc = webContents.fromId(wcId)
+    if (wc && wc.hostWebContents && wc.hostWebContents !== e.sender) return null
+    const err = lastCertErrors.get(wcId)
+    if (!err) return null
+    const { fingerprint: _, ...info } = err
+    return info
   })
-  ipcMain.handle('site:allow-cert', (e, rawUrl: unknown) => {
-    if (!trustedUi(e.sender) || typeof rawUrl !== 'string') return { ok: false }
+  handleUi('site:allow-cert', { ok: false }, (_e, rawUrl: unknown) => {
+    if (typeof rawUrl !== 'string') return { ok: false }
     const key = certHostKey(rawUrl)
     if (!key) return { ok: false }
-    allowedCertHosts.add(key)
+    // Привязываем исключение к конкретному отпечатку последнего ошибочного сертификата этого хоста.
+    let fp = lastCertErrorByHost.get(key)?.fingerprint
+    if (!fp) {
+      for (const err of lastCertErrors.values()) {
+        if (err.host === key && err.fingerprint) {
+          fp = err.fingerprint
+          break
+        }
+      }
+    }
+    if (!fp) return { ok: false }
+    let set = allowedCerts.get(key)
+    if (!set) {
+      set = new Set()
+      allowedCerts.set(key, set)
+    }
+    set.add(fp)
     return { ok: true }
   })
-  ipcMain.handle('site:revoke-cert', async (e, rawUrl: unknown) => {
-    if (!trustedUi(e.sender) || typeof rawUrl !== 'string') return { ok: false }
+  handleUi('site:revoke-cert', { ok: false }, async (_e, rawUrl: unknown) => {
+    if (typeof rawUrl !== 'string') return { ok: false }
     const key = certHostKey(rawUrl)
     if (!key) return { ok: false }
-    allowedCertHosts.delete(key)
+    allowedCerts.delete(key)
     // Закрываем открытые TLS-соединения, чтобы при обновлении Chromium заново проверил сертификат.
-    await session.fromPartition(PARTITION).closeAllConnections().catch(() => undefined)
+    await session.fromPartition(activePartition()).closeAllConnections().catch(() => undefined)
+    for (const w of [win, ...appWindows]) {
+      if (w && !w.isDestroyed()) w.webContents.send('cert:revoked', key)
+    }
     return { ok: true }
   })
-  ipcMain.handle('site:cert-allowed', (e, rawUrl: unknown) => {
-    if (!trustedUi(e.sender) || typeof rawUrl !== 'string') return false
-    const key = certHostKey(rawUrl)
-    return key ? allowedCertHosts.has(key) : false
+  handleUi('site:cert-allowed', false, (_e, rawUrl: unknown) => {
+    if (typeof rawUrl !== 'string') return false
+    return isCertBypassedOrigin(rawUrl)
   })
   registerPrintIpc({ isUi: trustedUi, parentWin: targetWin, getDownloadDir })
   ipcMain.on('dl:open', (e, p: unknown) => {
@@ -2192,9 +2638,9 @@ function registerIpc(): void {
       return { ok: false, error: 'Очистка доступна только из меню Masaki.' }
     }
     const contents = webContents.fromId(wcId)
-    const tabSession = session.fromPartition(PARTITION)
+    const tabSession = session.fromPartition(activePartition())
     if (!contents || contents.isDestroyed() || contents.getType() !== 'webview' ||
-        contents.hostWebContents !== win?.webContents || contents.session !== tabSession) {
+        contents.hostWebContents !== e.sender || contents.session !== tabSession) {
       return { ok: false, error: 'Вкладка уже закрыта или недоступна.' }
     }
     const address = contents.getURL()
@@ -2230,11 +2676,11 @@ function registerIpc(): void {
     const fallbackUrl = e.senderFrame?.url || e.sender.getURL()
     videoHints.set(e.sender.id, { hint: parseVideoHint(raw, fallbackUrl), at: Date.now() })
   })
-  // Ответ на окно страницы — только из интерфейса Masaki, не из самой страницы.
+  // Ответ на окно страницы — только из интерфейса Masaki, владеющего этим диалогом.
   ipcMain.on('js:answer', (e, id: unknown, ok: unknown, value: unknown, mute: unknown) => {
     if (!downloadUi(e) || typeof id !== 'string') return
     const d = jsDialogs.get(id)
-    if (!d) return
+    if (!d || d.owner !== e.sender) return
     if (mute === true) mutedDialogs.add(d.wcId)
     d.reply({ ok: ok === true, value: typeof value === 'string' ? value.slice(0, 10_000) : undefined })
   })
@@ -2242,42 +2688,51 @@ function registerIpc(): void {
   ipcMain.handle('ai:image', (e, wcId: unknown, query: unknown, image: unknown) => {
     if (!downloadUi(e) || typeof wcId !== 'number' || typeof query !== 'string' || typeof image !== 'string') return false
     const contents = webContents.fromId(wcId)
-    if (!contents || contents.isDestroyed() || contents.getType() !== 'webview' || contents.hostWebContents !== win?.webContents) return false
+    if (!contents || contents.isDestroyed() || contents.getType() !== 'webview' || contents.hostWebContents !== e.sender) return false
     return askLens(contents, query.trim().slice(0, 2000), image)
   })
   ipcMain.handle('search:image', (e, source: unknown) => {
     if (!downloadUi(e) || typeof source !== 'string') return null
-    return searchImage(session.fromPartition(PARTITION), source)
+    return searchImage(session.fromPartition(activePartition()), source)
   })
-  ipcMain.handle('site:clear-data', (_e, origin: string) => {
-    if (!/^https?:\/\/[^/]+$/.test(String(origin))) return
-    return session.fromPartition(PARTITION).clearStorageData({ origin })
+  handleUi('site:clear-data', undefined, (_e, origin: unknown, opts?: { keepCookies?: boolean }) => {
+    if (typeof origin !== 'string' || !/^https?:\/\/[^/]+$/.test(origin)) return
+    const ses = session.fromPartition(activePartition())
+    if (opts?.keepCookies) {
+      return ses.clearStorageData({
+        origin,
+        storages: ['localstorage', 'indexdb', 'serviceworkers', 'cachestorage', 'filesystem']
+      })
+    }
+    return ses.clearStorageData({ origin })
   })
-  ipcMain.handle('site:clear-cache', () => session.fromPartition(PARTITION).clearCache())
+  handleUi('site:clear-cache', undefined, () => session.fromPartition(activePartition()).clearCache())
 
-  ipcMain.on('page:action', (_e, wcId: number, a: PageAction) => {
+  onUi('page:action', (e, wcId: unknown, a: PageAction) => {
+    if (typeof wcId !== 'number' || !a || typeof a !== 'object') return
     const contents = webContents.fromId(wcId)
-    if (contents && !contents.isDestroyed()) runPageAction(contents, a)
+    if (!contents || contents.isDestroyed() || contents.getType() !== 'webview' || contents.hostWebContents !== e.sender) return
+    runPageAction(contents, a)
   })
-  ipcMain.on('ui:edit', (_e, cmd: 'cut' | 'copy' | 'paste' | 'selectAll' | 'undo' | 'redo') => win?.webContents[cmd]())
-  ipcMain.on('clipboard:write', (_e, text: unknown, title: unknown) => {
+  onUi('ui:edit', (e, cmd: unknown) => {
+    if (typeof cmd !== 'string' || !ALLOWED_EDIT_CMDS.has(cmd as 'cut')) return
+    e.sender[cmd as 'cut' | 'copy' | 'paste' | 'selectAll' | 'undo' | 'redo']()
+  })
+  onUi('clipboard:write', (e, text: unknown, title: unknown) => {
     if (typeof text !== 'string' || !text) return
     void clipboard.writeText(text).then(
-      () => notifyCopied({ title: typeof title === 'string' && title ? title.slice(0, 80) : 'Скопировано', text: text.slice(0, 2000) }),
+      () => notifyCopied({ title: typeof title === 'string' && title ? title.slice(0, 80) : 'Скопировано', text: text.slice(0, 2000) }, e.sender),
       () => {}
     )
   })
   // Страница что-то скопировала (Ctrl+C, «Копировать» в меню, кнопка сайта): показать, что легло в буфер.
-  // Только вкладки этого окна; частые сообщения склеиваем — сайт не завалит окно плашками.
-  // Chromium пишет в буфер не сразу (проверки политик в браузере), поэтому ждём записи: текст совпал с
-  // выделенным (hint) или просто сменился — до полусекунды; то же самое скопировали снова — покажем как есть.
-  // Скопировали ещё раз, пока ждём, — показываем только последнее (и сайт, пишущий в буфер в цикле,
-  // не наплодит плашек).
+  // Только вкладки доверенных окон; частые сообщения склеиваем — сайт не завалит окно плашками.
   let pageCopySeq = 0
   const flat = (t: string): string => t.replace(/\s+/g, ' ').trim()
   ipcMain.on('clip:page', (e, kind: unknown, hint: unknown) => {
     const wc = e.sender
-    if (wc.getType() !== 'webview' || wc.hostWebContents !== win?.webContents) return
+    const hostUi = wc.hostWebContents
+    if (wc.getType() !== 'webview' || !hostUi || !trustedUi(hostUi)) return
     const seq = ++pageCopySeq
     const want = typeof hint === 'string' ? flat(hint) : ''
     const title = kind === 'cut' ? 'Вырезано' : 'Скопировано'
@@ -2292,15 +2747,16 @@ function registerIpc(): void {
         if (text !== first) break
       }
       if (seq !== pageCopySeq) return
-      if (text) return notifyCopied({ title, text: text.slice(0, 2000) })
+      if (text) return notifyCopied({ title, text: text.slice(0, 2000) }, hostUi)
       const img = await clipboardImage()
-      if (img && seq === pageCopySeq) notifyCopied({ title, image: thumbOf(img) })
+      if (img && seq === pageCopySeq) notifyCopied({ title, image: thumbOf(img) }, hostUi)
     })()
   })
 
-  ipcMain.handle('tab:capture', async (_e, wcId: number) => {
-    const wc = webContents.fromId(Number(wcId))
-    if (!wc || wc.isDestroyed() || wc.getType() !== 'webview') return null
+  handleUi('tab:capture', null, async (e, wcId: unknown) => {
+    if (typeof wcId !== 'number') return null
+    const wc = webContents.fromId(wcId)
+    if (!wc || wc.isDestroyed() || wc.getType() !== 'webview' || wc.hostWebContents !== e.sender) return null
     try {
       // Скрытая/заторможенная вкладка иногда не рисует кадр: без лимита превью ждало бы вечно.
       const img = await Promise.race([wc.capturePage(), new Promise<null>((r) => setTimeout(() => r(null), 3000))])
@@ -2312,10 +2768,16 @@ function registerIpc(): void {
     }
   })
   const pendingFavicons = new Map<string, Promise<string | null>>()
-  ipcMain.handle('favicon', (_e, url: string) => {
+  handleUi('favicon', null, (_e, url: unknown) => {
+    if (typeof url !== 'string') return null
     const host = iconHost(url)
     if (!host) return null
-    if (favicons[host]) return favicons[host]
+    if (favicons[host]) {
+      touchFavicon(host)
+      return favicons[host]
+    }
+    // В инкогнито не отправляем посещаемые домены в Google S2 и не пишем favicons.json на диск.
+    if (profiles.isIncognito()) return null
     let pending = pendingFavicons.get(host)
     if (!pending) {
       pending = fetchAsDataUrl(`https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64`)
@@ -2333,8 +2795,8 @@ function registerIpc(): void {
   // Значок вкладки копией data: — интерфейсу нужно разобрать его пиксели (светлый глиф на белом кружке).
   // Только окну интерфейса и только http(s); ответы держим в памяти, адреса значков повторяются.
   const iconData = new Map<string, Promise<string | null>>()
-  ipcMain.handle('favicon:data', (e, iconUrl: unknown) => {
-    if (e.sender !== win?.webContents || typeof iconUrl !== 'string' || !/^https?:/i.test(iconUrl)) return null
+  handleUi('favicon:data', null, (_e, iconUrl: unknown) => {
+    if (typeof iconUrl !== 'string' || !/^https?:/i.test(iconUrl)) return null
     let data = iconData.get(iconUrl)
     if (!data) {
       if (iconData.size >= 300) iconData.clear()
@@ -2346,42 +2808,42 @@ function registerIpc(): void {
       })
     }
     return data
-  })
-  ipcMain.on('favicon:learn', async (_e, pageUrl: string, iconUrl: string) => {
+  }, true)
+  onUi('favicon:learn', async (_e, pageUrl: unknown, iconUrl: unknown) => {
+    if (profiles.isIncognito() || typeof pageUrl !== 'string' || typeof iconUrl !== 'string') return
     const host = iconHost(pageUrl)
     if (!host || !/^(https?|data):/i.test(iconUrl)) return
     const data = iconUrl.startsWith('data:') ? iconUrl : await fetchAsDataUrl(iconUrl)
     if (data) rememberFavicon(host, data)
-  })
+  }, true)
 
-  ipcMain.handle('google:accounts', async () => {
+  handleUi('google:accounts', [], async () => {
     const list = await fetchGoogleAccounts()
     // Ответ Google (а не сбой сети) — аккаунт профиля для его аватара и имени в списке профилей.
     if (list) profiles.noteAccount(list[0])
     return list ?? []
-  })
-  ipcMain.on('discord:track', (_e, t: unknown) => setDiscordTrack(parseTrack(t)))
-  ipcMain.handle('profiles:list', () => profiles.listProfiles())
-  ipcMain.on('profiles:open', (_e, id: unknown) => {
+  }, true)
+  onUi('discord:track', (_e, t: unknown) => setDiscordTrack(parseTrack(t)), true)
+  handleUi('profiles:list', [], () => profiles.listProfiles())
+  onUi('profiles:open', (_e, id: unknown) => {
     if (typeof id !== 'string') return
     if (id === profiles.currentProfile()) win?.focus()
     else profiles.openProfile(id)
-  })
-  ipcMain.handle('profiles:create', () => profiles.createProfile())
+  }, true)
+  handleUi('profiles:create', null, () => profiles.createProfile(), true)
   // Окно инкогнито (Ctrl+Shift+N, меню, «Открыть ссылку в окне инкогнито») — только из интерфейса Masaki.
-  ipcMain.on('incognito:open', (e, url: unknown) => {
-    if (e.sender !== win?.webContents) return
+  onUi('incognito:open', (_e, url: unknown) => {
     profiles.openIncognito(typeof url === 'string' ? url : undefined)
-  })
-  ipcMain.on('profiles:rename', (_e, id: unknown, name: unknown) => {
+  }, true)
+  onUi('profiles:rename', (_e, id: unknown, name: unknown) => {
     if (typeof id === 'string' && typeof name === 'string') profiles.renameProfile(id, name)
-  })
-  ipcMain.handle('profiles:remove', (_e, id: unknown) => (typeof id === 'string' ? profiles.removeProfile(id) : { ok: false }))
+  }, true)
+  handleUi('profiles:remove', { ok: false }, (_e, id: unknown) => (typeof id === 'string' ? profiles.removeProfile(id) : { ok: false }), true)
   // Обложка того, что играет: картинкой data:; цвета мини-плеера остаются из темы Masaki.
-  ipcMain.handle('media:art', (_e, url: string) => (/^https?:\/\//i.test(String(url)) ? fetchAsDataUrl(String(url), 1_500_000) : null))
+  handleUi('media:art', null, (_e, url: unknown) => (typeof url === 'string' && /^https?:\/\//i.test(url) ? fetchAsDataUrl(url, 1_500_000) : null))
 
-  ipcMain.handle('sync:state', () => sync.getState())
-  ipcMain.handle('sync:pick-client', async () => {
+  handleUi('sync:state', null, () => sync.getState())
+  handleUi('sync:pick-client', null, async () => {
     if (!win) return null
     const { canceled, filePaths } = await dialog.showOpenDialog(win, {
       title: 'Ключ Google для синхронизации (JSON из Google Cloud)',
@@ -2390,35 +2852,41 @@ function registerIpc(): void {
     })
     if (canceled || !filePaths[0]) return null
     return sync.setClientFromFile(filePaths[0])
-  })
-  ipcMain.handle('sync:set-client', (_e, id: string, secret: string) => sync.setClient(String(id), String(secret)))
-  ipcMain.on('sync:remove-client', () => sync.removeClient())
-  ipcMain.handle('sync:sign-in', (_e, external: boolean, hint: unknown) =>
+  }, true)
+  handleUi('sync:set-client', { ok: false, error: 'Нет доступа' }, (_e, id: string, secret: string) => sync.setClient(String(id), String(secret)), true)
+  onUi('sync:remove-client', () => sync.removeClient(), true)
+  handleUi('sync:sign-in', { ok: false, error: 'Нет доступа' }, (_e, external: boolean, hint: unknown) =>
     profiles.isIncognito()
       ? { ok: false, error: 'В окне инкогнито синхронизации нет — включите её в обычном окне Masaki.' }
-      : sync.signIn(!!external, typeof hint === 'string' ? hint.slice(0, 320) : '')
+      : sync.signIn(!!external, typeof hint === 'string' ? hint.slice(0, 320) : ''),
+    true
   )
-  ipcMain.on('sync:cancel', () => sync.cancelSignIn())
-  ipcMain.handle('sync:sign-out', () => sync.signOut())
-  ipcMain.handle('sync:now', () => sync.syncNow())
-  ipcMain.on('sync:options', (_e, o: Partial<SyncOptions>) => sync.setOptions(o))
-  ipcMain.on('sync:device-name', (_e, name: string) => sync.setDeviceName(String(name)))
-  ipcMain.handle('sync:forget-device', (_e, id: string) => sync.forgetDevice(String(id)))
-  ipcMain.handle('sync:wipe', () => sync.wipe())
-  ipcMain.handle('sync:vault-key', (_e, passphrase: string) => sync.setVaultKey(String(passphrase)))
-  ipcMain.handle('sync:vault-reset', () => sync.resetVault())
-  ipcMain.handle('chrome:profiles', () => chromeProfiles())
-  ipcMain.handle('chrome:import', (_e, dir: string, what: { bookmarks: boolean; shortcuts: boolean; history: boolean }): ChromeImportResult => {
+  onUi('sync:cancel', () => sync.cancelSignIn(), true)
+  handleUi('sync:sign-out', undefined, () => sync.signOut(), true)
+  handleUi('sync:now', undefined, () => sync.syncNow(), true)
+  onUi('sync:options', (_e, o: Partial<SyncOptions>) => sync.setOptions(o), true)
+  onUi('sync:device-name', (_e, name: string) => sync.setDeviceName(String(name)), true)
+  handleUi('sync:forget-device', undefined, (_e, id: string) => sync.forgetDevice(String(id)), true)
+  handleUi('sync:wipe', { ok: false, error: 'Нет доступа' }, () => sync.wipe(), true)
+  handleUi('sync:vault-key', { ok: false, error: 'Нет доступа' }, (_e, passphrase: string) => sync.setVaultKey(String(passphrase)), true)
+  handleUi('sync:vault-reset', { ok: false, error: 'Нет доступа' }, () => sync.resetVault(), true)
+  handleUi('chrome:profiles', [], () => (profiles.isIncognito() ? [] : chromeProfiles()), true)
+  handleUi('chrome:import', { bookmarks: [], shortcuts: [], history: 0, error: 'Нет доступа' }, async (
+    _e,
+    dir: string,
+    what: { bookmarks: boolean; shortcuts: boolean; history: boolean }
+  ): Promise<ChromeImportResult> => {
+    if (profiles.isIncognito()) return { bookmarks: [], shortcuts: [], history: 0, error: 'Импорт недоступен в окне инкогнито' }
     const result: ChromeImportResult = {
-      bookmarks: what.bookmarks ? chromeBookmarks(dir) : [],
-      shortcuts: what.shortcuts ? chromeShortcuts(dir) : [],
+      bookmarks: what?.bookmarks ? chromeBookmarks(dir) : [],
+      shortcuts: what?.shortcuts ? chromeShortcuts(dir) : [],
       history: 0
     }
-    if (what.history) {
+    if (what?.history) {
       try {
         // История Chrome встаёт по времени рядом со своей; лимит общий, лишнее — самое старое.
         const known = new Set(history.map((h) => h.url + '|' + h.time))
-        const add = chromeHistory(dir, HISTORY_LIMIT).filter((h) => !known.has(h.url + '|' + h.time))
+        const add = (await chromeHistory(dir, HISTORY_LIMIT)).filter((h) => !known.has(h.url + '|' + h.time))
         history = [...history, ...add].sort((a, b) => a.time - b.time).slice(-HISTORY_LIMIT)
         result.history = add.length
         historyFile.write(history, 0)
@@ -2428,12 +2896,12 @@ function registerIpc(): void {
       }
     }
     return result
-  })
+  }, true)
 
-  ipcMain.handle('adblock:set', (_e, on: boolean) => applyAdblock(on))
-  ipcMain.handle('ext:list', () => extList())
-  ipcMain.handle('ext:add', async () => {
-    if (!win) return null
+  handleUi('adblock:set', { ok: false, error: 'Нет доступа' }, (_e, on: boolean) => applyAdblock(!!on), true)
+  handleUi('ext:list', [], () => extList())
+  handleUi('ext:add', null, async () => {
+    if (!win || profiles.isIncognito()) return null
     const { canceled, filePaths } = await dialog.showOpenDialog(win, {
       title: 'Папка распакованного расширения (с manifest.json)',
       properties: ['openDirectory']
@@ -2441,15 +2909,16 @@ function registerIpc(): void {
     if (canceled || !filePaths[0]) return null
     if (isYouCloudExtension(filePaths[0])) return { ok: false, error: 'YouCloud уже встроен в Masaki — это расширение ставить не нужно.' }
     try {
-      const e = await session.fromPartition(PARTITION).extensions.loadExtension(filePaths[0], { allowFileAccess: true })
+      const e = await session.fromPartition(activePartition()).extensions.loadExtension(filePaths[0], { allowFileAccess: true })
       setAddons({ disabledExtensions: settings.addons.disabledExtensions.filter((d) => d.id !== e.id) })
       return { ok: true, ext: extInfo(e) }
     } catch (err) {
       return { ok: false, error: String(err) }
     }
-  })
-  ipcMain.handle('ext:add-file', async (e, directPath?: unknown) => {
-    let filePath = e.sender === win?.webContents && typeof directPath === 'string' && directPath.length > 0 ? directPath : ''
+  }, true)
+  handleUi('ext:add-file', null, async (_e, directPath?: unknown) => {
+    if (profiles.isIncognito()) return null
+    let filePath = typeof directPath === 'string' && directPath.length > 0 ? directPath : ''
     if (!filePath) {
       if (!win) return null
       const { canceled, filePaths } = await dialog.showOpenDialog(win, {
@@ -2466,16 +2935,17 @@ function registerIpc(): void {
       extChanged()
     }
     return res
-  })
-  ipcMain.handle('ext:install-store', async (e, id: unknown) => {
-    if (e.sender !== win?.webContents || typeof id !== 'string' || !/^[a-p]{32}$/.test(id)) return null
+  }, true)
+  handleUi('ext:install-store', null, async (_e, id: unknown) => {
+    if (profiles.isIncognito() || typeof id !== 'string' || !/^[a-p]{32}$/.test(id)) return null
     const loaded = await extensions.installStoreById(id)
     setAddons({ disabledExtensions: settings.addons.disabledExtensions.filter((d) => d.id !== loaded.id) })
     extChanged()
     return loaded
-  })
-  ipcMain.handle('ext:remove', async (_e, id: string) => {
-    const ext = session.fromPartition(PARTITION).extensions
+  }, true)
+  handleUi('ext:remove', undefined, async (_e, id: string) => {
+    if (profiles.isIncognito()) return
+    const ext = session.fromPartition(activePartition()).extensions
     const off = settings.addons.disabledExtensions.find((d) => d.id === id)
     const dir = ext.getExtension(id)?.path ?? off?.path ?? extensions.storeExtensionPath(id)
     if (dir && extensions.infoOfDisabled({ id, name: '', path: dir }).store) await extensions.removeStoreExtension(id)
@@ -2487,10 +2957,11 @@ function registerIpc(): void {
       disabledExtensions: settings.addons.disabledExtensions.filter((d) => d.id !== id)
     })
     extChanged()
-  })
+  }, true)
   // Отключить — выгрузить и запомнить, где лежит; включить — загрузить оттуда же. Удалять не нужно.
-  ipcMain.handle('ext:enable', async (_e, id: string, on: boolean) => {
-    const ext = session.fromPartition(PARTITION).extensions
+  handleUi('ext:enable', undefined, async (_e, id: string, on: boolean) => {
+    if (profiles.isIncognito()) return
+    const ext = session.fromPartition(activePartition()).extensions
     if (!on) {
       const e = ext.getExtension(id)
       if (!e) return
@@ -2504,22 +2975,23 @@ function registerIpc(): void {
       await ext.loadExtension(d.path, { allowFileAccess: !extensions.infoOfDisabled(d).store }).catch((err) => console.error('Не удалось включить расширение', err))
     }
     extChanged()
-  })
-  ipcMain.on('ext:install-answer', (_e, id: string, allow: boolean) => {
+  }, true)
+  onUi('ext:install-answer', (_e, id: string, allow: boolean) => {
     installPrompts.get(id)?.(!!allow)
     installPrompts.delete(id)
-  })
-  ipcMain.on('ext:active-tab', (_e, wcId: number) => extensions.selectTab(Number(wcId)))
-  ipcMain.on('ext:menu-click', (_e, index: number) => extensions.clickMenuItem(Number(index)))
+  }, true)
+  onUi('ext:active-tab', (_e, wcId: number) => extensions.selectTab(Number(wcId)), true)
+  onUi('ext:menu-click', (_e, index: number) => extensions.clickMenuItem(Number(index)), true)
 
   ipcMain.on('permission:answer', (e, id: string, allow: boolean, remember: boolean) => {
     if (!downloadUi(e) || typeof id !== 'string') return
     if (answerExternal(id, allow === true)) return
-    const done = pendingPermissions.get(id)
+    const entry = pendingPermissions.get(id)
+    if (!entry || entry.owner !== e.sender) return
     pendingPermissions.delete(id)
-    done?.(allow, remember)
+    entry.done(allow === true, remember === true)
   })
-  ipcMain.handle('permission:list', () =>
+  handleUi('permission:list', [], () =>
     Object.entries(decisions).map(([key, allow]) => {
       const cut = key.lastIndexOf('|')
       const origin = key.slice(0, cut)
@@ -2527,19 +2999,20 @@ function registerIpc(): void {
       return { origin, site: originLabel(origin), permission, label: permissionLabels[permission] ?? permission, allow }
     })
   )
-  ipcMain.on('permission:forget', (_e, origin: unknown, permission: unknown) => {
+  onUi('permission:forget', (_e, origin: unknown, permission: unknown) => {
     if (typeof origin !== 'string' || typeof permission !== 'string') return
     delete decisions[origin + '|' + permission]
-    permissionsFile.write(decisions, 0)
+    if (!profiles.isIncognito()) permissionsFile.write(decisions, 0)
   })
 
-  ipcMain.handle('cursor', () => {
+  handleUi('cursor', { x: 0, y: 0 }, (e) => {
     const p = screen.getCursorScreenPoint()
-    const b = win?.getContentBounds() ?? { x: 0, y: 0 }
+    const b = (targetWin(e.sender) ?? win)?.getContentBounds() ?? { x: 0, y: 0 }
     return { x: p.x - b.x, y: p.y - b.y }
   })
 
-  ipcMain.handle('suggest', async (_e, q: string) => {
+  handleUi('suggest', [], async (_e, q: unknown) => {
+    if (typeof q !== 'string' || !q) return []
     try {
       const url =
         'https://suggestqueries.google.com/complete/search?client=chrome&hl=ru&ie=utf-8&oe=utf-8&q=' +
@@ -2550,10 +3023,10 @@ function registerIpc(): void {
     } catch {
       return []
     }
-  })
+  }, true)
 
-  ipcMain.handle('wallpaper:pick', async () => {
-    if (!win) return null
+  handleUi('wallpaper:pick', null, async () => {
+    if (!win || profiles.isIncognito()) return null
     const { canceled, filePaths } = await dialog.showOpenDialog(win, {
       title: 'Картинка для фона Masaki',
       properties: ['openFile'],
@@ -2570,16 +3043,17 @@ function registerIpc(): void {
     const dest = path.join(dir, 'custom-wallpaper' + path.extname(src).toLowerCase())
     await fs.promises.copyFile(src, dest)
     return readImageAsDataUrl(dest)
-  })
-  ipcMain.handle('wallpaper:custom', async () => {
+  }, true)
+  handleUi('wallpaper:custom', null, async () => {
+    if (profiles.isIncognito()) return null
     const dir = app.getPath('userData')
     const f = (await fs.promises.readdir(dir)).find((x) => x.startsWith('custom-wallpaper.'))
     return f ? readImageAsDataUrl(path.join(dir, f)) : null
-  })
+  }, true)
 
-  ipcMain.handle('wallpaper', async () => {
+  handleUi('wallpaper', null, async () => {
     // Обои системы Masaki умеет брать только у Windows; на Mac в настройках этого пункта нет.
-    if (process.platform !== 'win32') return null
+    if (process.platform !== 'win32' || profiles.isIncognito()) return null
     const file = path.join(process.env.APPDATA ?? '', 'Microsoft', 'Windows', 'Themes', 'TranscodedWallpaper')
     try {
       const buf = await fs.promises.readFile(file)
@@ -2587,7 +3061,7 @@ function registerIpc(): void {
     } catch {
       return null
     }
-  })
+  }, true)
 }
 
 const imageTypes: Record<string, string> = {
@@ -2641,7 +3115,7 @@ function iconHost(url: string): string | null {
   try {
     const u = new URL(url)
     // Карты живут на google.com/maps, но значок у них свой.
-    if (/(^|\.)google\.[a-z.]+$/.test(u.hostname) && u.pathname.startsWith('/maps')) return 'maps.google.com'
+    if (u.protocol === 'https:' && isGoogleHost(u.hostname) && u.pathname.startsWith('/maps')) return 'maps.google.com'
     return u.hostname.replace(/^www\./, '')
   } catch {
     return null
@@ -2655,7 +3129,7 @@ async function fetchAsDataUrl(url: string, maxBytes = 200_000): Promise<string |
     let res: Awaited<ReturnType<typeof net.fetch>>
     try {
       // Лимит: зависший сервер не должен держать значок вкладки (и обещание интерфейса) навсегда.
-      res = await session.fromPartition(PARTITION).fetch(url, { signal: AbortSignal.timeout(20_000) })
+      res = await session.fromPartition(activePartition()).fetch(url, { signal: AbortSignal.timeout(20_000) })
     } catch {
       res = await net.fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(20_000) })
     }
@@ -2674,11 +3148,53 @@ async function fetchAsDataUrl(url: string, maxBytes = 200_000): Promise<string |
   }
 }
 
+function pinnedFaviconHosts(): Set<string> {
+  const pinned = new Set<string>()
+  for (const s of [...settings.favorites, ...settings.shortcuts]) {
+    const h = iconHost(s.url)
+    if (h) pinned.add(h)
+  }
+  return pinned
+}
+
+function touchFavicon(host: string): void {
+  if (!(host in favicons)) return
+  const val = favicons[host]
+  delete favicons[host]
+  favicons[host] = val
+}
+
+function pruneFavicons(): void {
+  const keys = Object.keys(favicons)
+  if (keys.length <= FAVICON_MAX) return
+  const pinned = pinnedFaviconHosts()
+  let overflow = keys.length - FAVICON_MAX
+  for (const k of keys) {
+    if (overflow <= 0) break
+    if (pinned.has(k)) continue
+    delete favicons[k]
+    overflow--
+  }
+  if (overflow > 0) {
+    for (const k of Object.keys(favicons)) {
+      if (overflow <= 0) break
+      delete favicons[k]
+      overflow--
+    }
+  }
+}
+
 function rememberFavicon(host: string, data: string): void {
-  if (favicons[host] === data) return
+  if (profiles.isIncognito()) return
+  if (favicons[host] === data) {
+    touchFavicon(host)
+    return
+  }
+  delete favicons[host]
   favicons[host] = data
+  pruneFavicons()
   faviconFile.write(favicons, 2000)
-  win?.webContents.send('favicon-updated', host)
+  liveWinWc()?.send('favicon-updated', host)
 }
 
 // ---------- Аккаунты Google ----------
@@ -2752,7 +3268,7 @@ async function fetchListAccountsText(ses: Electron.Session, url: string): Promis
 async function fetchGoogleAccounts(): Promise<GoogleAccount[] | null> {
   try {
     const raw = await fetchListAccountsText(
-      session.fromPartition(PARTITION),
+      session.fromPartition(activePartition()),
       'https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard'
     )
     const text = raw.replace(/^\)\]\}'\s*/, '')
@@ -2781,21 +3297,32 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   // Блокировка наша: прежнее инкогнито (если Masaki падал) стираем до того, как что-то прочитаем.
   profiles.prepareIncognito()
-  app.on('second-instance', (_e, argv) => {
+  let startupReady = false
+  const earlySecondInstances: string[][] = []
+
+  const handleSecondInstance = (argv: string[]): void => {
     const url = urlFromArgv(argv)
     const appUrl = appFromArgv(argv)
     if (appUrl && !profiles.isIncognito()) launchApp(appUrl)
     else if (url) openBrowserTab(url)
     else if (!win) showFromTray()
     // «Новое окно инкогнито», когда оно уже открыто, — новая вкладка в нём.
-    else if (profiles.isIncognito() && argv.includes('--incognito')) send({ type: 'new-tab' })
+    else if (profiles.isIncognito() && argv.includes('--incognito')) queueCommand({ type: 'new-tab' })
     else showFromTray()
+  }
+
+  app.on('second-instance', (_e, argv) => {
+    if (!startupReady) {
+      earlySecondInstances.push(argv)
+      return
+    }
+    handleSecondInstance(argv)
   })
 
   app.whenReady().then(async () => {
     if (testPlainStorage && !safeStorage.isEncryptionAvailable()) safeStorage.setUsePlainTextEncryption(true)
     settings = mergeSettings(await settingsFile.read())
-    // Инкогнито всегда тёмное и графитовое (сразу видно, где вы), без статуса в Discord и порта для ИИ.
+    // Инкогнито всегда тёмное и графитовое (сразу видно, где вы), без статуса в Discord, расширений и порта для ИИ.
     if (profiles.isIncognito()) {
       settings = {
         ...settings,
@@ -2804,16 +3331,24 @@ if (!app.requestSingleInstanceLock()) {
         // Цветные обои просвечивают через стекло и маскируют приватное окно под обычное.
         background: 'shapes',
         aiControl: false,
-        addons: { ...settings.addons, discord: { ...settings.addons.discord, enabled: false } }
+        siteZooms: {},
+        addons: {
+          ...settings.addons,
+          discord: { ...settings.addons.discord, enabled: false },
+          extensions: [],
+          pinnedExtensions: [],
+          disabledExtensions: []
+        }
       }
     }
     setDiscordEnabled(settings.addons.discord.enabled)
     setDownloadConfig(settings.downloadDir, settings.downloadAskPath)
-    history = (await historyFile.read()) ?? []
-    historyRemoved = (await historyRemovedFile.read()) ?? []
-    favicons = (await faviconFile.read()) ?? {}
-    decisions = migratePermissions((await permissionsFile.read()) ?? {})
-    lastTabs = (await sessionFile.read())?.tabs ?? []
+    history = profiles.isIncognito() ? [] : ((await historyFile.read()) ?? [])
+    historyRemoved = profiles.isIncognito() ? [] : ((await historyRemovedFile.read()) ?? []).slice(-HISTORY_REMOVED_LIMIT)
+    favicons = profiles.isIncognito() ? {} : ((await faviconFile.read()) ?? {})
+    pruneFavicons()
+    decisions = profiles.isIncognito() ? {} : migratePermissions((await permissionsFile.read()) ?? {})
+    lastTabs = profiles.isIncognito() ? [] : ((await sessionFile.read())?.tabs ?? [])
     nativeTheme.themeSource = settings.scheme
     // Mac без меню «Правка» не копирует и не вставляет в полях (Cmd+C/V идут через него). Меню
     // «Файл» не ставим: его Cmd+W закрыл бы окно, а у Masaki это «закрыть вкладку».
@@ -2821,13 +3356,20 @@ if (!app.requestSingleInstanceLock()) {
       process.platform === 'darwin' ? Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'windowMenu' }]) : null
     )
     setupBrowsingSession()
-    initDevices(PARTITION, { ui: sendUi, hasWindow: () => !!win || appWindows.size > 0, isUi: trustedUi })
-    await initApps(PARTITION, {
+    initDevices(activePartition(), {
+      ui: sendUi,
+      defaultUi: () => (win && !win.isDestroyed() ? win.webContents : null),
+      hasWindow: () => !!win || appWindows.size > 0,
+      isInTray,
+      isUi: trustedUi
+    })
+    await initApps(activePartition(), {
       createWindow: createAppWindow,
       openTab: openBrowserTab,
       isUi: trustedUi,
       profileId: () => profiles.currentProfile(),
-      isIncognito: () => profiles.isIncognito()
+      isIncognito: () => profiles.isIncognito(),
+      confirmProtocolHandler
     })
     registerIpc()
     registerPasswordIpc()
@@ -2850,23 +3392,26 @@ if (!app.requestSingleInstanceLock()) {
     // устройству не уходят (session:save не пишет).
     await startSync()
     await initDownloads({
-      send: (d) => win?.webContents.send('download', d),
-      // Экспорт паролей (passwords.google.com, Chrome) — предложить перенести в Masaki и удалить файл.
+      send: (d) => liveWinWc()?.send('download', d),
+      // Экспорт паролей (passwords.google.com, Chrome) — предложить перенести в Masaki и удалить файл (вне инкогнито).
       completed: (p) => {
-        if (passwords.isPasswordExport(p)) passwords.csvDownloaded(p)
-      }
+        if (!profiles.isIncognito() && passwords.isPasswordExport(p)) passwords.csvDownloaded(p)
+      },
+      isIncognito: () => profiles.isIncognito()
     })
-    initYouCloud(PARTITION, {
+    initYouCloud(activePartition(), {
       openUrl: (url) => send({ type: 'open-url', url }),
       closeTab: (wcId, then) => send({ type: 'close-wc', wcId, then })
     })
-    // До окна: вкладки должны сразу попадать к расширениям, а установленные из магазина — быть загружены.
-    await startExtensions().catch((e) => console.error('Расширения не запустились', e))
-    await loadSavedExtensions()
-    syncSessionWebRequest(session.fromPartition(PARTITION))
+    // До окна: вкладки должны сразу попадать к расширениям; в инкогнито расширения не загружаем.
+    if (!profiles.isIncognito()) {
+      await startExtensions().catch((e) => console.error('Расширения не запустились', e))
+      await loadSavedExtensions()
+    }
+    syncSessionWebRequest(session.fromPartition(activePartition()))
     if (settings.addons.adblock.enabled) void applyAdblock(true)
     initTray({
-      partition: PARTITION,
+      partition: activePartition(),
       win: () => win,
       settings: () => settings,
       isIncognito: () => profiles.isIncognito(),
@@ -2879,10 +3424,12 @@ if (!app.requestSingleInstanceLock()) {
           windowFile.write({ bounds: win.getNormalBounds(), maximized: win.isMaximized() }, 0)
         }
         preserveForHibernation()
-        sessionFile.flushSync()
-        settingsFile.flushSync()
-        historyFile.flushSync()
-        windowFile.flushSync()
+        if (!profiles.isIncognito()) {
+          sessionFile.flushSync()
+          settingsFile.flushSync()
+          historyFile.flushSync()
+          windowFile.flushSync()
+        }
       },
       destroyMainWindow: () => {
         if (win && !win.isDestroyed()) {
@@ -2892,8 +3439,10 @@ if (!app.requestSingleInstanceLock()) {
         }
       },
       createMainWindow: () => {
+        setCreatingMainWindow(true)
         void windowFile.read().then((saved) => {
           if (!win) createWindow(saved)
+          else setCreatingMainWindow(false)
         })
       }
     })
@@ -2901,23 +3450,35 @@ if (!app.requestSingleInstanceLock()) {
     if (appUrl && !profiles.isIncognito()) {
       // Ярлык приложения: окно сайта, главный интерфейс не открываем (как Chrome с PWA).
       launchApp(appUrl)
-    } else {
+    } else if (!win) {
       createWindow(await windowFile.read())
       syncTrayEnabled(settings.trayEnabled)
     }
+    startupReady = true
+    while (earlySecondInstances.length) {
+      handleSecondInstance(earlySecondInstances.shift()!)
+    }
     if (!profiles.isIncognito()) void refreshRegistration()
-    updater.initUpdater((st) => win?.webContents.send('update-state', st))
+    updater.initUpdater((st) => liveWinWc()?.send('update-state', st))
   })
 
-  // Инкогнито закрывается: куки, хранилища сайтов и кэш стираем силами Chromium (его файлы открыты до
-  // выхода), свои файлы — после. Остатки папки сотрёт следующее окно инкогнито.
+  // Инкогнито закрывается: стираем in-memory сессию вкладок и кэши defaultSession (DNS/HTTP/auth).
   let incognitoWiped = false
   app.on('before-quit', (e) => {
     if (!profiles.isIncognito() || incognitoWiped) return
     e.preventDefault()
     incognitoWiped = true
-    const ses = session.fromPartition(PARTITION)
-    const wipe = Promise.all([ses.clearStorageData(), ses.clearCache(), ses.clearAuthCache(), ses.clearHostResolverCache()])
+    const ses = session.fromPartition(activePartition())
+    const def = session.defaultSession
+    const wipe = Promise.allSettled([
+      ses.clearStorageData(),
+      ses.clearCache(),
+      ses.clearAuthCache(),
+      ses.clearHostResolverCache(),
+      def.clearCache(),
+      def.clearAuthCache(),
+      def.clearHostResolverCache()
+    ])
     void Promise.race([wipe, new Promise((r) => setTimeout(r, 4000))])
       .catch(() => {})
       .finally(() => app.quit())
@@ -2929,6 +3490,8 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('before-quit', () => {
     markQuitting()
+    markStoreQuitting()
+    if (profiles.isIncognito()) return
     settingsFile.flushSync()
     sessionFile.flushSync()
     historyFile.flushSync()
@@ -2946,7 +3509,7 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.on('window-all-closed', () => {
-    if (isInTray() && !isQuitting()) return
+    if ((isInTray() || isCreatingMainWindow()) && !isQuitting()) return
     app.quit()
   })
 }

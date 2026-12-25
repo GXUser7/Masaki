@@ -156,6 +156,9 @@ try {
   check(bSettings.palette === aPalette, 'палитра пришла из аккаунта')
   check(bSettings.favorites.some((f) => f.title === 'Только на A') && bSettings.favorites.some((f) => f.title === 'Только на B'), 'избранное объединилось')
   check((await B.page.locator('.swatch-name').textContent()) === paletteName, 'интерфейс B показывает пришедшую палитру')
+  // Список избранного в SettingsPage виртуализован (VirtualList): прокручиваем раздел в область видимости перед проверкой DOM.
+  await B.page.locator('section', { has: B.page.locator('h2', { hasText: 'Избранное в боковой панели' }) }).scrollIntoViewIfNeeded()
+  await B.page.waitForTimeout(300)
   check((await B.page.locator('.sc-item:has-text("Только на A")').count()) > 0, 'интерфейс B показывает пришедшее избранное')
   const bHistory = await B.page.evaluate(() => window.masaki.history.list())
   check(bHistory.some((e) => e.url.endsWith('/page/Masaki-Remote-Tab')), 'история A пришла на B')

@@ -6,6 +6,7 @@ import { handleCommand } from '../actions'
 import { commandFor } from '../../../shared/shortcuts'
 import { shapes } from '../lib/shapes'
 import { applyTokens, paletteFromLoadedImage, tokensFor, type PalettePair } from '../lib/theme'
+import { hostOf } from '../lib/url'
 import { takeStageBefore, useStore, wv } from '../store'
 import { Dock, ErrorView, FindBar, Popover, Sidebar } from './Chrome'
 import { ContextMenu } from './Menu'
@@ -330,6 +331,7 @@ function AppInner(): React.JSX.Element {
   const paletteAnchor = useStore((s) => s.palette.anchor)
   const findOpen = useStore((s) => s.find.open)
   const htmlFullscreen = useStore((s) => s.htmlFullscreen)
+  const glanceOpen = useStore((s) => !!s.glance)
   const cleanView = useStore((s) => s.cleanView)
   const printTarget = useStore((s) => s.printTarget)
   const maximized = useStore((s) => s.winMaximized)
@@ -374,14 +376,15 @@ function AppInner(): React.JSX.Element {
       useStore.setState({ pkPrompts: await window.masaki.passkeys.prompts() })
       const asks = await window.masaki.devices.displayAsks().then((display) => window.masaki.devices.deviceAsks().then((device) => ({ display, device })))
       useStore.setState({ displayAsks: asks.display, deviceAsks: asks.device, authAsks: await window.masaki.devices.authAsks() })
+      window.masaki.tray.uiReady?.()
     })()
     // Запасной путь для хоткеев: обычно их ловит главный процесс и до окна они не доходят.
     const onKey = (e: KeyboardEvent): void => {
       if (!e.defaultPrevented && e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
         const st = useStore.getState()
-        if (st.siteInfo) {
+        if (st.autofill || st.siteInfo) {
           e.preventDefault()
-          useStore.setState({ siteInfo: null })
+          handleCommand({ type: 'escape' })
           return
         }
         if (
@@ -392,6 +395,11 @@ function AppInner(): React.JSX.Element {
           st.palette.open ||
           st.popover ||
           st.find.open ||
+          st.jsDialogs.length > 0 ||
+          st.pkPrompts.length > 0 ||
+          st.authAsks.length > 0 ||
+          st.deviceAsks.length > 0 ||
+          st.displayAsks.length > 0 ||
           (st.active()?.kind === 'web' && st.active()?.loading)
         ) {
           e.preventDefault()
@@ -466,13 +474,16 @@ function AppInner(): React.JSX.Element {
       window.masaki.onCommand(handleCommand),
       window.masaki.tray.onPowerMode((mode) => useStore.getState().setPowerMode(mode)),
       window.masaki.downloads.onUpdate((d) => useStore.getState().upsertDownload(d)),
-      window.masaki.win.onState((st) =>
+      window.masaki.win.onState((st) => {
+        if (!st.fullscreen && document.fullscreenElement) {
+          void document.exitFullscreen().catch(() => undefined)
+        }
         useStore.setState((prev) =>
           !st.fullscreen && prev.htmlFullscreen
             ? { winMaximized: st.maximized, htmlFullscreen: false }
             : { winMaximized: st.maximized }
         )
-      ),
+      }),
       // Синхронизация: пришедшие с Диска настройки и история просто встают в состояние (без отправки обратно).
       window.masaki.settings.onChanged((settings) => useStore.setState({ settings })),
       window.masaki.history.onChanged((history) => useStore.setState({ history })),
@@ -493,23 +504,60 @@ function AppInner(): React.JSX.Element {
       window.masaki.jsDialogs.onShow((d) => useStore.setState((st) => ({ jsDialogs: [...st.jsDialogs.filter((x) => x.id !== d.id), d] }))),
       window.masaki.jsDialogs.onClose((id) => useStore.setState((st) => ({ jsDialogs: st.jsDialogs.filter((x) => x.id !== id) }))),
       window.masaki.devices.onDisplayAsk((a) => useStore.setState((st) => ({ displayAsks: [...st.displayAsks.filter((x) => x.id !== a.id), a] }))),
+      window.masaki.devices.onDisplayDismiss?.((id) => useStore.setState((st) => ({ displayAsks: st.displayAsks.filter((x) => x.id !== id) }))),
       window.masaki.devices.onDeviceAsk((a) => useStore.setState((st) => ({ deviceAsks: [...st.deviceAsks.filter((x) => x.id !== a.id), a] }))),
-      window.masaki.devices.onAuthAsk((a) => useStore.setState((st) => ({ authAsks: [...st.authAsks.filter((x) => x.id !== a.id), a] })))
-    ]
+      window.masaki.devices.onDeviceDismiss?.((id) => useStore.setState((st) => ({ deviceAsks: st.deviceAsks.filter((x) => x.id !== id) }))),
+      window.masaki.devices.onAuthAsk((a) => useStore.setState((st) => ({ authAsks: [...st.authAsks.filter((x) => x.id !== a.id), a] }))),
+      window.masaki.devices.onAuthDismiss?.((id) => useStore.setState((st) => ({ authAsks: st.authAsks.filter((x) => x.id !== id) }))),
+      window.masaki.cert?.onRevoked?.((host) => {
+        const target = host.trim().toLowerCase()
+        if (!target) return
+        useStore.setState((st) => {
+          let changed = false
+          const tabs = st.tabs.map((t) => {
+            if (!t.certBypassed || t.kind !== 'web') return t
+            if (hostOf(t.url).toLowerCase() !== target) {
+              try {
+                if (new URL(t.url).hostname.toLowerCase() !== target) return t
+              } catch {
+                return t
+              }
+            }
+            changed = true
+            return { ...t, certBypassed: false }
+          })
+          return changed ? { tabs } : {}
+        })
+      })
+    ].filter((off): off is () => void => typeof off === 'function')
     return () => offs.forEach((off) => off())
   }, [])
 
-  // Если вкладка с HTML5 fullscreen закрылась, переключилась или уснула — гарантированно снимаем .htmlfs и fullscreen окна.
+  // Если вкладка с HTML5 fullscreen закрылась, переключилась или уснула — гарантированно снимаем .htmlfs,
+  // Chromium top-layer document.fullscreenElement (иначе скрытый <webview> перехватывает все клики по сайдбару!) и fullscreen окна.
   const fsTabRef = useRef<string | null>(null)
   useEffect(() => {
+    const leaveHtmlFullscreen = (prevTabId: string | null): void => {
+      if (prevTabId) {
+        const view = wv(prevTabId)
+        if (view) {
+          void view.executeJavaScript('document.fullscreenElement && document.exitFullscreen()', true).catch(() => undefined)
+        }
+      }
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => undefined)
+      }
+      useStore.setState({ htmlFullscreen: false })
+      window.masaki.win.setFullScreen(false)
+    }
     if (!htmlFullscreen) {
       fsTabRef.current = null
       return
     }
     if (!activeWebAlive) {
+      const prev = fsTabRef.current
       fsTabRef.current = null
-      useStore.setState({ htmlFullscreen: false })
-      window.masaki.win.setFullScreen(false)
+      leaveHtmlFullscreen(prev)
       return
     }
     if (fsTabRef.current === null) {
@@ -517,9 +565,9 @@ function AppInner(): React.JSX.Element {
       return
     }
     if (activeId !== fsTabRef.current) {
+      const prev = fsTabRef.current
       fsTabRef.current = null
-      useStore.setState({ htmlFullscreen: false })
-      window.masaki.win.setFullScreen(false)
+      leaveHtmlFullscreen(prev)
     }
   }, [htmlFullscreen, activeId, activeWebAlive])
 
@@ -676,6 +724,7 @@ function AppInner(): React.JSX.Element {
     paletteOpen ? 'pal-open pal-src-' + paletteAnchor : '',
     window.masaki.incognito ? 'incognito' : '',
     htmlFullscreen ? 'htmlfs' : '',
+    glanceOpen ? 'glance-open' : '',
     cleanView ? 'clean-view' : '',
     inTray ? 'in-tray' : '',
     powerMode !== 'active' ? 'win-hidden' : ''

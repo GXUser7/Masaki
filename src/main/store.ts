@@ -5,6 +5,13 @@ import path from 'path'
 /** Пауза перед повтором, если запись не удалась (диск занят, файл держит антивирус). */
 const RETRY_MS = 2000
 
+let storeQuitting = false
+
+/** Вызывается при выходе приложения: при сбое flushSync больше не заводим таймеры повтора. */
+export function markStoreQuitting(): void {
+  storeQuitting = true
+}
+
 /** JSON-файл в папке профиля с отложенной атомарной записью. */
 export class JsonFile<T> {
   private timer: NodeJS.Timeout | undefined
@@ -64,7 +71,10 @@ export class JsonFile<T> {
       fs.renameSync(tmp, this.file)
       this.saved(version)
     } catch {
-      if (!this.timer && this.pending !== undefined) this.timer = setTimeout(() => void this.flush(), RETRY_MS)
+      if (!storeQuitting && !this.timer && this.pending !== undefined) {
+        this.timer = setTimeout(() => void this.flush(), RETRY_MS)
+        this.timer.unref()
+      }
     }
   }
 
@@ -73,7 +83,7 @@ export class JsonFile<T> {
     if (this.version === version) this.pending = undefined
   }
 
-  /** Для выхода из приложения: дописать без ожидания таймера и начатой асинхронной записи. */
+  /** Для выхода из приложения (или гибернации в трее): дописать без ожидания таймера и начатой асинхронной записи. */
   flushSync(): void {
     clearTimeout(this.timer)
     this.timer = undefined
@@ -86,7 +96,16 @@ export class JsonFile<T> {
       fs.renameSync(tmp, this.file)
       this.saved(this.version)
     } catch {
-      // Остальные файлы профиля при выходе всё равно должны сохраниться.
+      try {
+        fs.rmSync(tmp, { force: true })
+      } catch {
+        // уже удалён или занят
+      }
+      // Если это не выход (например, гибернация в трее), не теряем несохранённое состояние при EPERM/EBUSY.
+      if (!storeQuitting && !this.timer && this.pending !== undefined) {
+        this.timer = setTimeout(() => void this.flush(), RETRY_MS)
+        this.timer.unref()
+      }
     }
   }
 }

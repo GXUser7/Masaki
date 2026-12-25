@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { SitePermission } from '../../../shared/types'
 import { siteCookieDomain } from '../../../shared/site'
-import { hostOf } from '../lib/url'
+import { hostOf, originOf } from '../lib/url'
 import { translatePageUrl } from '../menus'
 import { useStore, wv } from '../store'
 import { Icon } from './Icon'
@@ -12,14 +12,23 @@ import { Grain } from './parts'
 
 export function SiteInfoSheet(): React.JSX.Element | null {
   const open = useStore((s) => s.siteInfo)
+  if (!open) return null
+  return <SiteInfoSheetInner open={open} />
+}
+
+function SiteInfoSheetInner({
+  open
+}: {
+  open: NonNullable<ReturnType<typeof useStore.getState>['siteInfo']>
+}): React.JSX.Element | null {
   const t = useStore((s) => s.tabs.find((x) => x.id === s.activeId))
   const collapsed = useStore((s) => s.settings.sidebarCollapsed)
   const [perms, setPerms] = useState<SitePermission[] | null>(null)
-  const [cookies, setCookies] = useState<string | null>(null)
+  const [cookies, setCookies] = useState<null | 'cleaning' | 'done' | 'error'>(null)
+  const [dataState, setDataState] = useState<null | 'cleaning' | 'done' | 'error'>(null)
   const panel = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState<React.CSSProperties>({ visibility: 'hidden' })
   useLayoutEffect(() => {
-    if (!open) return
     const place = (): void => {
       const box = panel.current
       if (!box) return
@@ -38,20 +47,24 @@ export function SiteInfoSheet(): React.JSX.Element | null {
     return () => window.removeEventListener('resize', place)
   }, [open, collapsed])
   useEffect(() => {
-    if (!open) return
     setPerms(null)
     setCookies(null)
-    if (t?.kind !== 'web' || t.id !== open.tabId || t.url !== open.url || !/^https?:/i.test(t.url)) {
+    setDataState(null)
+    const tabOrigin = t ? originOf(t.url) : ''
+    if (t?.kind !== 'web' || t.id !== open.tabId || t.url !== open.url || !/^https?:/i.test(t.url) || !tabOrigin || tabOrigin === 'null') {
       useStore.setState({ siteInfo: null })
       return
     }
     let live = true
     void window.masaki.permissions.list().then((all) => {
-      if (live) setPerms(all.filter((p) => p.origin === new URL(t.url).origin))
+      if (live) setPerms(all.filter((p) => p.origin === tabOrigin))
     })
     // Как в Chrome: Esc закрывает сведения о сайте.
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') useStore.setState({ siteInfo: null })
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        useStore.setState({ siteInfo: null })
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => {
@@ -60,8 +73,9 @@ export function SiteInfoSheet(): React.JSX.Element | null {
     }
   }, [open, t?.id, t?.url, t?.kind])
 
-  if (!open || !t || t.kind !== 'web' || !/^https?:/i.test(t.url)) return null
-  const origin = new URL(t.url).origin
+  if (!t || t.kind !== 'web' || !/^https?:/i.test(t.url)) return null
+  const origin = originOf(t.url)
+  if (!origin || origin === 'null') return null
   const host = hostOf(t.url)
   const https = t.url.startsWith('https:') && !t.certBypassed
   const site = siteCookieDomain(t.url)
@@ -69,7 +83,10 @@ export function SiteInfoSheet(): React.JSX.Element | null {
 
   const revokeCert = async (): Promise<void> => {
     await window.masaki.site.revokeCert(t.url)
-    useStore.getState().updateTab(t.id, { certBypassed: false })
+    const targetHost = host.toLowerCase()
+    useStore.setState((st) => ({
+      tabs: st.tabs.map((x) => (x.kind === 'web' && x.certBypassed && hostOf(x.url).toLowerCase() === targetHost ? { ...x, certBypassed: false } : x))
+    }))
     close()
     wv(t.id)?.reloadIgnoringCache()
   }
@@ -80,6 +97,17 @@ export function SiteInfoSheet(): React.JSX.Element | null {
     setCookies('cleaning')
     const r = await window.masaki.site.clearCookies(view.getWebContentsId(), origin).catch(() => ({ ok: false, error: 'Не получилось' }))
     setCookies(r.ok ? 'done' : 'error')
+  }
+
+  const clearSiteData = async (): Promise<void> => {
+    if (!origin || origin === 'null') return
+    setDataState('cleaning')
+    try {
+      await window.masaki.site.clearData(origin, { keepCookies: true })
+      setDataState('done')
+    } catch {
+      setDataState('error')
+    }
   }
 
   return (
@@ -168,19 +196,21 @@ export function SiteInfoSheet(): React.JSX.Element | null {
                   <small>{cookies === 'done' ? 'потребуется войти заново' : `${site} и его поддомены`}</small>
                 </span>
               </button>
-              <button
-                className="mi sy-mi"
-                onClick={() => {
-                  void window.masaki.site.clearData(origin)
-                  setCookies('data-done')
-                }}
-              >
-                <Icon name={cookies === 'data-done' ? 'check' : 'delete'} />
-                <span className="sy-mi-t">
-                  Очистить данные сайта
-                  <small>хранилища, IndexedDB, Service Worker — куки останутся</small>
-                </span>
-              </button>
+              {origin && origin !== 'null' && (
+                <button className="mi sy-mi" onClick={() => void clearSiteData()} disabled={dataState === 'cleaning'}>
+                  <Icon name={dataState === 'done' ? 'check' : dataState === 'error' ? 'warn' : 'delete'} />
+                  <span className="sy-mi-t" aria-live="polite">
+                    {dataState === 'cleaning'
+                      ? 'Очистка данных…'
+                      : dataState === 'done'
+                        ? 'Данные сайта очищены'
+                        : dataState === 'error'
+                          ? 'Не удалось очистить данные'
+                          : 'Очистить данные сайта'}
+                    <small>хранилища, IndexedDB, Service Worker — куки останутся</small>
+                  </span>
+                </button>
+              )}
             </div>
           </>
         )}

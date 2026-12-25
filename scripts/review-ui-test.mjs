@@ -174,7 +174,7 @@ try {
     assert.equal(await guest('window.conditionalResult'), 'pending')
     await pin.fill('1234'); await pin.press('Enter')
     await until(async () => await guest('window.conditionalResult') === 'signed', 'PIN in real app sheet')
-    await page.evaluate(() => window.masaki.passkeys.setPin(null))
+    await page.evaluate(() => window.masaki.passkeys.setPin(null, '1234'))
     await shot('app-passkey-created')
     await guest('location.href="/auth";null'); await page.locator('[aria-label="Вход по паролю"]').waitFor()
     await page.getByLabel('Логин', { exact: true }).fill('tester'); await page.getByLabel('Пароль', { exact: true }).fill('secret')

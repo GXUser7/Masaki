@@ -1,4 +1,5 @@
 import { app, Menu, nativeImage, session, Tray, webContents, type BrowserWindow } from 'electron'
+import { randomUUID } from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { testHeadless } from './testMode'
@@ -25,10 +26,15 @@ let trayIconCache: Electron.NativeImage | null = null
 let quitting = false
 let inTray = false
 let hibernated = false
+let creatingMainWindow = false
+let trayGen = 0
 let lastPowerMode: PowerMode = 'active'
 let deepSleepTimer: NodeJS.Timeout | undefined
 let hibernateTimer: NodeJS.Timeout | undefined
-let pendingCommand: Command | null = null
+let uiReady = false
+let readyFallbackTimer: NodeJS.Timeout | undefined
+const pendingCommands: Command[] = []
+const sleepAckWaiters = new Map<string, (count: number) => void>()
 
 export function markQuitting(): void {
   quitting = true
@@ -44,6 +50,49 @@ export function isInTray(): boolean {
 
 export function isHibernated(): boolean {
   return hibernated
+}
+
+export function isCreatingMainWindow(): boolean {
+  return creatingMainWindow
+}
+
+export function setCreatingMainWindow(creating: boolean): void {
+  creatingMainWindow = creating
+}
+
+export function resetUiReady(): void {
+  uiReady = false
+  clearTimeout(readyFallbackTimer)
+  readyFallbackTimer = undefined
+}
+
+export function markUiReady(): void {
+  clearTimeout(readyFallbackTimer)
+  readyFallbackTimer = undefined
+  uiReady = true
+  if (!hooks) return
+  const w = hooks.win()
+  if (!w || w.isDestroyed()) return
+  while (pendingCommands.length) {
+    const cmd = pendingCommands.shift()!
+    hooks.send(cmd)
+  }
+}
+
+export function queueCommand(cmd: Command): void {
+  const w = hooks?.win()
+  if (w && !w.isDestroyed() && uiReady && hooks) {
+    hooks.send(cmd)
+    return
+  }
+  if (pendingCommands.length < 32) pendingCommands.push(cmd)
+}
+
+export function ackSleepTabs(reqId: string, count: number): void {
+  const resolve = sleepAckWaiters.get(reqId)
+  if (!resolve) return
+  sleepAckWaiters.delete(reqId)
+  resolve(Number.isFinite(count) && count >= 0 ? Math.floor(count) : 0)
 }
 
 function trayAllowed(): boolean {
@@ -100,10 +149,8 @@ export function getMemorySummary(): MemorySummary {
 async function clearChromiumCaches(): Promise<void> {
   if (!hooks) return
   const ses = session.fromPartition(hooks.partition)
-  await Promise.allSettled([
-    ses.clearCodeCaches({}),
-    session.defaultSession.clearCodeCaches({})
-  ])
+  // Дисковый V8 bytecode cache (clearCodeCaches) намеренно не сносим: RAM он почти не освобождает,
+  // а его очистка заставляет заново парсить и компилировать JS на каждом сайте и при старте UI.
   try {
     ses.flushStorageData()
   } catch {
@@ -116,21 +163,39 @@ export async function purgeMemoryNow(
 ): Promise<{ beforeMb: number; afterMb: number; unloaded: number; liveAfter: number }> {
   const before = getMemorySummary()
   const w = hooks?.win()
+  let ackedCount: number | null = null
   if (w && !w.isDestroyed()) {
-    hooks?.send({ type: 'sleep-tabs', includeActive })
-    const waitMs = process.env.MASAKI_TRAY_SLEEP_MS
-      ? Math.min(450, Math.max(150, Number(process.env.MASAKI_TRAY_SLEEP_MS) || 300))
-      : 900
-    await new Promise((r) => setTimeout(r, waitMs))
+    const reqId = randomUUID()
+    const fallbackMs = process.env.MASAKI_TRAY_SLEEP_MS
+      ? Math.min(2000, Math.max(400, Number(process.env.MASAKI_TRAY_SLEEP_MS) || 800))
+      : 4500
+    ackedCount = await new Promise<number | null>((resolve) => {
+      let done = false
+      const finish = (val: number | null): void => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        sleepAckWaiters.delete(reqId)
+        if (!w.isDestroyed()) w.removeListener('closed', onClosed)
+        resolve(val)
+      }
+      const onClosed = (): void => finish(null)
+      const timer = setTimeout(() => finish(null), fallbackMs)
+      timer.unref()
+      sleepAckWaiters.set(reqId, (count) => finish(count))
+      w.once('closed', onClosed)
+      hooks?.send({ type: 'sleep-tabs', includeActive, reqId })
+    })
   }
   await clearChromiumCaches()
-  await new Promise((r) => setTimeout(r, 200))
+  await new Promise((r) => setTimeout(r, 150))
   const after = getMemorySummary()
   refreshTrayUi()
+  const byDiff = Math.max(0, before.liveWebviews - after.liveWebviews)
   return {
     beforeMb: before.privateMb,
     afterMb: after.privateMb,
-    unloaded: Math.max(0, before.liveWebviews - after.liveWebviews),
+    unloaded: ackedCount !== null ? Math.max(ackedCount, byDiff) : byDiff,
     liveAfter: after.liveWebviews
   }
 }
@@ -143,8 +208,8 @@ function buildTrayMenu(): Menu {
     {
       label: 'Новая вкладка',
       click: () => {
-        if (!hooks?.win()) {
-          pendingCommand = { type: 'new-tab' }
+        if (!hooks?.win() || !uiReady) {
+          queueCommand({ type: 'new-tab' })
           showFromTray()
         } else {
           showFromTray()
@@ -227,16 +292,20 @@ export function initTray(h: TrayHooks): void {
 export function syncTrayEnabled(enabled: boolean, force = false): void {
   if (!hooks) return
   if ((!enabled && !force) || !trayAllowed()) {
+    trayGen++
     if (inTray) showFromTray()
     destroyTray()
     return
   }
   if (tray || trayCreating) return
   trayCreating = true
+  const gen = trayGen
   void loadTrayIcon()
     .then((icon) => {
       trayCreating = false
-      if (!hooks || (!force && !hooks.settings().trayEnabled && !inTray) || !trayAllowed() || quitting || tray) return
+      // Проверяем актуальное состояние после асинхронной загрузки иконки: если окно уже развернули
+      // при выключенном trayEnabled, лишний значок в трее не создаём.
+      if (gen !== trayGen || !hooks || (!hooks.settings().trayEnabled && !inTray) || !trayAllowed() || quitting || tray) return
       tray = new Tray(icon)
       tray.setToolTip('Masaki')
       tray.setContextMenu(buildTrayMenu())
@@ -261,17 +330,18 @@ function clearTimers(): void {
  * и не содержит несохранённую форму (0 живых webview), безопасно сохраняем сессию/историю/скролл
  * и выгружаем само окно UI — исчезает целый процесс рендерера UI и его GPU-поверхности.
  */
-function tryHibernateWindow(): void {
-  if (!inTray || quitting || !hooks) return
+function tryHibernateWindow(expectedGen: number): void {
+  if (expectedGen !== trayGen || !inTray || quitting || !hooks) return
   if (!hooks.settings().trayDeepSleep) return
   if (liveWebviewCount() > 0 || hooks.hasActiveDownloads() || hooks.hasAppWindows()) return
   const w = hooks.win()
   if (!w || w.isDestroyed()) return
   hibernated = true
+  resetUiReady()
   hooks.prepareHibernate()
   hooks.destroyMainWindow()
   void clearChromiumCaches().then(() => {
-    setTimeout(() => refreshTrayUi(), 500)
+    setTimeout(() => refreshTrayUi(), 500).unref()
   })
 }
 
@@ -279,6 +349,7 @@ export function hideToTray(): void {
   if (!hooks) return
   const w = hooks.win()
   if (!w || w.isDestroyed()) return
+  const gen = ++trayGen
   inTray = true
   hibernated = false
   if (!tray && trayAllowed()) syncTrayEnabled(true, true)
@@ -289,16 +360,17 @@ export function hideToTray(): void {
   clearTimers()
   const isTestTiming = !!process.env.MASAKI_TRAY_SLEEP_MS
   const stage1Ms = isTestTiming ? Math.max(50, Number(process.env.MASAKI_TRAY_SLEEP_MS) || 300) : 3_000
-  const stage2GapMs = isTestTiming ? 250 : 1_500
+  // 5 минут перед полной выгрузкой окна UI, чтобы короткое сворачивание в трей возвращалось мгновенно.
+  const stage2GapMs = isTestTiming ? 250 : 300_000
 
   deepSleepTimer = setTimeout(() => {
-    if (!inTray || !hooks) return
+    if (gen !== trayGen || !inTray || !hooks) return
     const cur = hooks.win()
     if (!cur || cur.isDestroyed()) return
     if (hooks.settings().trayDeepSleep) {
       void purgeMemoryNow(true).then(() => {
-        if (!inTray || quitting) return
-        hibernateTimer = setTimeout(tryHibernateWindow, stage2GapMs)
+        if (gen !== trayGen || !inTray || quitting) return
+        hibernateTimer = setTimeout(() => tryHibernateWindow(gen), stage2GapMs)
         hibernateTimer.unref()
       })
     } else {
@@ -309,6 +381,7 @@ export function hideToTray(): void {
 }
 
 export function clearTrayState(): void {
+  trayGen++
   clearTimers()
   inTray = false
   hibernated = false
@@ -318,14 +391,18 @@ export function clearTrayState(): void {
 
 export function onMainWindowReady(): void {
   lastPowerMode = 'active'
-  if (pendingCommand && hooks) {
-    const cmd = pendingCommand
-    pendingCommand = null
-    setTimeout(() => hooks?.send(cmd), 150)
+  if (uiReady) {
+    markUiReady()
+    return
   }
+  // Ждём явного IPC 'ui:ready' после завершения boot(); резервный таймер на случай, если UI не успел послать сигнал.
+  clearTimeout(readyFallbackTimer)
+  readyFallbackTimer = setTimeout(() => markUiReady(), 2500)
+  readyFallbackTimer.unref()
 }
 
 export function showFromTray(): void {
+  trayGen++
   clearTimers()
   const wasInTray = inTray
   inTray = false
@@ -343,7 +420,10 @@ export function showFromTray(): void {
     }
   } else if (hooks && !quitting) {
     lastPowerMode = 'active'
-    hooks.createMainWindow()
+    if (!creatingMainWindow) {
+      creatingMainWindow = true
+      hooks.createMainWindow()
+    }
   }
   if (wasInTray) {
     if (hooks && !hooks.settings().trayEnabled) destroyTray()
@@ -352,7 +432,10 @@ export function showFromTray(): void {
 }
 
 export function destroyTray(): void {
+  trayGen++
   clearTimers()
+  clearTimeout(readyFallbackTimer)
+  readyFallbackTimer = undefined
   if (tray && !tray.isDestroyed()) tray.destroy()
   tray = null
 }

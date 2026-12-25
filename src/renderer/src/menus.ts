@@ -192,10 +192,12 @@ export function openPageMenu(p: PageMenuParams): void {
         label: 'Перевести на русский',
         disabled: !web,
         // Формат «translate.google.com/translate?u=…» Google отключил; живой путь — домен *.translate.goog
-        // в той же вкладке: страница остаётся на своём месте, ссылки внутри тоже переводятся.
+        // прямо в целевой вкладке/половине Split/Glance: ссылки внутри тоже переводятся.
         run: () => {
           const url = translatePageUrl(p.pageURL)
-          if (url) S().navigate(url, { raw: true })
+          if (!url) return
+          if (guest?.isConnected) void guest.loadURL(url).catch(() => undefined)
+          else S().navigate(url, { raw: true })
         }
       },
       { kind: 'item', icon: 'qr', label: 'Создать QR-код страницы', run: () => S().showQr(p.pageURL) },
@@ -222,7 +224,16 @@ export function openPageMenu(p: PageMenuParams): void {
       { kind: 'item', icon: 'download', label: 'Сохранить страницу как…', kbd: 'Ctrl S', run: act({ type: 'save-page' }) },
       { kind: 'item', icon: 'pdf', label: 'Сохранить как PDF…', run: act({ type: 'pdf' }) },
       { kind: 'item', icon: 'print', label: 'Печать…', kbd: 'Ctrl P', run: act({ type: 'print' }) },
-      { kind: 'item', icon: 'code', label: 'Просмотр кода страницы', kbd: 'Ctrl U', run: () => S().newTab('view-source:' + p.pageURL) }
+      {
+        kind: 'item',
+        icon: 'code',
+        label: 'Просмотр кода страницы',
+        kbd: 'Ctrl U',
+        disabled: p.pageURL.startsWith('view-source:'),
+        run: () => {
+          if (!p.pageURL.startsWith('view-source:')) S().newTab('view-source:' + p.pageURL)
+        }
+      }
     )
     // Аддон «Прозрачные сайты»: быстро выключить или вернуть для этого сайта.
     const g = S().settings.addons.glass
@@ -387,7 +398,8 @@ export function openTileMenu(
   }
   const folderEntries: MenuEntry[] = []
   if (list === 'favorites') {
-    const others = folderNames(items).filter((g) => g !== item.folder)
+    const curFolder = item.folder?.trim()
+    const others = folderNames(items).filter((g) => g !== curFolder)
     folderEntries.push({
       kind: 'item',
       icon: 'folder',
@@ -455,7 +467,8 @@ export function openTileMenu(
 
 /** Меню группы избранного: открыть, открыть все во вкладках, переименовать, расформировать, удалить. */
 export function openFavFolderMenu(x: number, y: number, name: string, opts: { open: () => void; rename: () => void }): void {
-  const entries = S().settings.favorites.filter((f) => f.folder === name)
+  const clean = name.trim()
+  const entries = S().settings.favorites.filter((f) => f.folder?.trim() === clean)
   if (!entries.length) return
   const save = (next: Shortcut[]): void => S().setSettings({ favorites: next })
   S().openMenu(x, y, [

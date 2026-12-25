@@ -136,6 +136,9 @@ export interface WebRequestListener {
   extraInfoSpec: string[]
   blocking: boolean
   urlPatterns: RegExp[]
+  /** Цель доставки (конкретный frame WebContents или Service Worker scope), чтобы не будить/не клинить чужие контексты. */
+  targetWcId?: number
+  targetSwScope?: string
 }
 
 export type WebRequestEventName =
@@ -163,7 +166,7 @@ const extStaticMeta = new Map<string, { path: string; resources: { id: string; e
 const sessionRules = new Map<string, DnrRule[]>()
 const matchedHistory = new Map<string, MatchedRuleRecord[]>()
 const tabActionCounts = new Map<string, Map<number, number>>() // extId -> (tabId -> count)
-const allowAllFrames = new Map<number, Map<string, { extId: string; priority: number }>>() // wcId -> (originOrUrl -> bestAllowAll)
+const allowAllFrames = new Map<number, Map<string, { extId: string; priority: number }>>() // wcId -> (frameKey -> bestAllowAll)
 
 // Общий индекс всех активных DNR-правил
 let indexDirty = true
@@ -177,10 +180,22 @@ let hasAnyHeaderRules = false
 const webRequestListeners = new Map<string, WebRequestListener>()
 let webRequestCounter = 0
 let notifyBadgeChange: ((extId: string, tabId: number, text: string) => void) | null = null
-let emitWebRequestEvent: ((extId: string, listenerId: string, event: WebRequestEventName, details: unknown, reqId?: string) => void) | null = null
+let emitWebRequestEvent:
+  | ((
+      extId: string,
+      listenerId: string,
+      event: WebRequestEventName,
+      details: unknown,
+      reqId?: string,
+      target?: { wcId?: number; swScope?: string }
+    ) => number | Promise<number> | void)
+  | null = null
 let onWebRequestTopologyChanged: (() => void) | null = null
 
-const pendingWrBlocking = new Map<string, { resolve: (res: unknown) => void; timer: NodeJS.Timeout }>()
+const pendingWrBlocking = new Map<
+  string,
+  { extId: string; listenerId: string; resolve: (res: unknown) => void; timer: NodeJS.Timeout }
+>()
 
 // Какие запросы принадлежат внутренним механизмам Masaki и не должны резаться расширениями
 const INTERNAL_GOOGLE = /^https:\/\/accounts\.google\.com\//i
@@ -238,25 +253,37 @@ function compileUrlFilter(filter: string, caseSensitive: boolean): { re: RegExp;
   const anchorEnd = s.endsWith('|') && !s.endsWith('^|') ? true : s.endsWith('|')
   if (anchorEnd) s = s.slice(0, -1)
 
-  // Для быстрого пред-отбора ищем самый длинный буквенно-цифровой токен длиной >= 3.
-  // ВАЖНО: из-за разделителя '-' (например, 'static-ad', 'clean-url') regex-токен на URL тоже должен
-  // совпадать по [a-z0-9]{3,}. А вот если фильтр содержит '*', токен внутри части со '*' мог бы
-  // иметь разные регистры, но оба match-а работают в нижнем регистре.
-  const tokens = s
-    .replace(/\*/g, ' ')
-    .replace(/\^/g, ' ')
-    .toLowerCase()
-    .match(/[a-z0-9]{3,}/g)
+  // Индексируем по токену ТОЛЬКО буквенно-цифровые фрагменты, гарантированно ограниченные
+  // небуквенно-цифровыми разделителями (или началом/концом/якорем ^/|). Подстроковые правила
+  // вроде `*track*` (без разделителей вокруг `track`) НЕ могут быть в tokenIndex, иначе
+  // candidatesFor(), вырезающий целые `[a-z0-9]{3,}`-токены из URL, промахнётся мимо `/tracker.js`!
+  const isBoundary = (ch: string | undefined, atStart: boolean, atEnd: boolean): boolean => {
+    if (atStart) return anchorStart || anchorDomain
+    if (atEnd) return anchorEnd
+    if (!ch) return false
+    if (ch === '*') return false
+    if (ch === '^') return true
+    return !/[a-z0-9]/i.test(ch)
+  }
   let bestToken: string | null = null
-  if (tokens) {
-    for (const tok of tokens) {
-      if (tok === 'http' || tok === 'https' || tok === 'www' || tok === 'com') continue
-      if (!bestToken || tok.length > bestToken.length) bestToken = tok
-    }
-    if (!bestToken) {
-      for (const tok of tokens) if (!bestToken || tok.length > bestToken.length) bestToken = tok
+  let fallbackToken: string | null = null
+  const low = s.toLowerCase()
+  const tokRe = /[a-z0-9]{3,}/g
+  let m: RegExpExecArray | null
+  while ((m = tokRe.exec(low)) !== null) {
+    const startIdx = m.index
+    const endIdx = startIdx + m[0].length
+    const leftOk = isBoundary(startIdx > 0 ? low[startIdx - 1] : undefined, startIdx === 0, false)
+    const rightOk = isBoundary(endIdx < low.length ? low[endIdx] : undefined, false, endIdx === low.length)
+    if (!leftOk || !rightOk) continue
+    const tok = m[0]
+    if (tok === 'http' || tok === 'https' || tok === 'www' || tok === 'com') {
+      if (!fallbackToken || tok.length > fallbackToken.length) fallbackToken = tok
+    } else if (!bestToken || tok.length > bestToken.length) {
+      bestToken = tok
     }
   }
+  if (!bestToken) bestToken = fallbackToken
 
   let body = ''
   for (let i = 0; i < s.length; i++) {
@@ -438,7 +465,14 @@ function ensureIndex(): void {
 
 export async function initExtNet(hooks: {
   onBadgeCount?: (extId: string, tabId: number, text: string) => void
-  onWebRequestEvent?: (extId: string, listenerId: string, event: WebRequestEventName, details: unknown, reqId?: string) => void
+  onWebRequestEvent?: (
+    extId: string,
+    listenerId: string,
+    event: WebRequestEventName,
+    details: unknown,
+    reqId?: string,
+    target?: { wcId?: number; swScope?: string }
+  ) => number | Promise<number> | void
   onTopologyChanged?: () => void
 }): Promise<void> {
   notifyBadgeChange = hooks.onBadgeCount ?? null
@@ -464,6 +498,16 @@ export function updateStoredState(extId: string, patch: Partial<ExtensionStoredS
   stateFile.write(storedAll, 300)
 }
 
+function resolvePendingWrFor(extId: string, listenerId?: string): void {
+  for (const [reqId, entry] of [...pendingWrBlocking]) {
+    if (entry.extId !== extId) continue
+    if (listenerId && entry.listenerId !== listenerId) continue
+    pendingWrBlocking.delete(reqId)
+    clearTimeout(entry.timer)
+    entry.resolve(null)
+  }
+}
+
 export function clearExtensionRuntime(extId: string, removePersisted = false): void {
   extStaticMeta.delete(extId)
   sessionRules.delete(extId)
@@ -472,6 +516,7 @@ export function clearExtensionRuntime(extId: string, removePersisted = false): v
   for (const [key, l] of webRequestListeners) {
     if (l.extId === extId) webRequestListeners.delete(key)
   }
+  resolvePendingWrFor(extId)
   if (removePersisted) {
     delete storedAll[extId]
     stateFile.write(storedAll, 300)
@@ -743,11 +788,62 @@ function applyRedirect(cr: CompiledRule, rawUrl: string): string | null {
   return null
 }
 
-function isTabAllowedByRule(wcId: number, extId: string, priority: number): boolean {
-  const byOrigin = allowAllFrames.get(wcId)
-  if (!byOrigin) return false
-  for (const entry of byOrigin.values()) {
-    if (entry.extId === extId && entry.priority >= priority) return true
+function originFromUrl(url?: string): string {
+  if (!url) return ''
+  try {
+    const u = new URL(url)
+    return u.origin && u.origin !== 'null' ? u.origin : ''
+  } catch {
+    return ''
+  }
+}
+
+function frameAllowKey(details: { frame?: Electron.WebFrameMain | null; resourceType?: string; url?: string; initiator?: string; referrer?: string; webContents?: WebContents }): {
+  frameKey: string
+  topKey: string
+  originKey: string
+} {
+  const frame = details.frame
+  const isMain = details.resourceType === 'mainFrame' || (frame ? frame === frame.top : false)
+  let frameUrl = ''
+  let topUrl = ''
+  try {
+    frameUrl = frame?.url || (isMain ? details.url || '' : '')
+    topUrl = frame?.top?.url || details.webContents?.getURL() || ''
+  } catch {
+    // фрейм мог быть уничтожен
+  }
+  const frameId = frame ? String(frame.frameTreeNodeId) : isMain ? 'top' : ''
+  const frameKey = frameId ? `f:${frameId}:${originFromUrl(frameUrl) || frameUrl}` : ''
+  const topKey = topUrl ? `top:${originFromUrl(topUrl) || topUrl}` : ''
+  const originKey = originFromUrl(details.initiator || details.referrer || frameUrl)
+  return { frameKey, topKey, originKey }
+}
+
+function isTabAllowedByRule(
+  wcId: number,
+  extId: string,
+  priority: number,
+  ctx?: { frameKey?: string; topKey?: string; originKey?: string }
+): boolean {
+  const byScope = allowAllFrames.get(wcId)
+  if (!byScope) return false
+  // 1) Главный фрейм вкладки с allowAllRequests распространяется на подзапросы всей вкладки (как в Chrome DNR).
+  if (ctx?.topKey) {
+    const topEntry = byScope.get(ctx.topKey)
+    if (topEntry && topEntry.extId === extId && topEntry.priority >= priority) return true
+  }
+  const anyTop = byScope.get('top:*')
+  if (anyTop && anyTop.extId === extId && anyTop.priority >= priority) return true
+  // 2) Если allowAllRequests сработал только для конкретного sub_frame, он НЕ должен разблокировать
+  //    основную вкладку и чужие фреймы — проверяем совпадение фрейма или его origin.
+  if (ctx?.frameKey) {
+    const fEntry = byScope.get(ctx.frameKey)
+    if (fEntry && fEntry.extId === extId && fEntry.priority >= priority) return true
+  }
+  if (ctx?.originKey) {
+    const oEntry = byScope.get(`orig:${ctx.originKey}`)
+    if (oEntry && oEntry.extId === extId && oEntry.priority >= priority) return true
   }
   return false
 }
@@ -761,6 +857,8 @@ function requestTabUrl(details: { webContents?: WebContents; referrer?: string; 
   }
   return details.initiator || details.referrer || ''
 }
+
+export const YCR_MARKER_RE = /[?&]ycr=[a-f0-9-]{36}(?:&|$)/i
 
 function isProtectedRequest(
   details: Electron.OnBeforeRequestListenerDetails | Electron.OnBeforeSendHeadersListenerDetails | Electron.OnHeadersReceivedListenerDetails,
@@ -778,7 +876,7 @@ function isProtectedRequest(
   } catch {
     // webContents мог быть уничтожен
   }
-  if (INTERNAL_GOOGLE.test(details.url) || /[?&]ycr=\d+/.test(details.url)) return true
+  if (INTERNAL_GOOGLE.test(details.url) || YCR_MARKER_RE.test(details.url)) return true
   return false
 }
 
@@ -797,7 +895,8 @@ export function registerWebRequestListener(
     event: WebRequestEventName
     filter?: { urls?: string[]; types?: string[]; tabId?: number; windowId?: number }
     extraInfoSpec?: string[]
-  }
+  },
+  target?: { wcId?: number; swScope?: string }
 ): void {
   const urls = Array.isArray(payload.filter?.urls) && payload.filter.urls.length ? payload.filter.urls : ['<all_urls>']
   const extra = Array.isArray(payload.extraInfoSpec) ? payload.extraInfoSpec : []
@@ -811,7 +910,9 @@ export function registerWebRequestListener(
     windowId: typeof payload.filter?.windowId === 'number' ? payload.filter.windowId : undefined,
     extraInfoSpec: extra,
     blocking: extra.includes('blocking'),
-    urlPatterns: urls.map(globToRegex)
+    urlPatterns: urls.map(globToRegex),
+    targetWcId: target?.wcId,
+    targetSwScope: target?.swScope
   })
   onWebRequestTopologyChanged?.()
 }
@@ -822,15 +923,19 @@ export function unregisterWebRequestListener(extId: string, listenerId?: string)
   } else {
     for (const [k, v] of webRequestListeners) if (v.extId === extId) webRequestListeners.delete(k)
   }
+  resolvePendingWrFor(extId, listenerId)
   onWebRequestTopologyChanged?.()
 }
 
-export function answerWebRequestBlocking(reqId: string, res: unknown): void {
+export function answerWebRequestBlocking(reqId: string, res: unknown, senderExtId?: string): boolean {
   const entry = pendingWrBlocking.get(reqId)
-  if (!entry) return
+  if (!entry) return false
+  // Привязываем reqId к расширению-владельцу: чужое расширение/страница не может перехватить ответ.
+  if (!senderExtId || entry.extId !== senderExtId) return false
   pendingWrBlocking.delete(reqId)
   clearTimeout(entry.timer)
   entry.resolve(res)
+  return true
 }
 
 export function hasListenersFor(event: WebRequestEventName): boolean {
@@ -874,19 +979,22 @@ function toWrHeaders(headers: Record<string, string> | Record<string, string[]>)
   return out
 }
 
-function safeEmitWebRequest(
-  extId: string,
-  listenerId: string,
+async function safeEmitWebRequest(
+  l: WebRequestListener,
   event: WebRequestEventName,
   details: unknown,
   reqId?: string
-): boolean {
+): Promise<number> {
+  if (!emitWebRequestEvent) return 0
   try {
-    emitWebRequestEvent?.(extId, listenerId, event, details, reqId)
-    return true
+    const count = await emitWebRequestEvent(l.extId, l.listenerId, event, details, reqId, {
+      wcId: l.targetWcId,
+      swScope: l.targetSwScope
+    })
+    return typeof count === 'number' ? count : 1
   } catch {
     // Сбой доставки события в расширение не должен ронять сетевой конвейер и главный процесс.
-    return false
+    return 0
   }
 }
 
@@ -897,12 +1005,20 @@ async function runWrBlocking(l: WebRequestListener, details: unknown): Promise<R
       pendingWrBlocking.delete(reqId)
       resolve(null)
     }, 1500)
-    pendingWrBlocking.set(reqId, { resolve: (v) => resolve((v as Record<string, unknown>) ?? null), timer })
-    if (!safeEmitWebRequest(l.extId, l.listenerId, l.event, details, reqId)) {
-      clearTimeout(timer)
-      pendingWrBlocking.delete(reqId)
-      resolve(null)
-    }
+    pendingWrBlocking.set(reqId, {
+      extId: l.extId,
+      listenerId: l.listenerId,
+      resolve: (v) => resolve((v as Record<string, unknown>) ?? null),
+      timer
+    })
+    void safeEmitWebRequest(l, l.event, details, reqId).then((delivered) => {
+      // Если 0 активных получателей (спящий SW не поднялся или страница закрылась) — не ждём 1500ms!
+      if (delivered <= 0 && pendingWrBlocking.has(reqId)) {
+        clearTimeout(timer)
+        pendingWrBlocking.delete(reqId)
+        resolve(null)
+      }
+    })
   })
 }
 
@@ -935,7 +1051,8 @@ export async function handleBeforeRequest(
         .filter((cr) => !cr.isModifyHeaders && ruleMatches(cr, details.url, reqHost, reqDomain, initHost, initDomain, type, method, tabId))
         .sort(sortRulesDesc)
 
-      // Обрабатываем правила по убыванию приоритета; allowAllRequests фиксируем для документа
+      // Обрабатываем правила по убыванию приоритета; allowAllRequests фиксируем с привязкой к фрейму/origin
+      const allowCtx = frameAllowKey(details)
       for (const cr of matched) {
         if (cr.isAllowAllRequests) {
           if (tabId > 0) {
@@ -944,12 +1061,20 @@ export async function handleBeforeRequest(
               map = new Map()
               allowAllFrames.set(tabId, map)
             }
-            map.set(details.url, { extId: cr.extId, priority: cr.priority })
+            const reqOrig = originFromUrl(details.url)
+            const key =
+              type === 'main_frame'
+                ? reqOrig
+                  ? `top:${reqOrig}`
+                  : 'top:*'
+                : allowCtx.frameKey || (reqOrig ? `orig:${reqOrig}` : `url:${details.url}`)
+            const prev = map.get(key)
+            if (!prev || cr.priority > prev.priority) map.set(key, { extId: cr.extId, priority: cr.priority })
           }
           recordMatch(cr.extId, cr, tabId)
           return null
         }
-        if (tabId > 0 && isTabAllowedByRule(tabId, cr.extId, cr.priority)) continue
+        if (tabId > 0 && isTabAllowedByRule(tabId, cr.extId, cr.priority, allowCtx)) continue
 
         const action = cr.rule.action.type
         if (action === 'allow') {
@@ -1002,7 +1127,7 @@ export async function handleBeforeRequest(
         if (res?.cancel) return { cancel: true }
         if (typeof res?.redirectUrl === 'string') return { redirectURL: res.redirectUrl }
       } else {
-        safeEmitWebRequest(l.extId, l.listenerId, 'onBeforeRequest', wrDetails)
+        void safeEmitWebRequest(l, 'onBeforeRequest', wrDetails)
       }
     }
   }
@@ -1087,8 +1212,9 @@ export async function handleBeforeSendHeaders(
       .filter((cr) => cr.isModifyHeaders && cr.rule.action.requestHeaders?.length && ruleMatches(cr, details.url, reqHost, reqDomain, initHost, initDomain, type, method, tabId))
       .sort(sortRulesDesc)
 
+    const allowCtx = frameAllowKey(details)
     for (const cr of matched) {
-      if (tabId > 0 && isTabAllowedByRule(tabId, cr.extId, cr.priority)) continue
+      if (tabId > 0 && isTabAllowedByRule(tabId, cr.extId, cr.priority, allowCtx)) continue
       if (applyHeaderOps(headers, cr.rule.action.requestHeaders!)) mutated = true
       recordMatch(cr.extId, cr, tabId)
     }
@@ -1118,7 +1244,7 @@ export async function handleBeforeSendHeaders(
           mutated = true
         }
       } else {
-        safeEmitWebRequest(l.extId, l.listenerId, 'onBeforeSendHeaders', wrDetails)
+        void safeEmitWebRequest(l, 'onBeforeSendHeaders', wrDetails)
       }
     }
   }
@@ -1148,8 +1274,9 @@ export async function handleHeadersReceived(
       .filter((cr) => cr.isModifyHeaders && cr.rule.action.responseHeaders?.length && ruleMatches(cr, details.url, reqHost, reqDomain, initHost, initDomain, type, method, tabId))
       .sort(sortRulesDesc)
 
+    const allowCtx = frameAllowKey(details)
     for (const cr of matched) {
-      if (tabId > 0 && isTabAllowedByRule(tabId, cr.extId, cr.priority)) continue
+      if (tabId > 0 && isTabAllowedByRule(tabId, cr.extId, cr.priority, allowCtx)) continue
       if (applyResponseHeaderOps(headers, cr.rule.action.responseHeaders!)) mutated = true
       recordMatch(cr.extId, cr, tabId)
     }
@@ -1183,7 +1310,7 @@ export async function handleHeadersReceived(
           mutated = true
         }
       } else {
-        safeEmitWebRequest(l.extId, l.listenerId, 'onHeadersReceived', wrDetails)
+        void safeEmitWebRequest(l, 'onHeadersReceived', wrDetails)
       }
     }
   }
@@ -1209,7 +1336,7 @@ export function attachWebRequestObservers(
       const type = mapResourceType(details.resourceType)
       const tabId = details.webContentsId ?? -1
       for (const l of matchingWrListeners(event, details.url, type, tabId)) {
-        safeEmitWebRequest(l.extId, l.listenerId, event, {
+        void safeEmitWebRequest(l, event, {
           requestId: String(details.id),
           url: details.url,
           method: details.method,
@@ -1235,8 +1362,13 @@ export function attachWebRequestObservers(
   if (hasListenersFor('onSendHeaders')) ses.webRequest.onSendHeaders({ urls: ['<all_urls>'] }, (d) => emitObs('onSendHeaders', d))
   else ses.webRequest.onSendHeaders(null)
 
-  if (hasListenersFor('onResponseStarted') || onResponseStarted) {
-    ses.webRequest.onResponseStarted({ urls: ['<all_urls>'] }, (d) => {
+  const hasWrResp = hasListenersFor('onResponseStarted')
+  if (hasWrResp || onResponseStarted) {
+    // Без webRequest-подписчиков сужаем типы для перехватчика видео, чтобы Chromium не слал Mojo IPC на каждый image/font/script/css.
+    const respFilter: Electron.WebRequestFilter = hasWrResp
+      ? { urls: ['<all_urls>'] }
+      : { urls: ['<all_urls>'], types: ['mainFrame', 'subFrame', 'xhr', 'media', 'object'] }
+    ses.webRequest.onResponseStarted(respFilter, (d) => {
       if (onResponseStarted) {
         try {
           if (typeof uiId() !== 'number' || d.webContentsId !== uiId()) onResponseStarted(d)

@@ -188,11 +188,15 @@ let status: SyncState['status'] = 'off'
 let error = ''
 let access: { token: string; until: number } | null = null
 let pendingSignIn: (() => void) | null = null
+let signInGen = 0
+let sessionGen = 0
+let syncAbort: AbortController | null = null
 let running: Promise<void> | null = null
 let again = false
 let timer: NodeJS.Timeout | undefined
 let due = 0
 let vaultError = ''
+let quitHooked = false
 
 class SignInNeeded extends Error {}
 
@@ -326,9 +330,17 @@ export async function initSync(h: SyncHooks): Promise<void> {
     error = 'Войдите в Google снова'
   }
   save()
-  setInterval(() => {
+  if (!quitHooked) {
+    quitHooked = true
+    app.once('before-quit', () => {
+      cancelSignIn()
+      syncAbort?.abort()
+    })
+  }
+  const periodic = setInterval(() => {
     if (signedIn()) void syncNow()
   }, PERIOD)
+  periodic.unref?.()
   schedule(4000)
 }
 
@@ -386,11 +398,20 @@ function writeField(s: Settings, key: string, v: unknown): Settings {
   return { ...s, [key]: v }
 }
 
-const isSites = (v: unknown): v is Shortcut[] =>
-  Array.isArray(v) && v.every((x) => x && typeof x.url === 'string' && typeof x.title === 'string')
+export const isSites = (v: unknown): v is Shortcut[] =>
+  Array.isArray(v) &&
+  v.every((x) => {
+    if (!x || typeof x.url !== 'string' || typeof x.title !== 'string') return false
+    try {
+      const u = new URL(x.url)
+      return u.protocol === 'http:' || u.protocol === 'https:'
+    } catch {
+      return false
+    }
+  })
 
 /** Значение с Диска могло прийти от другой (в том числе более новой) версии Masaki — проверяем форму. */
-function validField(key: string, v: unknown): boolean {
+export function validField(key: string, v: unknown): boolean {
   switch (key) {
     case 'favorites':
     case 'shortcuts':
@@ -405,6 +426,8 @@ function validField(key: string, v: unknown): boolean {
     case 'customColor':
       return typeof v === 'string' && v.length < 64
     case 'aiDefault':
+    case 'favThemed':
+    case 'scThemed':
       return typeof v === 'boolean'
     default:
       return !!v && typeof v === 'object' && !Array.isArray(v)
@@ -520,7 +543,7 @@ export async function signIn(external = false, hint = ''): Promise<{ ok: boolean
   const client = oauthClient()
   if (!client) return { ok: false, error: 'Сначала подключите ключ Google' }
   cancelSignIn()
-  const start = secret
+  const gen = ++signInGen
   const verifier = b64url(crypto.randomBytes(32))
   const challenge = b64url(crypto.createHash('sha256').update(verifier).digest())
   const state = b64url(crypto.randomBytes(16))
@@ -546,10 +569,42 @@ export async function signIn(external = false, hint = ''): Promise<{ ok: boolean
       .end(err ? donePage('Вход отменён', 'Синхронизацию можно включить позже в настройках Masaki.') : donePage('Готово', 'Masaki синхронизируется. Эта вкладка сейчас закроется.'))
     finish(err ? { error: err } : { code: code ?? undefined, error: code ? undefined : 'no_code' })
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject)
+        resolve()
+      })
+    })
+  } catch (e) {
+    try {
+      server.close()
+    } catch {
+      // уже закрыт
+    }
+    return { ok: false, error: 'Не удалось открыть локальный порт для входа: ' + (e instanceof Error ? e.message : String(e)) }
+  }
+  const closeServer = (): void => {
+    try {
+      ;(server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.()
+      server.close()
+    } catch {
+      // уже закрыт
+    }
+  }
+  if (gen !== signInGen) {
+    closeServer()
+    return { ok: false, error: '' }
+  }
   const redirect = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   const timeout = setTimeout(() => finish({ error: 'timeout' }), 10 * 60_000)
-  pendingSignIn = () => finish({ error: 'cancelled' })
+  timeout.unref?.()
+  const cancelThis = (): void => {
+    closeServer()
+    finish({ error: 'cancelled' })
+  }
+  pendingSignIn = cancelThis
   const prevStatus = status
   status = 'waiting'
   error = ''
@@ -576,9 +631,11 @@ export async function signIn(external = false, hint = ''): Promise<{ ok: boolean
 
   const r = await result
   clearTimeout(timeout)
-  pendingSignIn = null
-  server.close()
+  if (pendingSignIn === cancelThis) pendingSignIn = null
+  closeServer()
+  if (gen !== signInGen) return { ok: false, error: '' }
   const fail = (msg: string): { ok: false; error: string } => {
+    if (gen !== signInGen) return { ok: false, error: '' }
     status = prevStatus === 'waiting' ? 'off' : prevStatus
     if (status === 'syncing') status = 'idle'
     error = msg
@@ -608,6 +665,7 @@ export async function signIn(external = false, hint = ''): Promise<{ ok: boolean
       }).toString(),
       signal: AbortSignal.timeout(30_000)
     })
+    if (gen !== signInGen) return { ok: false, error: '' }
     const tok = (await res.json()) as {
       access_token?: string
       refresh_token?: string
@@ -629,13 +687,21 @@ export async function signIn(external = false, hint = ''): Promise<{ ok: boolean
       name: String(claims.name ?? ''),
       photo: typeof claims.picture === 'string' ? claims.picture : ''
     }
-    if (local.account?.email !== account.email) resetBookkeeping()
+    const prevEmail = local.account?.email
+    if (prevEmail !== account.email) resetBookkeeping()
     // Новый вход — заново первое слияние: избранное объединится, настройки придут из аккаунта.
     local.merged = { bookmarks: false, settings: false }
     local.snapshot = {}
     local.account = account
-    secret = { ...(start ?? {}), refreshToken: tok.refresh_token }
+    // Не перезатираем актуальный secret устаревшим снимком start (клиент/ключ могли поменяться во время входа).
+    const baseSecret = { ...(secret ?? {}) }
+    if (prevEmail && prevEmail !== account.email) {
+      delete baseSecret.vaultKey
+      delete baseSecret.vaultSalt
+    }
+    secret = { ...baseSecret, refreshToken: tok.refresh_token }
     saveSecret()
+    sessionGen++
     access = { token: tok.access_token, until: Date.now() + (tok.expires_in ?? 3600) * 1000 }
     status = 'idle'
     error = ''
@@ -657,6 +723,15 @@ async function revoke(token: string | undefined): Promise<void> {
 }
 
 export async function signOut(): Promise<void> {
+  cancelSignIn()
+  signInGen++
+  // Прерываем и ждём текущий цикл синхронизации, чтобы он не перезаписал статус и не залил файлы после выхода.
+  sessionGen++
+  again = false
+  syncAbort?.abort()
+  clearTimeout(timer)
+  timer = undefined
+  due = 0
   const token = secret?.refreshToken
   if (secret) {
     delete secret.refreshToken
@@ -668,12 +743,11 @@ export async function signOut(): Promise<void> {
   access = null
   local.account = null
   resetBookkeeping()
-  clearTimeout(timer)
-  timer = undefined
   status = 'off'
   error = ''
   save()
   emit()
+  if (running) await running.catch(() => undefined)
   await revoke(token)
 }
 
@@ -727,36 +801,39 @@ async function driveError(res: Response): Promise<string> {
   return `Google Диск ответил ${res.status}${msg ? ': ' + msg : ''}`
 }
 
-async function drive(url: string, init: RequestInit = {}, retry = true): Promise<Response> {
+async function drive(url: string, init: RequestInit = {}, retry = true, extSignal?: AbortSignal): Promise<Response> {
+  if (extSignal?.aborted) throw new DOMException('Aborted', 'AbortError')
   const token = await accessToken()
+  const timeoutSignal = AbortSignal.timeout(60_000)
+  const signal = extSignal ? AbortSignal.any([timeoutSignal, extSignal]) : timeoutSignal
   // Лимит: зависший ответ Google не должен держать цикл синхронизации навсегда.
   const res = await net.fetch(url, {
     ...init,
-    signal: AbortSignal.timeout(60_000),
+    signal,
     headers: { ...(init.headers as Record<string, string>), Authorization: 'Bearer ' + token }
   })
   if (res.status === 401 && retry) {
     access = null
-    return drive(url, init, false)
+    return drive(url, init, false, extSignal)
   }
   if (!res.ok && !(init.method === 'DELETE' && res.status === 404)) throw new Error(await driveError(res))
   return res
 }
 
-async function listFiles(): Promise<DFile[]> {
+async function listFiles(signal?: AbortSignal): Promise<DFile[]> {
   const out: DFile[] = []
   let page = ''
   do {
     const u = `${DRIVE}/files?spaces=appDataFolder&pageSize=1000&fields=nextPageToken,files(id,name,modifiedTime)${page ? '&pageToken=' + encodeURIComponent(page) : ''}`
-    const data = (await (await drive(u)).json()) as { files?: DFile[]; nextPageToken?: string }
+    const data = (await (await drive(u, {}, true, signal)).json()) as { files?: DFile[]; nextPageToken?: string }
     out.push(...(data.files ?? []))
     page = data.nextPageToken ?? ''
   } while (page)
   return out
 }
 
-async function download<T>(f: DFile): Promise<T | null> {
-  const text = await (await drive(`${DRIVE}/files/${f.id}?alt=media`)).text()
+async function download<T>(f: DFile, signal?: AbortSignal): Promise<T | null> {
+  const text = await (await drive(`${DRIVE}/files/${f.id}?alt=media`, {}, true, signal)).text()
   try {
     return JSON.parse(text) as T
   } catch {
@@ -764,15 +841,20 @@ async function download<T>(f: DFile): Promise<T | null> {
   }
 }
 
-async function upload(name: string, data: unknown, id?: string): Promise<DFile> {
+async function upload(name: string, data: unknown, id?: string, signal?: AbortSignal): Promise<DFile> {
   const body = JSON.stringify(data)
   const fields = 'fields=id,name,modifiedTime'
   if (id) {
-    const res = await drive(`${UPLOAD}/files/${id}?uploadType=media&${fields}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-      body
-    })
+    const res = await drive(
+      `${UPLOAD}/files/${id}?uploadType=media&${fields}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+        body
+      },
+      true,
+      signal
+    )
     return (await res.json()) as DFile
   }
   const boundary = 'masaki' + crypto.randomBytes(8).toString('hex')
@@ -782,16 +864,21 @@ async function upload(name: string, data: unknown, id?: string): Promise<DFile> 
     `\r\n--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
     body +
     `\r\n--${boundary}--`
-  const res = await drive(`${UPLOAD}/files?uploadType=multipart&${fields}`, {
-    method: 'POST',
-    headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
-    body: multipart
-  })
+  const res = await drive(
+    `${UPLOAD}/files?uploadType=multipart&${fields}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+      body: multipart
+    },
+    true,
+    signal
+  )
   return (await res.json()) as DFile
 }
 
-async function remove(id: string): Promise<void> {
-  await drive(`${DRIVE}/files/${id}`, { method: 'DELETE' })
+async function remove(id: string, signal?: AbortSignal): Promise<void> {
+  await drive(`${DRIVE}/files/${id}`, { method: 'DELETE' }, true, signal)
 }
 
 const newestFirst = (a: DFile, b: DFile): number => b.modifiedTime.localeCompare(a.modifiedTime)
@@ -816,19 +903,29 @@ export function syncNow(): Promise<void> {
 
 async function cycle(): Promise<void> {
   if (!signedIn()) return
+  const gen = sessionGen
+  const ctl = new AbortController()
+  syncAbort = ctl
+  const isStale = (): boolean => gen !== sessionGen || ctl.signal.aborted || !signedIn()
   status = 'syncing'
   emit()
   try {
     noteLocal()
-    const files = await listFiles()
-    await syncPrefs(files)
-    await syncHistory(files)
-    await syncDevices(files)
-    await syncVault(files)
+    const files = await listFiles(ctl.signal)
+    if (isStale()) return
+    await syncPrefs(files, ctl.signal, isStale)
+    if (isStale()) return
+    await syncHistory(files, ctl.signal, isStale)
+    if (isStale()) return
+    await syncDevices(files, ctl.signal, isStale)
+    if (isStale()) return
+    await syncVault(files, ctl.signal, isStale)
+    if (isStale()) return
     local.lastSync = Date.now()
     status = 'idle'
     error = ''
   } catch (e) {
+    if (isStale()) return
     if (e instanceof SignInNeeded) {
       status = 'signin'
       error = e.message
@@ -837,23 +934,28 @@ async function cycle(): Promise<void> {
       error = e instanceof Error ? e.message : String(e)
       if (/fetch failed|ERR_|ENOTFOUND|ECONN/i.test(error)) error = 'Нет связи с Google — попробую позже'
     }
+  } finally {
+    if (syncAbort === ctl) syncAbort = null
   }
+  if (isStale()) return
   save()
   emit()
 }
 
-async function syncPrefs(files: DFile[]): Promise<void> {
+async function syncPrefs(files: DFile[], signal?: AbortSignal, isStale: () => boolean = () => false): Promise<void> {
   const groups = (Object.keys(local.merged) as Group[]).filter((g) => local.options[g])
   if (!groups.length) return
   const mine = files.filter((f) => f.name === 'prefs.json').sort(newestFirst)
   // Две копии файла бывают, если два устройства создали его одновременно: сливаем все.
   const remote: PrefsDoc = { v: 1, fields: {} }
   for (const f of mine) {
-    const d = await download<PrefsDoc>(f)
+    const d = await download<PrefsDoc>(f, signal)
+    if (isStale()) return
     for (const [k, field] of Object.entries(d?.fields ?? {})) {
       if (field && typeof field.t === 'number' && (!remote.fields[k] || field.t > remote.fields[k].t)) remote.fields[k] = field
     }
   }
+  if (isStale()) return
   const before = JSON.stringify(remote)
   const start = hooks.settings()
   let s = start
@@ -893,14 +995,15 @@ async function syncPrefs(files: DFile[]): Promise<void> {
   }
   for (const g of groups) local.merged[g] = true
 
+  if (isStale()) return
   if (s !== start) hooks.applySettings(s)
   // Снимок — уже после применения: иначе пришедшие значения посчитались бы своими изменениями.
   const applied = hooks.settings()
   for (const key of Object.keys(FIELDS)) local.snapshot[key] = JSON.stringify(readField(applied, key))
 
   if (JSON.stringify(remote) !== before || mine.length !== 1) {
-    if (Object.keys(remote.fields).length) await upload('prefs.json', remote, mine[0]?.id)
-    for (const extra of mine.slice(1)) await remove(extra.id)
+    if (Object.keys(remote.fields).length) await upload('prefs.json', remote, mine[0]?.id, signal)
+    for (const extra of mine.slice(1)) await remove(extra.id, signal)
   }
 }
 
@@ -922,7 +1025,7 @@ export function mergeHistory(lists: HistoryEntry[][], clearedAt: number, removed
   return out.slice(-limit)
 }
 
-async function syncHistory(files: DFile[]): Promise<void> {
+async function syncHistory(files: DFile[], signal?: AbortSignal, isStale: () => boolean = () => false): Promise<void> {
   if (!local.options.history) return
   const mine = files.filter((f) => f.name === 'history.json').sort(newestFirst)
   const remoteMod = mine.map((f) => f.id + ':' + f.modifiedTime).join(',')
@@ -935,13 +1038,21 @@ async function syncHistory(files: DFile[]): Promise<void> {
   const docs: HistoryDoc[] = []
   if (remoteMoved) {
     for (const f of mine) {
-      const d = await download<HistoryDoc>(f)
+      const d = await download<HistoryDoc>(f, signal)
+      if (isStale()) return
       if (d && Array.isArray(d.entries)) docs.push(d)
     }
   }
+  if (isStale()) return
   const clearedAt = Math.max(local.historyClearedAt, ...docs.map((d) => Number(d.clearedAt) || 0))
   local.historyClearedAt = clearedAt
-  const removed = [...new Set([...localRemoved, ...docs.flatMap((d) => Array.isArray(d.removed) ? d.removed.filter((k): k is string => typeof k === 'string') : [])])].sort()
+  // Подрезаем tombstones старше clearedAt и ограничиваем размер, чтобы historyRemoved не рос бесконечно.
+  const removed = [...new Set([...localRemoved, ...docs.flatMap((d) => (Array.isArray(d.removed) ? d.removed.filter((k): k is string => typeof k === 'string') : []))])].filter((k) => {
+    const sep = k.lastIndexOf('|')
+    if (sep < 0) return false
+    const t = Number(k.slice(sep + 1))
+    return Number.isFinite(t) && t > clearedAt
+  }).sort().slice(-10_000)
   const merged = mergeHistory([localH, ...docs.map((d) => d.entries)], clearedAt, removed, hooks.historyLimit)
   const mergedSig = historySig(merged, clearedAt, removed)
   if (JSON.stringify([...localRemoved].sort()) !== JSON.stringify(removed)) hooks.applyHistoryRemoved(removed)
@@ -954,10 +1065,11 @@ async function syncHistory(files: DFile[]): Promise<void> {
     : local.historySig
   let mod = remoteMod
   if (mergedSig !== remoteSig || mine.length !== 1) {
-    const f = await upload('history.json', { v: 1, clearedAt, entries: merged, removed } satisfies HistoryDoc, mine[0]?.id)
-    for (const extra of mine.slice(1)) await remove(extra.id)
+    const f = await upload('history.json', { v: 1, clearedAt, entries: merged, removed } satisfies HistoryDoc, mine[0]?.id, signal)
+    for (const extra of mine.slice(1)) await remove(extra.id, signal)
     mod = f.id + ':' + f.modifiedTime
   }
+  if (isStale()) return
   local.historySig = mergedSig
   local.historyRemote = mod
 }
@@ -975,12 +1087,12 @@ function cleanTabs(tabs: unknown): SavedTab[] {
     }))
 }
 
-async function syncDevices(files: DFile[]): Promise<void> {
+async function syncDevices(files: DFile[], signal?: AbortSignal, isStale: () => boolean = () => false): Promise<void> {
   const own = `device-${local.deviceId}.json`
   const ownFile = files.find((f) => f.name === own)
   if (!local.options.tabs) {
     // Выключили — другие устройства не должны видеть устаревшие вкладки этого компьютера.
-    if (ownFile) await remove(ownFile.id)
+    if (ownFile) await remove(ownFile.id, signal)
     local.devices = []
     local.tabsSig = ''
     return
@@ -990,7 +1102,8 @@ async function syncDevices(files: DFile[]): Promise<void> {
   const now = Date.now()
   if (!ownFile || sig !== local.tabsSig || now - local.tabsPushed > 30 * 60_000) {
     const doc: DeviceDoc = { v: 1, id: local.deviceId, name: local.deviceName, platform: 'windows', updated: now, tabs }
-    await upload(own, doc, ownFile?.id)
+    await upload(own, doc, ownFile?.id, signal)
+    if (isStale()) return
     local.tabsSig = sig
     local.tabsPushed = now
   }
@@ -1004,7 +1117,8 @@ async function syncDevices(files: DFile[]): Promise<void> {
       mods[f.name] = f.modifiedTime
       continue
     }
-    const d = await download<DeviceDoc>(f)
+    const d = await download<DeviceDoc>(f, signal)
+    if (isStale()) return
     if (!d || typeof d.id !== 'string') continue
     next.push({
       id: d.id,
@@ -1015,6 +1129,7 @@ async function syncDevices(files: DFile[]): Promise<void> {
     })
     mods[f.name] = f.modifiedTime
   }
+  if (isStale()) return
   local.devices = next.filter((d) => now - d.updated < DEVICE_TTL).sort((a, b) => b.updated - a.updated)
   local.deviceMods = mods
 }
@@ -1050,28 +1165,59 @@ const vaultSigOf = (items: VaultItem[]): string =>
     .sort()
     .join(',')
 
-async function syncVault(files: DFile[]): Promise<void> {
-  const f = files.filter((x) => x.name === VAULT).sort(newestFirst)[0]
+async function syncVault(files: DFile[], signal?: AbortSignal, isStale: () => boolean = () => false): Promise<void> {
+  const vaultFiles = files.filter((x) => x.name === VAULT).sort(newestFirst)
+  const f = vaultFiles[0]
   const existed = local.vaultExists
   local.vaultExists = !!f
   if (!local.options.passwords || !secret?.vaultKey) {
     if (existed !== local.vaultExists) emit()
     return
   }
-  const key = Buffer.from(secret.vaultKey, 'base64')
-  const mod = f ? f.id + ':' + f.modifiedTime : ''
-  if (f && mod === local.vaultRemote && vaultSigOf(hooks.passwordsExport()) === local.vaultSig) return
-
-  let doc = f ? await download<VaultDoc>(f) : null
-  if (doc && doc.kdf?.salt !== secret.vaultSalt) {
-    // На другом устройстве ключ задали заново — старый больше не подходит.
+  // Если сейф ранее уже синхронизировался (local.vaultRemote непустой), а теперь vault.json пропал с Диска —
+  // его намеренно удалили/сбросили на другом устройстве. Не воскрешаем его молча: сбрасываем ключ и ждём решения пользователя.
+  if (!f && local.vaultRemote) {
     delete secret.vaultKey
     delete secret.vaultSalt
     saveSecret()
-    vaultError = 'Ключ паролей сменили на другом устройстве — введите новый'
+    local.vaultRemote = ''
+    local.vaultSig = ''
+    vaultError = 'Сейф паролей удалили на другом устройстве — задайте новый ключ, чтобы включить снова'
     return
   }
-  // Пароли с Диска удалили (например, «Удалить данные с Диска» на другом устройстве) — выкладываем свои заново.
+
+  const key = Buffer.from(secret.vaultKey, 'base64')
+  const mod = vaultFiles.map((x) => x.id + ':' + x.modifiedTime).join(',')
+  if (f && vaultFiles.length === 1 && mod === local.vaultRemote && vaultSigOf(hooks.passwordsExport()) === local.vaultSig) return
+
+  // Сливаем возможные дубликаты vault.json с той же солью (как в syncPrefs / syncHistory).
+  let doc: VaultDoc | null = null
+  const extraDuplicates: DFile[] = []
+  for (let idx = 0; idx < vaultFiles.length; idx++) {
+    const vf = vaultFiles[idx]
+    const d = await download<VaultDoc>(vf, signal)
+    if (isStale()) return
+    if (!d) continue
+    if (idx === 0 && d.kdf?.salt !== secret.vaultSalt) {
+      // На другом устройстве ключ задали заново — старый больше не подходит.
+      delete secret.vaultKey
+      delete secret.vaultSalt
+      saveSecret()
+      vaultError = 'Ключ паролей сменили на другом устройстве — введите новый'
+      return
+    }
+    if (d.kdf?.salt !== secret.vaultSalt) continue
+    if (!doc) {
+      doc = { ...d, items: { ...(d.items ?? {}) } }
+    } else {
+      for (const [id, it] of Object.entries(d.items ?? {})) {
+        if (!doc.items[id] || it.t > doc.items[id].t) doc.items[id] = it
+      }
+      extraDuplicates.push(vf)
+    }
+  }
+  if (isStale()) return
+
   doc ??= {
     v: 1,
     kdf: { name: 'PBKDF2-SHA256', iterations: KDF_ITERATIONS, salt: secret.vaultSalt ?? '' },
@@ -1092,9 +1238,10 @@ async function syncVault(files: DFile[]): Promise<void> {
       // запись повреждена или зашифрована чужим ключом — пропускаем
     }
   }
+  if (isStale()) return
   if (incoming.length) hooks.passwordsApply(incoming)
 
-  let changed = !f
+  let changed = !f || extraDuplicates.length > 0
   const after = hooks.passwordsExport()
   for (const i of after) {
     const r = doc.items[i.id]
@@ -1105,9 +1252,11 @@ async function syncVault(files: DFile[]): Promise<void> {
   }
   let next = mod
   if (changed) {
-    const up = await upload(VAULT, doc, f?.id)
+    const up = await upload(VAULT, doc, f?.id, signal)
+    for (const dup of extraDuplicates) await remove(dup.id, signal)
     next = up.id + ':' + up.modifiedTime
   }
+  if (isStale()) return
   local.vaultRemote = next
   local.vaultSig = vaultSigOf(after)
   vaultError = ''
@@ -1216,6 +1365,14 @@ export async function forgetDevice(id: string): Promise<void> {
 
 /** Удалить с Диска всё, что туда положил Masaki, и выйти из синхронизации на этом компьютере. */
 export async function wipe(): Promise<{ ok: boolean; error?: string }> {
+  // Останавливаем текущий цикл синхронизации ДО удаления файлов, чтобы он не залил их обратно поверх wipe.
+  sessionGen++
+  again = false
+  syncAbort?.abort()
+  clearTimeout(timer)
+  timer = undefined
+  due = 0
+  if (running) await running.catch(() => undefined)
   try {
     for (const f of await listFiles()) await remove(f.id)
     await signOut()

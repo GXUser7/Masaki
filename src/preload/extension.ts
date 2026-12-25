@@ -111,10 +111,9 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
       'ext:wr-event',
       (_e, listenerId: string, _event: string, details: unknown, reqId?: string) => {
         const entry = webRequestListeners.get(listenerId)
-        if (!entry) {
-          if (reqId) sendIpc('ext:wr-answer', reqId, null)
-          return
-        }
+        // Не шлём ext:wr-answer(reqId, null) из контекста, где listenerId не зарегистрирован (например, открытый popup),
+        // иначе он перебьёт настоящий блокирующий ответ Service Worker!
+        if (!entry) return
         try {
           const result = entry.fn(details)
           if (reqId) {
@@ -271,7 +270,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
           )
           return
         }
-        return p
+        return p.then((res) => (res === undefined && opts.defaultResponse !== undefined ? opts.defaultResponse : res))
       }
 
     // Работает и на страницах (document.createElement('canvas')), и в MV3 Service Worker (OffscreenCanvas)
@@ -523,6 +522,133 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         }
         return Promise.resolve()
       }
+    }
+
+    // Разрешения из manifest.json для чистого ограничения выставляемых chrome.* API
+    const manifestPerms = new Set<string>(
+      Array.isArray(manifest.permissions) ? (manifest.permissions as unknown[]).filter((p): p is string => typeof p === 'string') : []
+    )
+    const hasPerm = (...names: string[]): boolean => names.some((n) => manifestPerms.has(n))
+
+    // Отдельное пространство имён для chrome.storage.sync (префикс 'sync:' в хранилище local),
+    // чтобы ключи storage.sync и storage.local никогда не пересекались.
+    const createPrefixedSyncStorage = (local: Record<string, unknown> | undefined): Record<string, unknown> | undefined => {
+      if (!local || typeof local.get !== 'function' || typeof local.set !== 'function') return local
+      const PREFIX = '__masaki_sync__:'
+      const origGet = local.get as (keys?: unknown, cb?: (r: Record<string, unknown>) => void) => Promise<Record<string, unknown>> | void
+      const origSet = local.set as (items: Record<string, unknown>, cb?: () => void) => Promise<void> | void
+      const origRemove = local.remove as (keys: unknown, cb?: () => void) => Promise<void> | void
+      const origClear = local.clear as (cb?: () => void) => Promise<void> | void
+
+      const callLocalGet = (keys: unknown): Promise<Record<string, unknown>> =>
+        new Promise((resolve, reject) => {
+          try {
+            const ret = origGet.call(local, keys, (r: Record<string, unknown>) => resolve(r ?? {}))
+            if (ret && typeof (ret as Promise<unknown>).then === 'function') {
+              void (ret as Promise<Record<string, unknown>>).then((r) => resolve(r ?? {}), reject)
+            }
+          } catch (e) {
+            reject(e)
+          }
+        })
+      const callLocalSet = (items: Record<string, unknown>): Promise<void> =>
+        new Promise((resolve, reject) => {
+          try {
+            const ret = origSet.call(local, items, () => resolve())
+            if (ret && typeof (ret as Promise<unknown>).then === 'function') {
+              void (ret as Promise<void>).then(() => resolve(), reject)
+            }
+          } catch (e) {
+            reject(e)
+          }
+        })
+      const callLocalRemove = (keys: string[]): Promise<void> =>
+        new Promise((resolve, reject) => {
+          try {
+            const ret = origRemove.call(local, keys, () => resolve())
+            if (ret && typeof (ret as Promise<unknown>).then === 'function') {
+              void (ret as Promise<void>).then(() => resolve(), reject)
+            }
+          } catch (e) {
+            reject(e)
+          }
+        })
+
+      const wrapCb = <T>(p: Promise<T>, cb?: (v: T) => void): Promise<T> | void => {
+        if (typeof cb === 'function') {
+          p.then((v) => cb(v), () => cb(undefined as T))
+          return
+        }
+        return p
+      }
+
+      return {
+        QUOTA_BYTES: 102400,
+        QUOTA_BYTES_PER_ITEM: 8192,
+        MAX_ITEMS: 512,
+        onChanged: new LocalEvent(),
+        get(keys?: unknown, cb?: (items: Record<string, unknown>) => void): Promise<Record<string, unknown>> | void {
+          const callback = typeof keys === 'function' ? (keys as (items: Record<string, unknown>) => void) : cb
+          const query = typeof keys === 'function' ? null : keys
+          const p = (async (): Promise<Record<string, unknown>> => {
+            if (query === null || query === undefined) {
+              const all = await callLocalGet(null)
+              const out: Record<string, unknown> = {}
+              for (const [k, v] of Object.entries(all)) {
+                if (k.startsWith(PREFIX)) out[k.slice(PREFIX.length)] = v
+              }
+              return out
+            }
+            if (typeof query === 'string') {
+              const res = await callLocalGet(PREFIX + query)
+              return PREFIX + query in res ? { [query]: res[PREFIX + query] } : {}
+            }
+            if (Array.isArray(query)) {
+              const list = query.filter((x): x is string => typeof x === 'string')
+              const res = await callLocalGet(list.map((k) => PREFIX + k))
+              const out: Record<string, unknown> = {}
+              for (const k of list) if (PREFIX + k in res) out[k] = res[PREFIX + k]
+              return out
+            }
+            if (typeof query === 'object') {
+              const defaults = query as Record<string, unknown>
+              const keysList = Object.keys(defaults)
+              const res = await callLocalGet(keysList.map((k) => PREFIX + k))
+              const out: Record<string, unknown> = {}
+              for (const k of keysList) out[k] = PREFIX + k in res ? res[PREFIX + k] : defaults[k]
+              return out
+            }
+            return {}
+          })()
+          return wrapCb(p, callback)
+        },
+        set(items: Record<string, unknown>, cb?: () => void): Promise<void> | void {
+          const prefixed: Record<string, unknown> = {}
+          if (items && typeof items === 'object') {
+            for (const [k, v] of Object.entries(items)) prefixed[PREFIX + k] = v
+          }
+          return wrapCb(callLocalSet(prefixed), cb)
+        },
+        remove(keys: string | string[], cb?: () => void): Promise<void> | void {
+          const list = Array.isArray(keys) ? keys : [keys]
+          return wrapCb(
+            callLocalRemove(list.filter((k): k is string => typeof k === 'string').map((k) => PREFIX + k)),
+            cb
+          )
+        },
+        clear(cb?: () => void): Promise<void> | void {
+          const p = callLocalGet(null).then((all) => {
+            const syncKeys = Object.keys(all).filter((k) => k.startsWith(PREFIX))
+            return syncKeys.length ? callLocalRemove(syncKeys) : undefined
+          })
+          return wrapCb(p, cb)
+        },
+        getBytesInUse(_keys?: unknown, cb?: (n: number) => void): Promise<number> | void {
+          const callback = typeof _keys === 'function' ? (_keys as (n: number) => void) : cb
+          return wrapCb(Promise.resolve(0), callback)
+        }
+      }
+      void origClear
     }
 
     // Расширяем contextMenus поддержкой update, checkbox/radio и menus (Firefox-алиас)
@@ -782,14 +908,19 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         factory: browserActionFactory
       },
       commands: {
+        shouldInject: () => hasPerm('commands') || !!manifest.commands,
         factory: (base) => ({
           ...base,
           getAll: invokeCrx('commands.getAll'),
           onCommand: new ExtensionEvent('commands.onCommand')
         })
       },
-      contextMenus: { factory: () => contextMenusApi },
+      contextMenus: {
+        shouldInject: () => hasPerm('contextMenus', 'menus'),
+        factory: () => contextMenusApi
+      },
       cookies: {
+        shouldInject: () => hasPerm('cookies'),
         factory: (base) => ({
           ...base,
           get: invokeCrx('cookies.get'),
@@ -802,10 +933,8 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
       },
       declarativeNetRequest: {
         shouldInject: () =>
-          !!dnrBase &&
-          (Object.keys(dnrBase).length > 0 ||
-            typeof dnrBase.getDynamicRules === 'function' ||
-            !!manifest.declarative_net_request),
+          hasPerm('declarativeNetRequest', 'declarativeNetRequestWithHostAccess', 'declarativeNetRequestFeedback') ||
+          !!manifest.declarative_net_request,
         factory: (base) => ({
           ...base,
           updateDynamicRules: wrapDnrUpdater('updateDynamicRules', 'dynamic') ?? base.updateDynamicRules,
@@ -836,6 +965,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       downloads: {
+        shouldInject: () => hasPerm('downloads'),
         factory: (base) => ({
           ...base,
           download: invokeApi('downloads.download'),
@@ -864,13 +994,14 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
             typeof runtimeBase.getURL === 'function'
               ? (runtimeBase.getURL as (x: string) => string)(p)
               : `chrome-extension://${extensionId}/${String(p || '').replace(/^\//, '')}`,
-          isAllowedFileSchemeAccess: invokeApi('extension.isAllowedFileSchemeAccess', { defaultResponse: true }),
+          isAllowedFileSchemeAccess: invokeApi('extension.isAllowedFileSchemeAccess', { defaultResponse: false }),
           isAllowedIncognitoAccess: invokeApi('extension.isAllowedIncognitoAccess', { defaultResponse: false }),
           getViews: () => [],
           getBackgroundPage: () => null
         })
       },
       fontSettings: {
+        shouldInject: () => hasPerm('fontSettings'),
         factory: () => ({
           getFontList: invokeApi('fontSettings.getFontList', { defaultResponse: [] }),
           getFont: invokeApi('fontSettings.getFont', { defaultResponse: { fontId: '', levelOfControl: 'controllable_by_this_extension' } }),
@@ -889,6 +1020,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       history: {
+        shouldInject: () => hasPerm('history'),
         factory: () => ({
           search: invokeApi('history.search', { defaultResponse: [] }),
           getVisits: invokeApi('history.getVisits', { defaultResponse: [] }),
@@ -901,6 +1033,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       bookmarks: {
+        shouldInject: () => hasPerm('bookmarks'),
         factory: () => ({
           get: invokeApi('bookmarks.get', { defaultResponse: [] }),
           getTree: invokeApi('bookmarks.getTree', { defaultResponse: [] }),
@@ -917,6 +1050,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       browsingData: {
+        shouldInject: () => hasPerm('browsingData'),
         factory: () => ({
           settings: invokeApi('browsingData.settings', { defaultResponse: { options: {}, dataToRemove: {}, dataRemovalPermitted: {} } }),
           remove: invokeApi('browsingData.remove'),
@@ -927,6 +1061,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       identity: {
+        shouldInject: () => hasPerm('identity'),
         factory: () => ({
           getRedirectURL: (path = '') => `https://${extensionId}.chromiumapp.org/${String(path).replace(/^\//, '')}`,
           launchWebAuthFlow: invokeApi('identity.launchWebAuthFlow'),
@@ -956,6 +1091,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
               }
       },
       notifications: {
+        shouldInject: () => hasPerm('notifications'),
         factory: (base) => ({
           ...base,
           clear: invokeCrx('notifications.clear'),
@@ -993,6 +1129,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       privacy: {
+        shouldInject: () => hasPerm('privacy'),
         factory: () => ({
           network: {
             networkPredictionEnabled: createChromeSetting('networkPredictionEnabled'),
@@ -1067,11 +1204,13 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       search: {
+        shouldInject: () => hasPerm('search'),
         factory: () => ({
           query: invokeApi('search.query')
         })
       },
       sessions: {
+        shouldInject: () => hasPerm('sessions'),
         factory: () => ({
           MAX_SESSION_RESULTS: 25,
           getRecentlyClosed: invokeApi('sessions.getRecentlyClosed', { defaultResponse: [] }),
@@ -1081,6 +1220,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       sidePanel: {
+        shouldInject: () => hasPerm('sidePanel') || !!manifest.side_panel,
         factory: () => ({
           setOptions: invokeApi('sidePanel.setOptions'),
           getOptions: invokeApi('sidePanel.getOptions', { defaultResponse: { enabled: false } }),
@@ -1090,19 +1230,22 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       storage: {
+        shouldInject: () => hasPerm('storage'),
         factory: (base) => {
-          const local = base?.local
+          const local = base?.local as Record<string, unknown> | undefined
           const session = base?.session ?? local
+          const sync = createPrefixedSyncStorage(local)
           return {
             ...base,
             local,
             session,
-            sync: local,
+            sync,
             managed: managedStorage
           }
         }
       },
       tabGroups: {
+        shouldInject: () => hasPerm('tabGroups'),
         factory: () => ({
           TAB_GROUP_ID_NONE: -1,
           get: invokeApi('tabGroups.get'),
@@ -1116,11 +1259,13 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
       },
       tabs: { factory: () => tabsApi },
       topSites: {
+        shouldInject: () => hasPerm('topSites'),
         factory: () => ({
           get: invokeApi('topSites.get', { defaultResponse: [] })
         })
       },
       tts: {
+        shouldInject: () => hasPerm('tts'),
         factory: () => ({
           speak: () => Promise.resolve(),
           stop: () => {},
@@ -1143,6 +1288,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       userScripts: {
+        shouldInject: () => hasPerm('userScripts'),
         factory: () => ({
           ExecutionWorld: { MAIN: 'MAIN', USER_SCRIPT: 'USER_SCRIPT' },
           register: invokeApi('userScripts.register'),
@@ -1156,6 +1302,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       webNavigation: {
+        shouldInject: () => hasPerm('webNavigation'),
         factory: (base) => ({
           ...base,
           getFrame: invokeCrx('webNavigation.getFrame'),
@@ -1172,6 +1319,7 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         })
       },
       webRequest: {
+        shouldInject: () => hasPerm('webRequest', 'webRequestBlocking'),
         factory: (base) => ({
           ...base,
           handlerBehaviorChanged: (cb?: () => void) => {
@@ -1243,17 +1391,19 @@ if (process.type === 'service-worker' || location.href.startsWith('chrome-extens
         }
       }
       try {
-        Object.defineProperty(br, 'menus', {
-          value: chrome.contextMenus,
-          enumerable: true,
-          configurable: true,
-          writable: true
-        })
+        if (chrome.contextMenus) {
+          Object.defineProperty(br, 'menus', {
+            value: chrome.contextMenus,
+            enumerable: true,
+            configurable: true,
+            writable: true
+          })
+        }
       } catch {
         // игнорируем
       }
     } else {
-      g.browser = { ...chrome, menus: chrome.contextMenus }
+      g.browser = chrome.contextMenus ? { ...chrome, menus: chrome.contextMenus } : { ...chrome }
     }
 
     // Важно: НЕ вызываем Object.freeze(chrome) — расширения вроде SponsorBlock дописывают туда полифиллы.

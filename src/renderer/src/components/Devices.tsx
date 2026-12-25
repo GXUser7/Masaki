@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { DeviceAsk } from '../../../shared/types'
-import { useStore } from '../store'
+import { isGlanceWebContents, tabIdOfWebContents, useStore } from '../store'
 import { Icon } from './Icon'
 import { Grain } from './parts'
 
@@ -14,10 +14,30 @@ const deviceIcon: Record<DeviceAsk['kind'], 'usb' | 'keyboard' | 'settings' | 'b
   bluetooth: 'bluetooth'
 }
 
+/** Показываем запрос для активной вкладки, Glance или отдельного popup/top-level окна (где tabId === null). */
+function matchesVisibleContext(wcId: number | undefined, activeId: string): boolean {
+  if (wcId === undefined) return true
+  if (isGlanceWebContents(wcId)) return true
+  const tabId = tabIdOfWebContents(wcId)
+  return tabId === activeId || tabId === null
+}
+
 /** Демонстрация экрана: снимки экранов и окон, как у Chrome. */
 export function DisplaySheet(): React.JSX.Element | null {
   const asks = useStore((s) => s.displayAsks)
-  const a = asks[0]
+  const activeId = useStore((s) => s.activeId)
+  const a = asks.find((x) => matchesVisibleContext(x.wcId, activeId))
+  useEffect(() => {
+    if (!a) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      window.masaki.devices.answerDisplay(a.id, null)
+      useStore.setState((st) => ({ displayAsks: st.displayAsks.filter((x) => x.id !== a.id) }))
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [a])
   if (!a) return null
   const answer = (sourceId: string | null): void => {
     window.masaki.devices.answerDisplay(a.id, sourceId)
@@ -64,7 +84,19 @@ export function DisplaySheet(): React.JSX.Element | null {
 /** Список устройств сайта: USB, HID, последовательные порты, Bluetooth. */
 export function DeviceSheet(): React.JSX.Element | null {
   const asks = useStore((s) => s.deviceAsks)
-  const a = asks[0]
+  const activeId = useStore((s) => s.activeId)
+  const a = asks.find((x) => matchesVisibleContext(x.wcId, activeId))
+  useEffect(() => {
+    if (!a) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      window.masaki.devices.answerDevice(a.id)
+      useStore.setState((st) => ({ deviceAsks: st.deviceAsks.filter((x) => x.id !== a.id) }))
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [a])
   if (!a) return null
   const answer = (deviceId?: string): void => {
     window.masaki.devices.answerDevice(a.id, deviceId)
@@ -109,7 +141,8 @@ export function DeviceSheet(): React.JSX.Element | null {
 /** HTTP/прокси-аутентификация: сайт или прокси просит логин и пароль. */
 export function AuthSheet(): React.JSX.Element | null {
   const asks = useStore((s) => s.authAsks)
-  const a = asks[0]
+  const activeId = useStore((s) => s.activeId)
+  const a = asks.find((x) => matchesVisibleContext(x.wcId, activeId))
   const [user, setUser] = useState('')
   const [pass, setPass] = useState('')
   const userRef = useRef<HTMLInputElement>(null)

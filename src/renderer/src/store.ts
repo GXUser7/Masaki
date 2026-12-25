@@ -122,6 +122,7 @@ export interface FindState {
 
 const webviews = new Map<string, Electron.WebviewTag>()
 const ready = new Set<string>()
+let glanceWebviewEl: Electron.WebviewTag | null = null
 
 export function registerWebview(id: string, el: Electron.WebviewTag): void {
   webviews.set(id, el)
@@ -129,6 +130,20 @@ export function registerWebview(id: string, el: Electron.WebviewTag): void {
 export function unregisterWebview(id: string): void {
   webviews.delete(id)
   ready.delete(id)
+}
+export function registerGlanceWebview(el: Electron.WebviewTag | null): void {
+  glanceWebviewEl = el
+}
+export function glanceWebviewElement(): Electron.WebviewTag | null {
+  return glanceWebviewEl
+}
+export function isGlanceWebContents(wcId: number | undefined): boolean {
+  if (wcId == null || !glanceWebviewEl) return false
+  try {
+    return glanceWebviewEl.getWebContentsId() === wcId
+  } catch {
+    return false
+  }
 }
 export function markReady(id: string): void {
   ready.add(id)
@@ -143,6 +158,15 @@ export function tabIdOfWebContents(wcId: number): string | null {
     }
   }
   return null
+}
+export function webContentsIdOfTab(id: string): number | null {
+  const el = webviews.get(id)
+  if (!el) return null
+  try {
+    return el.getWebContentsId()
+  } catch {
+    return null
+  }
 }
 
 const THUMB_CAP = 12
@@ -193,13 +217,21 @@ function blankTab(kind: TabKind = 'newtab', url = NEWTAB_URL): Tab {
     url,
     initialUrl: url,
     title: kind === 'newtab' ? 'Новая вкладка' : kind === 'web' ? hostOf(url) : internalPages[kind].title,
+    favicon: undefined,
     sleeping: kind === 'web',
+    resumeKey: undefined,
+    referrer: undefined,
     loading: false,
     canBack: false,
     canFwd: false,
     audible: false,
     muted: false,
     zoom: 0,
+    certBypassed: undefined,
+    error: undefined,
+    glassBg: undefined,
+    media: undefined,
+    pausedByUs: undefined,
     lastActive: Date.now()
   }
 }
@@ -369,16 +401,54 @@ interface Store {
   closeBelow(id: string): void
 }
 
-/** Массовое закрытие тоже убирает пустые группы, снимки и пару, потерявшую одну из вкладок. */
-function retainedTabState(s: Store, tabs: Tab[]): Pick<Store, 'tabs' | 'groups' | 'thumbs' | 'split' | 'preview'> {
+/** Массовое закрытие тоже убирает пустые группы, снимки, пару и модалку печати закрытой вкладки. */
+function retainedTabState(
+  s: Store,
+  tabs: Tab[],
+  nextActiveId: string
+): Pick<Store, 'tabs' | 'groups' | 'thumbs' | 'split' | 'preview' | 'printTarget' | 'find' | 'autofill'> {
   const ids = new Set(tabs.map((t) => t.id))
+  const removedIds = new Set(s.tabs.filter((t) => !ids.has(t.id)).map((t) => t.id))
+  let printTarget = s.printTarget
+  if (printTarget) {
+    const printTabId = tabIdOfWebContents(printTarget.wcId)
+    if (printTabId !== null && removedIds.has(printTabId)) printTarget = null
+    else {
+      for (const id of removedIds) {
+        if (webContentsIdOfTab(id) === printTarget.wcId) {
+          printTarget = null
+          break
+        }
+      }
+    }
+  }
+  const activeChanged = nextActiveId !== s.activeId
+  const find = activeChanged && s.find.open ? { ...s.find, open: false, matches: 0, active: 0 } : s.find
+  const autofill = s.autofill && (activeChanged || removedIds.has(s.autofill.tabId)) ? null : s.autofill
   return {
     tabs,
     groups: s.groups.filter((g) => tabs.some((t) => t.group === g.id)),
     thumbs: Object.fromEntries(Object.entries(s.thumbs).filter(([id]) => ids.has(id))),
     split: s.split && ids.has(s.split.a) && ids.has(s.split.b) ? s.split : null,
-    preview: null
+    preview: null,
+    printTarget,
+    find,
+    autofill
   }
+}
+
+function uncollapseActiveGroup(groups: TabGroup[], tabs: Tab[], activeId: string): TabGroup[] {
+  const active = tabs.find((t) => t.id === activeId)
+  if (!active?.group) return groups
+  let changed = false
+  const next = groups.map((g) => {
+    if (g.id === active.group && g.collapsed) {
+      changed = true
+      return { ...g, collapsed: false }
+    }
+    return g
+  })
+  return changed ? next : groups
 }
 
 let dlLoading: Promise<void> | null = null
@@ -435,26 +505,29 @@ export const useStore = create<Store>((set, get) => ({
 
   boot(settings, session, history) {
     const saved = session?.tabs?.length ? session.tabs : null
-    const groups = (session?.groups ?? []).filter((g) => saved?.some((t) => t.group === g.id))
+    const rawGroups = (session?.groups ?? []).filter((g) => saved?.some((t) => t.group === g.id))
     const now = Date.now()
-    const tabs = saved
+    const rawTabs = saved
       ? saved.map((t) => ({
           ...tabFor(t.url),
           title: t.title || hostOf(t.url),
           favicon: t.favicon,
-          group: groups.some((g) => g.id === t.group) ? t.group : undefined,
+          group: rawGroups.some((g) => g.id === t.group) ? t.group : undefined,
           lastActive: now
         }))
       : [blankTab()]
-    const idx = Math.min(Math.max(session?.active ?? 0, 0), tabs.length - 1)
-    set({ booted: true, settings, tabs, groups, archive: session?.archive ?? [], activeId: tabs[idx].id, ai: settings.aiDefault, history })
+    const idx = Math.min(Math.max(session?.active ?? 0, 0), rawTabs.length - 1)
+    const activeId = rawTabs[idx].id
+    const tabs = contiguous(rawTabs)
+    const groups = uncollapseActiveGroup(rawGroups, tabs, activeId)
+    set({ booted: true, settings, tabs, groups, archive: session?.archive ?? [], activeId, ai: settings.aiDefault, history })
   },
 
   setPowerMode(mode) {
     if (get().powerMode === mode) return
     if (mode === 'tray') {
       // Освобождаем кэш миниатюр, всплывающие окна и декодированный Blink-кэш интерфейса сразу при уходе в трей.
-      set({ powerMode: mode, thumbs: {}, preview: null, popover: null, menu: null, snap: null })
+      set({ powerMode: mode, thumbs: {}, preview: null, popover: null, menu: null, snap: null, autofill: null })
       window.masaki.memory.clearUiCache()
     } else {
       set({ powerMode: mode })
@@ -501,10 +574,14 @@ export const useStore = create<Store>((set, get) => ({
       }
       const tabs = s.tabs.slice()
       tabs.splice(pos, 0, tab)
+      const nextActiveId = opts.background ? s.activeId : tab.id
+      const activeChanged = nextActiveId !== s.activeId
       return {
         tabs: contiguous(tabs),
-        activeId: opts.background ? s.activeId : tab.id,
+        activeId: nextActiveId,
         capsuleSmall: opts.background ? s.capsuleSmall : false,
+        ...(activeChanged ? { autofill: null } : {}),
+        ...(activeChanged && s.find.open ? { find: { ...s.find, open: false, matches: 0, active: 0 } } : {}),
         ...(!opts.background && tab.kind === 'downloads' ? { downloadDone: false } : {})
       }
     })
@@ -525,7 +602,8 @@ export const useStore = create<Store>((set, get) => ({
     // Если вкладку открыли из другой (например, окно скачивания или ссылка) и сразу закрыли — возвращаемся к родителю.
     const opener = tab.openerId && tabs.some((t) => t.id === tab.openerId) ? tab.openerId : null
     const activeId = s.activeId === target ? (partner ?? opener ?? tabs[Math.min(i, tabs.length - 1)].id) : s.activeId
-    set({ ...retainedTabState(s, tabs), activeId, closed })
+    const retained = retainedTabState(s, tabs, activeId)
+    set({ ...retained, groups: uncollapseActiveGroup(retained.groups, tabs, activeId), activeId, closed, autofill: null })
   },
 
   reopenTab() {
@@ -535,7 +613,13 @@ export const useStore = create<Store>((set, get) => ({
     const tab = { ...tabFor(last.url), title: last.title }
     const tabs = s.tabs.slice()
     tabs.splice(Math.min(last.index, tabs.length), 0, tab)
-    set({ tabs: contiguous(tabs), activeId: tab.id, closed: s.closed.slice(0, -1) })
+    set({
+      tabs: contiguous(tabs),
+      activeId: tab.id,
+      closed: s.closed.slice(0, -1),
+      autofill: null,
+      ...(s.find.open ? { find: { ...s.find, open: false, matches: 0, active: 0 } } : {})
+    })
   },
 
   activate(id) {
@@ -584,30 +668,36 @@ export const useStore = create<Store>((set, get) => ({
     const s = get()
     const ai = opts.ai ?? s.ai
     const url = opts.raw ? text : resolveInput(text, ai)
-    set({ palette: { ...s.palette, open: false }, ai: s.settings.aiDefault })
+    set({ palette: { ...s.palette, open: false }, ai: s.settings.aiDefault, autofill: null })
     if (opts.target === 'new') {
       get().newTab(url)
       return
     }
     const tab = get().active()
+    const closeSplitIfNeeded = (): void => {
+      const cur = get()
+      if (cur.split && (cur.split.a === tab.id || cur.split.b === tab.id)) set({ split: null })
+    }
     const internal = internalKind(url)
     if (internal) {
       if (internal === 'downloads') set({ downloadDone: false })
-      get().updateTab(tab.id, { ...blankTab(internal, internalPages[internal].url), id: tab.id })
+      closeSplitIfNeeded()
+      get().updateTab(tab.id, { ...blankTab(internal, internalPages[internal].url), id: tab.id, group: tab.group })
       return
     }
     if (url === NEWTAB_URL) {
-      get().updateTab(tab.id, { ...blankTab(), id: tab.id })
+      closeSplitIfNeeded()
+      get().updateTab(tab.id, { ...blankTab(), id: tab.id, group: tab.group })
       return
     }
     if (tab.kind === 'web') {
       const el = wv(tab.id)
-      get().updateTab(tab.id, { url, error: undefined, loading: true })
+      get().updateTab(tab.id, { url, error: undefined, loading: true, resumeKey: undefined })
       if (el) void el.loadURL(url).catch(() => undefined)
       else get().updateTab(tab.id, { initialUrl: url })
       return
     }
-    get().updateTab(tab.id, { ...blankTab('web', url), id: tab.id })
+    get().updateTab(tab.id, { ...blankTab('web', url), id: tab.id, group: tab.group })
   },
 
   openPalette(withUrl, target = 'current', typed, ai, image) {
@@ -617,6 +707,7 @@ export const useStore = create<Store>((set, get) => ({
     set({
       palette: { open: true, anchor, text: typed ?? url, image, select: !typed && !!url, target, mode: 'all' },
       popover: null,
+      autofill: null,
       ai: ai ?? get().settings.aiDefault
     })
   },
@@ -629,6 +720,7 @@ export const useStore = create<Store>((set, get) => ({
   toggleSidebar() {
     // Запоминаем, где была страница, — App доиграет переход сдвигом (FLIP), без пересчёта вёрстки.
     stageBefore = document.querySelector('.stage')?.getBoundingClientRect() ?? null
+    set({ autofill: null })
     if (get().cleanView) {
       set({ cleanView: false })
       return
@@ -644,12 +736,13 @@ export const useStore = create<Store>((set, get) => ({
       menu: null,
       preview: null,
       snap: null,
-      siteInfo: null
+      siteInfo: null,
+      autofill: null
     }))
   },
 
   openPrint(target) {
-    set({ printTarget: target, popover: null, menu: null, siteInfo: null })
+    set({ printTarget: target, popover: null, menu: null, siteInfo: null, autofill: null })
   },
 
   closePrint() {
@@ -698,7 +791,7 @@ export const useStore = create<Store>((set, get) => ({
 
   openTabSearch() {
     const anchor: PaletteAnchor = get().active().kind === 'newtab' ? 'ntp' : get().settings.sidebarCollapsed ? 'dock' : 'side'
-    set({ palette: { open: true, anchor, text: '', select: false, target: 'current', mode: 'tabs' }, popover: null, ai: false })
+    set({ palette: { open: true, anchor, text: '', select: false, target: 'current', mode: 'tabs' }, popover: null, autofill: null, ai: false })
   },
 
   addToGroup(tabId, groupId) {
@@ -718,12 +811,14 @@ export const useStore = create<Store>((set, get) => ({
     const lastIdx = rest.map((t) => t.group).lastIndexOf(gid)
     const at = lastIdx >= 0 ? lastIdx + 1 : s.tabs.findIndex((t) => t.id === tabId)
     rest.splice(Math.min(at, rest.length), 0, { ...tab, group: gid })
-    set({ tabs: rest, groups: groups.filter((g) => rest.some((t) => t.group === g.id)) })
+    const nextTabs = contiguous(rest)
+    const aliveGroups = groups.filter((g) => nextTabs.some((t) => t.group === g.id))
+    set({ tabs: nextTabs, groups: uncollapseActiveGroup(aliveGroups, nextTabs, s.activeId) })
   },
 
   removeFromGroup(tabId) {
     const s = get()
-    const tabs = s.tabs.map((t) => (t.id === tabId ? { ...t, group: undefined } : t))
+    const tabs = contiguous(s.tabs.map((t) => (t.id === tabId ? { ...t, group: undefined } : t)))
     set({ tabs, groups: s.groups.filter((g) => tabs.some((t) => t.group === g.id)) })
   },
 
@@ -748,7 +843,7 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   closeSplit() {
-    set({ split: null })
+    set({ split: null, autofill: null })
   },
 
   archiveStale() {
@@ -756,24 +851,38 @@ export const useStore = create<Store>((set, get) => ({
     const hours = s.settings.archiveAfter
     if (!hours) return
     const limit = Date.now() - hours * 3600_000
-    // Не трогаем активную, играющую, сгруппированную и стоящую «рядом» вкладку.
-    const stale = s.tabs.filter(
-      (t) =>
-        t.kind === 'web' &&
-        t.id !== s.activeId &&
-        !t.audible &&
-        !t.group &&
-        !(s.split && (s.split.a === t.id || s.split.b === t.id)) &&
-        (t.lastActive ?? Date.now()) < limit
-    )
+    const protectedWcIds = new Set<number>()
+    for (const p of s.permissions) if (p.wcId != null) protectedWcIds.add(p.wcId)
+    for (const p of s.pkPrompts) protectedWcIds.add(p.wcId)
+    for (const d of s.jsDialogs) protectedWcIds.add(d.wcId)
+    // Не трогаем активную, играющую/на паузе, с диалогами/разрешениями, сгруппированную и стоящую «рядом» вкладку.
+    const stale = s.tabs.filter((t) => {
+      if (
+        t.kind !== 'web' ||
+        t.id === s.activeId ||
+        t.audible ||
+        t.media?.playing ||
+        t.pausedByUs ||
+        t.group ||
+        (s.split && (s.split.a === t.id || s.split.b === t.id)) ||
+        (t.lastActive ?? Date.now()) >= limit
+      ) {
+        return false
+      }
+      const wcId = webContentsIdOfTab(t.id)
+      if (wcId != null && protectedWcIds.has(wcId)) return false
+      return true
+    })
     if (!stale.length) return
     const now = Date.now()
+    const staleSet = new Set(stale)
     const archive = [...stale.map((t) => ({ url: t.url, title: t.title, favicon: t.favicon, time: now })), ...s.archive].slice(0, 300)
-    set({ tabs: s.tabs.filter((t) => !stale.includes(t)), archive })
+    const remaining = s.tabs.filter((t) => !staleSet.has(t))
+    set({ ...retainedTabState(s, remaining, s.activeId), archive })
   },
 
   showQr(url) {
-    set({ qrUrl: url, popover: 'qr', menu: null })
+    set({ qrUrl: url, popover: 'qr', menu: null, autofill: null })
   },
 
   setFind(patch) {
@@ -781,25 +890,49 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   addHistory(url, title) {
-    if (!/^https?:/i.test(url)) return
-    const entry = { url, title, time: Date.now() }
+    if (window.masaki.incognito || !/^https?:/i.test(url)) return
+    const cleanTitle = title ?? ''
+    const h0 = get().history
+    const last0 = h0[h0.length - 1]
+    if (last0 && last0.url === url) {
+      const nextTitle = cleanTitle || last0.title
+      if (nextTitle === last0.title) return
+      const updated = { url, title: nextTitle, time: last0.time }
+      window.masaki.history.add(updated)
+      set((s) => {
+        const h = s.history
+        const last = h[h.length - 1]
+        if (last && last.url === url) {
+          const t = cleanTitle || last.title
+          if (t === last.title) return {}
+          const copy = h.slice()
+          copy[copy.length - 1] = { ...last, title: t }
+          return { history: copy }
+        }
+        return {}
+      })
+      return
+    }
+    const entry = { url, title: cleanTitle, time: Date.now() }
     window.masaki.history.add(entry)
     set((s) => {
       const h = s.history
       const last = h[h.length - 1]
-      if (last && last.url === url) return { history: [...h.slice(0, -1), { ...last, title: title || last.title }] }
+      if (last && last.url === url) {
+        const t = cleanTitle || last.title
+        if (t === last.title) return {}
+        const copy = h.slice()
+        copy[copy.length - 1] = { ...last, title: t }
+        return { history: copy }
+      }
       return { history: [...h, entry].slice(-50_000) }
     })
   },
 
   upsertDownload(d) {
     set((s) => {
-      const i = s.downloads.findIndex((x) => x.id === d.id)
-      const prev = i >= 0 ? s.downloads[i] : undefined
-      // Окно загрузок само не выскакивает (мешало, просьба пользователя): прогресс видно на кнопке и в доке.
-      const downloads = i < 0 ? [d, ...s.downloads].slice(0, 50_000) : s.downloads.slice()
-      if (i >= 0) downloads[i] = d
       const li = s.liveDownloads.findIndex((x) => x.id === d.id)
+      const prevLive = li >= 0 ? s.liveDownloads[li] : undefined
       let liveDownloads = s.liveDownloads
       if (d.state === 'progressing') {
         liveDownloads = li < 0 ? [d, ...s.liveDownloads] : s.liveDownloads.slice()
@@ -807,9 +940,29 @@ export const useStore = create<Store>((set, get) => ({
       } else if (li >= 0) {
         liveDownloads = s.liveDownloads.filter((x) => x.id !== d.id)
       }
+      // На частых (150мс) тиках прогресса уже существующей живой загрузки не клонируем 50k массив downloads,
+      // пока не изменилось состояние/пауза/canCancel/canResume или запись ещё не в downloads.
+      const isLiveTickOnly =
+        d.state === 'progressing' &&
+        prevLive !== undefined &&
+        prevLive.state === 'progressing' &&
+        prevLive.paused === d.paused &&
+        prevLive.canCancel === d.canCancel &&
+        prevLive.canResume === d.canResume &&
+        prevLive.filename === d.filename &&
+        s.downloads.some((x) => x.id === d.id)
+      let downloads = s.downloads
+      let prevState = prevLive?.state
+      if (!isLiveTickOnly) {
+        const i = s.downloads.findIndex((x) => x.id === d.id)
+        if (i >= 0) prevState = s.downloads[i].state
+        // Окно загрузок само не выскакивает (мешало, просьба пользователя): прогресс видно на кнопке и в доке.
+        downloads = i < 0 ? [d, ...s.downloads].slice(0, 50_000) : s.downloads.slice()
+        if (i >= 0) downloads[i] = d
+      }
       const activeKind = s.tabs.find((t) => t.id === s.activeId)?.kind
       const viewing = s.popover === 'downloads' || activeKind === 'downloads'
-      const downloadDone = d.state === 'completed' && prev?.state !== 'completed' && !viewing ? true : s.downloadDone
+      const downloadDone = d.state === 'completed' && prevState !== 'completed' && !viewing ? true : s.downloadDone
       return { downloads, liveDownloads, downloadDone }
     })
   },
@@ -822,12 +975,14 @@ export const useStore = create<Store>((set, get) => ({
     dlLoading = (async () => {
       do {
         dlReload = false
+        const startedAt = Date.now()
         const list = await window.masaki.downloads.list()
         set((s) => {
-          // Пока шёл запрос, события загрузок могли обогнать снимок: идущие и новые берём из состояния.
+          // Пока шёл запрос, события загрузок могли обогнать снимок: идущие и совсем свежие берём из состояния.
           const live = new Map<string, DownloadInfo>()
+          for (const d of s.liveDownloads) live.set(d.id, d)
           for (const d of s.downloads) {
-            if (d.state === 'progressing' || d.canCancel) live.set(d.id, d)
+            if ((d.state === 'progressing' || d.canCancel) && !live.has(d.id)) live.set(d.id, d)
           }
           const ids = new Set(list.map((d) => d.id))
           const merged = list.map((d) => {
@@ -839,9 +994,22 @@ export const useStore = create<Store>((set, get) => ({
             }
             return d
           })
+          // Сохраняем только идущие или завершённые во время этого IPC-запроса записи,
+          // чтобы удалённые в главном процессе старые элементы не воскресали.
           const extra: DownloadInfo[] = []
+          const seenExtra = new Set<string>()
+          for (const d of s.liveDownloads) {
+            if (!ids.has(d.id) && !seenExtra.has(d.id)) {
+              extra.push(d)
+              seenExtra.add(d.id)
+            }
+          }
           for (const d of s.downloads) {
-            if (!ids.has(d.id)) extra.push(d)
+            if (ids.has(d.id) || seenExtra.has(d.id)) continue
+            if (d.state === 'progressing' || d.canCancel || d.startedAt >= startedAt - 2000 || (d.endedAt != null && d.endedAt >= startedAt - 2000)) {
+              extra.push(d)
+              seenExtra.add(d.id)
+            }
           }
           const downloads = (extra.length ? [...extra, ...merged] : merged).slice(0, 50_000)
           return { downloads, liveDownloads: downloads.filter((d) => d.state === 'progressing') }
@@ -870,13 +1038,13 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   setPopover(p) {
-    set({ popover: p, menu: null, ...(p === 'downloads' ? { downloadDone: false } : {}) })
+    set({ popover: p, menu: null, autofill: null, ...(p === 'downloads' ? { downloadDone: false } : {}) })
   },
 
   openMenu(x, y, entries, restore) {
     // Меню поверх меню: прежнее закрывается как обычно, со своим restore.
     if (get().menu) get().closeMenu()
-    set({ menu: { x, y, entries, restore }, popover: null })
+    set({ menu: { x, y, entries, restore }, popover: null, autofill: null })
   },
 
   closeMenu() {
@@ -898,42 +1066,60 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   loadAccounts() {
-    // Профиль берёт имя и аватар у своего аккаунта Google — после ответа список профилей свежий.
-    void window.masaki.google.accounts().then((accounts) => {
-      set({ accounts })
-      get().loadProfiles()
-    })
+    // Сразу читаем профили (локальный IPC — мгновенно), не дожидаясь сетевого запроса к Google;
+    // после ответа Google обновляем профили ещё раз, чтобы подтянулись имя и аватар аккаунта.
+    get().loadProfiles()
+    void window.masaki.google
+      .accounts()
+      .then((accounts) => {
+        set({ accounts })
+        get().loadProfiles()
+      })
+      .catch(() => undefined)
   },
 
   loadProfiles() {
-    void window.masaki.profiles.list().then((profiles) => {
-      set({ profiles })
-      // Окна профилей различаются в панели задач и Alt+Tab по заголовку.
-      const me = profiles.find((p) => p.current)
-      document.title = window.masaki.incognito ? 'Инкогнито — Masaki' : profiles.length > 1 && me ? `${me.name} — Masaki` : 'Masaki'
-    })
+    void window.masaki.profiles
+      .list()
+      .then((profiles) => {
+        set({ profiles })
+        // Окна профилей различаются в панели задач и Alt+Tab по заголовку.
+        const me = profiles.find((p) => p.current)
+        document.title = window.masaki.incognito ? 'Инкогнито — Masaki' : profiles.length > 1 && me ? `${me.name} — Masaki` : 'Masaki'
+      })
+      .catch(() => undefined)
   },
 
   moveTab(id, to) {
     set((s) => {
       const from = s.tabs.findIndex((t) => t.id === id)
       if (from < 0) return {}
+      const at = Math.max(0, Math.min(to > from ? to - 1 : to, s.tabs.length - 1))
+      if (at === from) return {}
       const tabs = s.tabs.slice()
       const [tab] = tabs.splice(from, 1)
-      const at = Math.max(0, Math.min(to > from ? to - 1 : to, tabs.length))
       tabs.splice(at, 0, tab)
-      // Группа вкладки — по соседям: внутрь группы — в неё, за её пределы — из неё.
+      // Группа вкладки — по соседям: строго между вкладками чужой группы — в неё;
+      // единственную вкладку своей группы сохраняем, если её не бросили внутрь другой группы.
       const above = tabs[at - 1]
       const below = tabs[at + 1]
+      const soleInGroup = !!tab.group && !s.tabs.some((t) => t.id !== tab.id && t.group === tab.group)
       const group =
         above?.group && above.group === below?.group
           ? above.group
-          : tab.group && (above?.group === tab.group || below?.group === tab.group)
+          : soleInGroup
             ? tab.group
-            : undefined
+            : tab.group && (above?.group === tab.group || below?.group === tab.group)
+              ? tab.group
+              : undefined
       tabs[at] = { ...tab, group }
       const next = contiguous(tabs)
-      return { tabs: next, groups: s.groups.filter((g) => next.some((t) => t.group === g.id)) }
+      const groups = uncollapseActiveGroup(
+        s.groups.filter((g) => next.some((t) => t.group === g.id)),
+        next,
+        s.activeId
+      )
+      return { tabs: next, groups }
     })
   },
 
@@ -950,7 +1136,8 @@ export const useStore = create<Store>((set, get) => ({
       ...s.closed,
       ...s.tabs.filter((t) => t.id !== id && t.kind === 'web').map((t, i) => ({ url: t.url, title: t.title, index: i }))
     ].slice(-25)
-    set({ ...retainedTabState(s, [keep]), activeId: id, closed })
+    const retained = retainedTabState(s, [keep], id)
+    set({ ...retained, groups: uncollapseActiveGroup(retained.groups, [keep], id), activeId: id, closed })
   },
 
   closeBelow(id) {
@@ -960,7 +1147,9 @@ export const useStore = create<Store>((set, get) => ({
     const below = s.tabs.slice(i + 1)
     const closed = [...s.closed, ...below.filter((t) => t.kind === 'web').map((t) => ({ url: t.url, title: t.title, index: i + 1 }))].slice(-25)
     const tabs = s.tabs.slice(0, i + 1)
-    set({ ...retainedTabState(s, tabs), closed, activeId: tabs.some((t) => t.id === s.activeId) ? s.activeId : id })
+    const activeId = tabs.some((t) => t.id === s.activeId) ? s.activeId : id
+    const retained = retainedTabState(s, tabs, activeId)
+    set({ ...retained, groups: uncollapseActiveGroup(retained.groups, tabs, activeId), closed, activeId })
   }
 }))
 
@@ -992,14 +1181,10 @@ useStore.subscribe((s, prev) => {
 // ---------- Сохранение сессии ----------
 
 let saveTimer: number | undefined
+let lastSavedSessionKey = ''
 
-/** Немедленно сохраняет текущую сессию в главный процесс (перед глубоким сном и выгрузкой окна в трее). */
-export function flushSessionNow(): void {
-  if (window.masaki.appUrl) return
-  const st = useStore.getState()
-  if (!st.booted) return
-  window.clearTimeout(saveTimer)
-  window.masaki.session.save({
+function buildSavedSession(st: Store): SavedSession {
+  return {
     tabs: st.tabs.map((t) => ({
       url: t.kind === 'newtab' ? NEWTAB_URL : t.kind === 'web' ? t.url : internalPages[t.kind].url,
       title: t.title,
@@ -1009,12 +1194,45 @@ export function flushSessionNow(): void {
     active: Math.max(0, st.tabs.findIndex((t) => t.id === st.activeId)),
     groups: st.groups,
     archive: st.archive
-  })
+  }
+}
+
+function sessionChanged(s: Store, prev: Store): boolean {
+  if (s.activeId !== prev.activeId || s.groups !== prev.groups || s.archive !== prev.archive) return true
+  if (s.tabs === prev.tabs) return false
+  if (s.tabs.length !== prev.tabs.length) return true
+  for (let i = 0; i < s.tabs.length; i++) {
+    const a = s.tabs[i]
+    const b = prev.tabs[i]
+    if (a === b) continue
+    if (a.id !== b.id || a.kind !== b.kind || a.url !== b.url || a.title !== b.title || a.favicon !== b.favicon || a.group !== b.group) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Немедленно сохраняет текущую сессию в главный процесс (перед глубоким сном и выгрузкой окна в трее). */
+export function flushSessionNow(): void {
+  if (window.masaki.appUrl) return
+  const st = useStore.getState()
+  if (!st.booted) return
+  window.clearTimeout(saveTimer)
+  const payload = buildSavedSession(st)
+  const key = JSON.stringify(payload)
+  if (key === lastSavedSessionKey) return
+  lastSavedSessionKey = key
+  window.masaki.session.save(payload)
 }
 
 useStore.subscribe((s, prev) => {
   if (window.masaki.appUrl) return
-  if (!s.booted || (s.tabs === prev.tabs && s.activeId === prev.activeId && s.groups === prev.groups && s.archive === prev.archive)) return
+  if (!s.booted) return
+  if (!prev.booted) {
+    lastSavedSessionKey = JSON.stringify(buildSavedSession(s))
+    return
+  }
+  if (!sessionChanged(s, prev)) return
   window.clearTimeout(saveTimer)
   saveTimer = window.setTimeout(flushSessionNow, 600)
 })

@@ -7,47 +7,127 @@ interface Snapshot {
   index: number
   scroll: [number, number]
 }
+interface HibernatedEntry {
+  snap: Snapshot
+  at: number
+}
+interface PendingAttach {
+  key: string
+  stale: NodeJS.Timeout
+}
+
+const HIBERNATED_MAX = 30
+const HIBERNATED_TTL_MS = 6 * 60 * 60_000
+const ATTACH_STALE_MS = 10_000
+
 const saved = new Map<string, Snapshot>()
-/** Снимки вкладок, сохранённые перед выгрузкой окна в глубоком сне в трее (по URL активной записи). */
-const hibernatedByUrl = new Map<string, Snapshot>()
+/** Снимки вкладок, сохранённые перед выгрузкой окна в глубоком сне в трее (очередь по URL с TTL). */
+const hibernatedByUrl = new Map<string, HibernatedEntry[]>()
 const RESUME = 'about:blank#masaki-resume='
-let attachingKey: string | undefined
+/** Очередь ожидающих привязки снимков отдельно для каждого хост-окна (без глобальной гонки). */
+const pendingAttaches = new WeakMap<WebContents, PendingAttach[]>()
 const restoring = new WeakMap<WebContents, string>()
+
+function pruneHibernated(now = Date.now()): void {
+  for (const [url, list] of hibernatedByUrl) {
+    const kept = list.filter((e) => now - e.at <= HIBERNATED_TTL_MS)
+    if (kept.length) hibernatedByUrl.set(url, kept)
+    else hibernatedByUrl.delete(url)
+  }
+}
+
+/** Освободить все снимки в памяти при перезагрузке/краше UI (session.json не хранит resumeKey). */
+export function clearSavedTabSnapshots(): void {
+  saved.clear()
+}
 
 /** Переносит текущие снимки в карту по URL, чтобы после пересоздания окна из трея восстановились история и прокрутка. */
 export function preserveForHibernation(): void {
   hibernatedByUrl.clear()
+  const now = Date.now()
+  let total = 0
   for (const snap of saved.values()) {
     const cur = snap.entries[snap.index]?.url
     if (cur && /^https?:\/\//i.test(cur)) {
-      hibernatedByUrl.set(cur, snap)
-      if (hibernatedByUrl.size >= 30) break
+      let bucket = hibernatedByUrl.get(cur)
+      if (!bucket) {
+        bucket = []
+        hibernatedByUrl.set(cur, bucket)
+      }
+      bucket.push({ snap, at: now })
+      total++
+      if (total >= HIBERNATED_MAX) break
+    }
+  }
+  saved.clear()
+}
+
+function enqueueAttach(host: WebContents, key: string): void {
+  let queue = pendingAttaches.get(host)
+  if (!queue) {
+    queue = []
+    pendingAttaches.set(host, queue)
+  }
+  const entry: PendingAttach = {
+    key,
+    stale: setTimeout(() => {
+      const q = pendingAttaches.get(host)
+      if (!q) return
+      const idx = q.indexOf(entry)
+      if (idx >= 0) q.splice(idx, 1)
+      if (!q.length) pendingAttaches.delete(host)
+    }, ATTACH_STALE_MS)
+  }
+  entry.stale.unref()
+  queue.push(entry)
+}
+
+function dequeueAttach(host: WebContents | null | undefined): string | undefined {
+  if (!host) return undefined
+  const queue = pendingAttaches.get(host)
+  if (!queue || !queue.length) return undefined
+  const entry = queue.shift()!
+  clearTimeout(entry.stale)
+  if (!queue.length) pendingAttaches.delete(host)
+  return entry.key
+}
+
+/** Electron разрешает restore только до первой загрузки, даже about:blank считается загрузкой. */
+export function prepareTabRestore(host: WebContents, params: Record<string, string>): void {
+  if (params.src?.startsWith(RESUME)) {
+    const key = params.src.slice(RESUME.length)
+    params.src = ''
+    enqueueAttach(host, key)
+    return
+  }
+  if (params.src) {
+    pruneHibernated()
+    const bucket = hibernatedByUrl.get(params.src)
+    if (bucket && bucket.length) {
+      const item = bucket.shift()!
+      if (!bucket.length) hibernatedByUrl.delete(params.src)
+      const key = randomUUID()
+      saved.set(key, item.snap)
+      params.src = ''
+      enqueueAttach(host, key)
     }
   }
 }
 
-/** Electron разрешает restore только до первой загрузки, даже about:blank считается загрузкой. */
-export function prepareTabRestore(params: Record<string, string>): void {
-  attachingKey = undefined
-  if (params.src?.startsWith(RESUME)) {
-    attachingKey = params.src.slice(RESUME.length)
-    params.src = ''
-    return
-  }
-  if (params.src && hibernatedByUrl.has(params.src)) {
-    const snap = hibernatedByUrl.get(params.src)!
-    hibernatedByUrl.delete(params.src)
-    const key = randomUUID()
-    saved.set(key, snap)
-    attachingKey = key
-    params.src = ''
-  }
+/** Привязка гостя по hostWebContents, если он уже известен в web-contents-created. */
+export function noteTabCreation(contents: WebContents): void {
+  if (restoring.has(contents)) return
+  const key = dequeueAttach(contents.hostWebContents)
+  if (key) restoring.set(contents, key)
 }
 
-/** Создание гостя синхронно следует за will-attach-webview; загрузка начнётся только после attach. */
-export function noteTabCreation(contents: WebContents): void {
-  if (attachingKey) restoring.set(contents, attachingKey)
-  attachingKey = undefined
+/** Надёжная привязка в did-attach-webview, когда hostWebContents уже точно равен host. */
+export function noteTabAttach(host: WebContents, contents: WebContents): void {
+  if (restoring.has(contents)) return
+  const url = contents.getURL()
+  if (url && url !== 'about:blank') return
+  const key = dequeueAttach(host)
+  if (key) restoring.set(contents, key)
 }
 
 export function restoreAttachedTab(contents: WebContents): void {
