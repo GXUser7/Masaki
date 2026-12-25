@@ -59,20 +59,20 @@ async function bakeBlurredWallpaper(src: string, glass: GlassLevel): Promise<str
       try {
         const spec =
           glass === 's'
-            ? { width: 480, blur: 3.0 }
+            ? { width: 720, blur: 3.4, sat: 1.25 }
             : glass === 'm'
-              ? { width: 384, blur: 5.2 }
-              : { width: 320, blur: 8.0 }
+              ? { width: 512, blur: 6.4, sat: 1.2 }
+              : { width: 384, blur: 9.6, sat: 1.15 }
         const cw = Math.min(spec.width, Math.max(120, img.naturalWidth || spec.width))
         const ratio = img.naturalWidth > 0 ? img.naturalHeight / img.naturalWidth : 9 / 16
-        const ch = Math.max(64, Math.min(480, Math.round(cw * ratio)))
+        const ch = Math.max(64, Math.min(540, Math.round(cw * ratio)))
         const pad = Math.ceil(spec.blur * 2.4)
         const c = document.createElement('canvas')
         c.width = cw
         c.height = ch
         const ctx = c.getContext('2d', { alpha: false })
         if (!ctx) return resolve(null)
-        ctx.filter = `blur(${spec.blur}px) saturate(1.1)`
+        ctx.filter = `blur(${spec.blur}px) saturate(${spec.sat})`
         ctx.drawImage(img, -pad, -pad, cw + pad * 2, ch + pad * 2)
         const out = c.toDataURL('image/jpeg', 0.9)
         if (blurredWallCache.size >= 6) {

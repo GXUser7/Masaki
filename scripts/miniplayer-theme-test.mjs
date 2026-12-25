@@ -58,10 +58,7 @@ async function appearance(selector) {
     const computed = getComputedStyle(el)
     const play = getComputedStyle(el.querySelector('.mp-btn'))
     const probe = document.createElement('span')
-    const isLight = !!document.querySelector('.app.light')
-    const bgToken = el.classList.contains('dock')
-      ? 'var(--glass)'
-      : `color-mix(in oklab, var(--sc) ${isLight ? '44%' : '36%'}, transparent)`
+    const bgToken = el.classList.contains('dock') ? 'var(--glass)' : 'var(--sc)'
     probe.style.cssText = `background:${bgToken};color:var(--primary)`
     el.append(probe)
     const expected = getComputedStyle(probe)

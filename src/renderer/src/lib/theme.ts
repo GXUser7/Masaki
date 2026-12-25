@@ -103,12 +103,23 @@ function makeScheme(seed: number, variant: Variant, dark: boolean): DynamicSchem
     case 'mono':
       return new SchemeMonochrome(hct, dark, 0, '2025')
     default:
-      return new SchemeTonalSpot(hct, dark, 0, '2025')
+      // Спецификация 2021 для TonalSpot даёт согласованные тёмные контейнеры (T30) и насыщенные
+      // акценты (T80/C36), как у ручных палитр Фиалка/Мята/Персик — без выжженного T98 на часах и AI Mode.
+      return new SchemeTonalSpot(hct, dark, 0, '2021')
   }
 }
 
 function tokensFromScheme(s: DynamicScheme, dark: boolean): Tokens {
   const c = (dc: typeof C.primary): string => hexFromArgb(dc.getArgb(s))
+  // В тёмной теме отдельные 2025-схемы (expressive/vibrant) задирают tertiary до T92–T98 (почти белый),
+  // а SchemeMonochrome ставит T90: мягко прижимаем (82 для цветных, 72 для монохрома), чтобы цифра часов
+  // не сливалась со светлой обводкой и соседней цифрой.
+  const rawTert = C.tertiary.getArgb(s)
+  const rawTertHct = Hct.fromInt(rawTert)
+  const tert =
+    dark && rawTertHct.tone > 86
+      ? hexFromArgb(s.tertiaryPalette.tone(rawTertHct.chroma < 8 ? 72 : 82))
+      : hexFromArgb(rawTert)
   return {
     primary: c(C.primary),
     'on-primary': c(C.onPrimary),
@@ -117,7 +128,7 @@ function tokensFromScheme(s: DynamicScheme, dark: boolean): Tokens {
     sec: c(C.secondary),
     sc: c(C.secondaryContainer),
     'on-sc': c(C.onSecondaryContainer),
-    tert: c(C.tertiary),
+    tert,
     tc: c(C.tertiaryContainer),
     'on-tc': c(C.onTertiaryContainer),
     'on-surface': c(C.onSurface),
@@ -196,13 +207,13 @@ export async function paletteFromImage(src: string): Promise<PalettePair | null>
  * Палитра для «Своего цвета» из 2D-пикера:
  * — Белый (#FFFFFF), чёрный (#000000) и серые (chroma < 10) идут через SchemeMonochrome,
  *   иначе SchemeTonalSpot принудительно красит ахроматические цвета в голубой (hue ~209°).
- * — Цветные оттенки идут через SchemeFidelity, чтобы насыщенность и яркость из 2D-пикера
- *   реально отражались в теме, а не сбрасывались к фиксированной хромой TonalSpot.
+ * — Цветные оттенки идут через гармоничный SchemeTonalSpot (T80 акценты + T30 тёмные контейнеры),
+ *   чтобы логотип, активная вкладка, плеер, кнопка «+» и часы всегда оставались в одном ключе.
  */
 export function customPairFromSeed(seed: string): PalettePair {
   const safe = /^#[0-9a-f]{6}$/i.test(seed) ? seed : '#6750A4'
   const hct = Hct.fromInt(argbFromHex(safe))
-  return pairFromSeed(safe, hct.chroma < 10 ? 'mono' : 'fidelity')
+  return pairFromSeed(safe, hct.chroma < 10 ? 'mono' : 'tonal')
 }
 
 export function tokensFor(palette: string, dark: boolean, fromImage: PalettePair | null, customColor: string): Tokens {

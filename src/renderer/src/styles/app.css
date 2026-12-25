@@ -89,8 +89,8 @@ input {
   --err-bg-hi: rgba(186, 26, 26, 0.2);
 }
 .dark {
-  --glass: rgba(22, 20, 28, 0.5);
-  --glass-hi: rgba(52, 48, 60, 0.62);
+  --glass: color-mix(in oklab, var(--wall) 58%, transparent);
+  --glass-hi: color-mix(in oklab, color-mix(in oklab, var(--sc) 54%, var(--wall)) 66%, transparent);
   --glass-line: rgba(255, 255, 255, 0.1);
   --lift: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 24px 60px -20px rgba(0, 0, 0, 0.7);
   --page: #1b1a1f;
@@ -101,7 +101,7 @@ input {
   --grain: 0.1;
   --tip-bg: #e6e0e9;
   --tip-fg: #1d1b20;
-  --glass-pop: rgba(30, 28, 36, 0.88);
+  --glass-pop: color-mix(in oklab, color-mix(in oklab, var(--wall) 82%, var(--sc)) 90%, transparent);
   --lift-row: 0 12px 26px -10px rgba(0, 0, 0, 0.55);
   --bad-c: #93000a;
   --on-bad-c: #ffdad6;
@@ -607,14 +607,19 @@ input {
   border-radius: 23px;
   display: grid;
   place-items: center;
-  background: var(--glass-hi);
-  color: var(--on-surface);
+  background: color-mix(in oklab, var(--pc) 70%, var(--sc));
+  color: var(--on-pc);
   font-size: 15px;
   font-weight: 650;
-  transition: border-radius 0.5s var(--spring);
+  transition:
+    border-radius 0.5s var(--spring),
+    background-color 0.2s,
+    color 0.2s;
 }
 .fvt-more:hover .fvt-more-in {
   border-radius: 15px;
+  background: var(--pc);
+  color: var(--on-pc);
 }
 .fvt .fvt-more-in svg {
   position: static;
@@ -1657,6 +1662,11 @@ input {
 .clk-bubble .d1 {
   --rot: 3deg;
   color: var(--k-acc);
+}
+.dark .clk-bubble .d1,
+.card.photo .clk-bubble .d1 {
+  /* В монохромной тёмной теме --primary = #ffffff сливается с белой обводкой: прижимаем лишь сверхсветлые тона (L > 0.86), не трогая цветные палитры. */
+  color: oklab(from var(--k-acc) min(l, 0.86) a b);
 }
 .clk-bubble .d2 {
   --rot: 2deg;
@@ -4797,10 +4807,14 @@ svg[data-stroke='1'] {
   -webkit-app-region: no-drag;
   transition:
     border-radius 0.45s var(--spring),
-    transform 0.35s var(--snap);
+    transform 0.35s var(--snap),
+    background-color 0.2s,
+    color 0.2s;
 }
 .lbl-add:hover {
   border-radius: 17px;
+  background: var(--primary);
+  color: var(--on-primary);
 }
 .lbl-add:active {
   transform: scale(0.88);
@@ -4934,14 +4948,18 @@ svg[data-stroke='1'] {
   gap: 8px;
   padding: 8px 10px 8px 8px;
   border-radius: 24px;
-  /* Полностью непрозрачная карточка плеера в тоне темы — не смешивается с обоями под панелью. */
-  background: color-mix(in oklab, var(--sc) 62%, var(--wall));
+  /* Полностью непрозрачная карточка плеера ровно в том же тональном контейнере, что и активная вкладка (.tab.on). */
+  background: var(--sc);
+  color: var(--on-sc);
   -webkit-app-region: no-drag;
   animation: pop 0.5s var(--spring);
   transition: background-color 0.45s ease;
 }
-.light .mplayer:not(.dock) {
-  background: color-mix(in oklab, var(--sc) 72%, var(--page));
+.mplayer:not(.dock) .mp-t small {
+  color: color-mix(in srgb, var(--on-sc) 78%, transparent);
+}
+.mplayer:not(.dock) .mp-ib {
+  color: var(--on-sc);
 }
 .mp-main {
   flex: 1;
@@ -5391,6 +5409,7 @@ svg[data-stroke='1'] {
   display: flex;
   align-items: center;
   background: var(--glass);
+  color: var(--on-surface);
   backdrop-filter: blur(var(--blur)) saturate(140%);
   border: 1px solid var(--glass-line);
   box-shadow: var(--lift);
@@ -5750,6 +5769,7 @@ svg[data-stroke='1'] {
   padding: 5px 8px 5px 5px;
   border-radius: 26px;
   background: var(--glass);
+  color: var(--on-surface);
   backdrop-filter: blur(var(--blur)) saturate(140%);
   border: 1px solid var(--glass-line);
   box-shadow: var(--lift);
