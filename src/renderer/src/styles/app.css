@@ -3208,19 +3208,19 @@ input {
   will-change: transform;
 }
 /* Плавающие оверлеи поверх живого <webview>: ограничиваем радиус blur, чтобы не гонять 52px проходы поверх видео/скролла. */
-.pop,
-.cmd,
-.findbar,
-.perm,
-.copy-toast,
-.tprev,
-.snap,
-.capz > *,
-.capz .dk-tabs,
+.glass.pop,
+.glass.cmd,
+.glass.findbar,
+.glass.perm,
+.glass.copy-toast,
+.glass.tprev,
+.glass.snap,
+.capz .glass.capsule,
+.capz .glass.dk-tabs,
 .capz .dk-dl,
 .capz .dk-dl-list,
 .capz .mplayer.dock {
-  backdrop-filter: blur(min(var(--blur), 20px)) saturate(160%);
+  backdrop-filter: blur(min(var(--blur), 20px)) saturate(140%);
 }
 /* Фон и размытие панели одинаковы во всех кадрах: замена на --glass-pop во время
    FLIP давала серую вспышку на полсекунды. Движение по-прежнему идёт через transform. */

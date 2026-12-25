@@ -102,6 +102,14 @@ try {
     assert.equal(red.button, red.expectedButton, 'кнопка использует основной цвет общей темы')
     await cover('blue')
     assert.deepEqual(await appearance(selector), red, 'смена обложки не перекрашивает мини-плеер')
+    if (sidebarCollapsed) {
+      const slots = await page.evaluate(() => ({
+        left: getComputedStyle(document.querySelector('.dk-left')).backdropFilter,
+        right: getComputedStyle(document.querySelector('.dk-right')).backdropFilter
+      }))
+      assert.equal(slots.left, 'none', 'обёртка .dk-left не должна иметь backdrop-filter (артефакт прямоугольника)')
+      assert.equal(slots.right, 'none', 'обёртка .dk-right не должна иметь backdrop-filter (артефакт прямоугольника)')
+    }
     await shot(sidebarCollapsed ? 'dock-dark' : 'sidebar-dark')
     await theme({ palette: 'violet' })
     const violet = await appearance(selector)
