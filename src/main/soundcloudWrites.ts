@@ -83,6 +83,12 @@ async function pageRequest({ url, method, token, expiresAt }: Write & { expiresA
 function pageChallenge(url: string): void {
   if (location.origin !== 'https://soundcloud.com') throw new Error('Страница SoundCloud изменилась')
   if ([...document.querySelectorAll<HTMLIFrameElement>('iframe[src]')].some((frame) => frame.src === url)) return
+  const g = window as unknown as {
+    __ycScChallengeCleanup?: (reason?: string) => void
+    __ycScChallengeWait?: Promise<string>
+  }
+  // При повторном вызове сначала снимаем прежний обработчик message, чтобы не копить утечки слушателей.
+  g.__ycScChallengeCleanup?.('replaced')
   document.getElementById('youcloud-soundcloud-challenge')?.remove()
   const host = document.createElement('div')
   host.id = 'youcloud-soundcloud-challenge'
@@ -95,7 +101,14 @@ function pageChallenge(url: string): void {
   frame.src = url
   frame.style.cssText = 'width:100%;flex:1;border:0'
   const origin = new URL(url).origin
-  const cleanup = (): void => { host.remove(); removeEventListener('message', solved) }
+  let resolveDone!: (reason: string) => void
+  g.__ycScChallengeWait = new Promise<string>((resolve) => { resolveDone = resolve })
+  const cleanup = (reason = 'closed'): void => {
+    if (g.__ycScChallengeCleanup === cleanup) delete g.__ycScChallengeCleanup
+    host.remove()
+    removeEventListener('message', solved)
+    resolveDone(reason)
+  }
   const solved = (event: MessageEvent): void => {
     if (event.origin !== origin || event.source !== frame.contentWindow) return
     let data: unknown = event.data
@@ -106,10 +119,11 @@ function pageChallenge(url: string): void {
     if (domain && domain !== 'soundcloud.com' && domain !== '.soundcloud.com') return
     // Cookie остаётся у SoundCloud; сайт YouCloud и его скрипты его не получают.
     document.cookie = cookie
-    cleanup()
+    cleanup('solved')
   }
+  g.__ycScChallengeCleanup = cleanup
   addEventListener('message', solved)
-  close.onclick = cleanup
+  close.onclick = () => cleanup('closed')
   host.append(close, frame)
   document.documentElement.append(host)
   close.focus()
@@ -254,6 +268,22 @@ export class SoundCloudPageWrites {
         if (test && process.env.MASAKI_TEST_INACTIVE) window.showInactive()
         else window.show()
       }
+      // Как только пользователь прошёл капчу или закрыл её — прячем окно SoundCloud и возвращаем фокус Masaki.
+      void window.webContents
+        .executeJavaScript('window.__ycScChallengeWait', true)
+        .then((outcome) => {
+          if (window.isDestroyed() || client.window !== window || client.generation !== generation) return
+          if (outcome === 'solved' || outcome === 'closed') {
+            client.challenge = null
+            window.hide()
+            window.setSkipTaskbar(true)
+            if (!client.from.isDestroyed()) {
+              const owner = BrowserWindow.fromWebContents(client.from.hostWebContents ?? client.from)
+              if (owner && !owner.isDestroyed() && owner.isVisible()) owner.focus()
+            }
+          }
+        })
+        .catch(() => undefined)
       return { value: true as const }
     })
   }

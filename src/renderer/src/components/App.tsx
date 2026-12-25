@@ -1,11 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
-import type { GlassLevel } from '../../../shared/types'
+import { Component, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type { BackgroundMode, GlassLevel } from '../../../shared/types'
 import { sendYouCloudTheme, startDiscordPresence, youcloudTransparent } from '../lib/youcloud'
 import { startTabMemory } from '../lib/tabMemory'
 import { handleCommand } from '../actions'
 import { commandFor } from '../../../shared/shortcuts'
 import { shapes } from '../lib/shapes'
-import { applyTokens, paletteFromImage, tokensFor, type PalettePair } from '../lib/theme'
+import { applyTokens, paletteFromLoadedImage, tokensFor, type PalettePair } from '../lib/theme'
 import { takeStageBefore, useStore, wv } from '../store'
 import { Dock, ErrorView, FindBar, Popover, Sidebar } from './Chrome'
 import { ContextMenu } from './Menu'
@@ -30,6 +30,9 @@ import { SettingsPage } from './SettingsPage'
 import { WebView } from './WebView'
 import { Glance, MorphKeyframes, SnapPicker, SplitDivider, SwipeArrow, TabPreview, TopDragHandle } from './Extras'
 
+const MemoMorphKeyframes = memo(MorphKeyframes)
+const MemoWebView = memo(WebView)
+
 function useSystemDark(): boolean {
   const [dark, setDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches)
   useEffect(() => {
@@ -43,73 +46,94 @@ function useSystemDark(): boolean {
 
 const blurredWallCache = new Map<string, string>()
 
-/**
- * Запекаем размытые обои один раз на компактном canvas (320–480px) вместо живого GPU filter: blur(39px)
- * на 2K-текстуре: экономит ~50–90 МБ видеопамяти и убирает тяжелые FBO-проходы композитора.
- */
-async function bakeBlurredWallpaper(src: string, glass: GlassLevel): Promise<string | null> {
-  if (!src || src.startsWith('data:image/gif')) return null
-  const key = `${src.length}:${src.slice(0, 48)}:${src.slice(-24)}:${glass}`
-  const hit = blurredWallCache.get(key)
-  if (hit) return hit
-  return await new Promise<string | null>((resolve) => {
-    const img = new Image()
-    img.decoding = 'async'
-    img.onload = () => {
-      try {
-        const spec =
-          glass === 's'
-            ? { width: 720, blur: 3.4, sat: 1.25 }
-            : glass === 'm'
-              ? { width: 512, blur: 6.4, sat: 1.2 }
-              : { width: 384, blur: 9.6, sat: 1.15 }
-        const cw = Math.min(spec.width, Math.max(120, img.naturalWidth || spec.width))
-        const ratio = img.naturalWidth > 0 ? img.naturalHeight / img.naturalWidth : 9 / 16
-        const ch = Math.max(64, Math.min(540, Math.round(cw * ratio)))
-        const pad = Math.ceil(spec.blur * 2.4)
-        const c = document.createElement('canvas')
-        c.width = cw
-        c.height = ch
-        const ctx = c.getContext('2d', { alpha: false })
-        if (!ctx) return resolve(null)
-        ctx.filter = `blur(${spec.blur}px) saturate(${spec.sat})`
-        ctx.drawImage(img, -pad, -pad, cw + pad * 2, ch + pad * 2)
-        const out = c.toDataURL('image/jpeg', 0.9)
-        if (blurredWallCache.size >= 6) {
-          const first = blurredWallCache.keys().next().value
-          if (first) blurredWallCache.delete(first)
-        }
-        blurredWallCache.set(key, out)
-        resolve(out)
-      } catch {
-        resolve(null)
-      }
-    }
-    img.onerror = () => resolve(null)
-    img.src = src
-  })
+function wallCacheKey(src: string, glass: GlassLevel): string {
+  return `${src.length}:${src.slice(0, 48)}:${src.slice(-24)}:${glass}`
 }
 
-function Background({
+function clearBlurredWallCache(): void {
+  blurredWallCache.clear()
+}
+
+async function decodeImage(src: string): Promise<HTMLImageElement | null> {
+  const img = new Image()
+  img.decoding = 'async'
+  img.src = src
+  try {
+    await img.decode()
+    return img
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Запекаем размытые обои один раз на компактном canvas (384–720px) в data:image/jpeg (разрешён CSP img-src data:)
+ * вместо живого GPU filter: blur(39px) на 2K-текстуре: экономит ~50–90 МБ видеопамяти и убирает тяжёлые FBO-проходы композитора.
+ */
+function bakeBlurredFromImage(img: HTMLImageElement, key: string, glass: GlassLevel): string | null {
+  const hit = blurredWallCache.get(key)
+  if (hit) {
+    blurredWallCache.delete(key)
+    blurredWallCache.set(key, hit)
+    return hit
+  }
+  try {
+    const spec =
+      glass === 's'
+        ? { width: 720, blur: 3.4, sat: 1.25 }
+        : glass === 'm'
+          ? { width: 512, blur: 6.4, sat: 1.2 }
+          : { width: 384, blur: 9.6, sat: 1.15 }
+    const cw = Math.min(spec.width, Math.max(120, img.naturalWidth || spec.width))
+    const ratio = img.naturalWidth > 0 ? img.naturalHeight / img.naturalWidth : 9 / 16
+    const ch = Math.max(64, Math.min(540, Math.round(cw * ratio)))
+    const pad = Math.ceil(spec.blur * 2.4)
+    const c = document.createElement('canvas')
+    c.width = cw
+    c.height = ch
+    const ctx = c.getContext('2d', { alpha: false })
+    if (!ctx) return null
+    ctx.filter = `blur(${spec.blur}px) saturate(${spec.sat})`
+    ctx.drawImage(img, -pad, -pad, cw + pad * 2, ch + pad * 2)
+    const out = c.toDataURL('image/jpeg', 0.9)
+    if (!out) return null
+    if (blurredWallCache.size >= 6) {
+      const first = blurredWallCache.keys().next().value
+      if (first !== undefined) blurredWallCache.delete(first)
+    }
+    blurredWallCache.set(key, out)
+    return out
+  } catch {
+    return null
+  }
+}
+
+async function bakeBlurredWallpaper(src: string, glass: GlassLevel): Promise<string | null> {
+  if (!src || src.startsWith('data:image/gif')) return null
+  const key = wallCacheKey(src, glass)
+  const hit = blurredWallCache.get(key)
+  if (hit) return hit
+  const img = await decodeImage(src)
+  if (!img) return null
+  return bakeBlurredFromImage(img, key, glass)
+}
+
+const Background = memo(function Background({
+  mode,
   wallpaper,
-  preblurred
+  preblurred,
+  unavailable
 }: {
+  mode: BackgroundMode
   wallpaper: string | null
   preblurred: string | null
+  unavailable: boolean
 }): React.JSX.Element {
+  const isGif = !!wallpaper && wallpaper.startsWith('data:image/gif')
+  const showShapes = mode === 'shapes' || unavailable
   return (
     <div className="wall" aria-hidden="true">
-      {preblurred ? (
-        <>
-          <img className="wall-img preblurred" src={preblurred} alt="" decoding="async" />
-          <div className="wall-tint" />
-        </>
-      ) : wallpaper ? (
-        <>
-          <img className="wall-img" src={wallpaper} alt="" decoding="async" />
-          <div className="wall-tint" />
-        </>
-      ) : (
+      {showShapes ? (
         <>
           <svg viewBox="0 0 200 200" className="blob b-a">
             <path d={shapes.cookie9} className="s1" />
@@ -124,16 +148,184 @@ function Background({
             <path d={shapes.flower6} className="s4" />
           </svg>
         </>
-      )}
+      ) : preblurred ? (
+        <>
+          <img className="wall-img preblurred" src={preblurred} alt="" decoding="async" />
+          <div className="wall-tint" />
+        </>
+      ) : isGif ? (
+        <>
+          <img className="wall-img" src={wallpaper} alt="" decoding="async" />
+          <div className="wall-tint" />
+        </>
+      ) : null}
     </div>
   )
-}
+})
 
-export function App(): React.JSX.Element {
-  const booted = useStore((s) => s.booted)
-  const settings = useStore((s) => s.settings)
+/** Изолированный слой webview: перерисовывается на split.ratio / updateTab, не трогая App, Sidebar и Dock. */
+const WebViewLayer = memo(function WebViewLayer(): React.JSX.Element {
   const tabs = useStore((s) => s.tabs)
   const activeId = useStore((s) => s.activeId)
+  const split = useStore((s) => s.split)
+  // Webview рисуем в порядке создания: перестановка узла в DOM перезагрузила бы страницу.
+  const webTabs = useMemo(
+    () => tabs.filter((t) => t.kind === 'web' && !t.sleeping).sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1))),
+    [tabs]
+  )
+  const sp = split && (split.a === activeId || split.b === activeId) ? split : null
+  return (
+    <>
+      {webTabs.map((t) => {
+        const pane = sp ? (sp.a === t.id ? 'a' : sp.b === t.id ? 'b' : undefined) : undefined
+        return <MemoWebView key={t.id} tab={t} active={t.id === activeId} pane={pane} ratio={pane ? sp!.ratio : 0.5} />
+      })}
+    </>
+  )
+})
+
+const ActiveErrorView = memo(function ActiveErrorView(): React.JSX.Element | null {
+  const tab = useStore((s) => s.tabs.find((t) => t.id === s.activeId) ?? s.tabs[0])
+  if (!tab || tab.kind !== 'web' || !tab.error) return null
+  return <ErrorView tab={tab} />
+})
+
+const StageCard = memo(function StageCard({
+  appMode,
+  dark,
+  hasWallpaper
+}: {
+  appMode: boolean
+  dark: boolean
+  hasWallpaper: boolean
+}): React.JSX.Element {
+  const activeKind = useStore((s) => (s.tabs.find((t) => t.id === s.activeId) ?? s.tabs[0])?.kind)
+  const activeGlassBg = useStore((s) => {
+    if (appMode) return undefined
+    const t = s.tabs.find((x) => x.id === s.activeId) ?? s.tabs[0]
+    return t?.kind === 'web' ? t.glassBg : undefined
+  })
+  const activeHasError = useStore((s) => {
+    const t = s.tabs.find((x) => x.id === s.activeId) ?? s.tabs[0]
+    return t?.kind === 'web' && !!t.error
+  })
+  const inSplit = useStore((s) => !appMode && !!s.split && (s.split.a === s.activeId || s.split.b === s.activeId))
+  const clearYouCloud = useStore((s) => {
+    if (appMode) return false
+    const t = s.tabs.find((x) => x.id === s.activeId) ?? s.tabs[0]
+    if (!t) return false
+    if (t.kind === 'web' && youcloudTransparent(t.url)) return true
+    const sp = s.split && (s.split.a === t.id || s.split.b === t.id) ? s.split : null
+    return !!sp && s.tabs.some((x) => (x.id === sp.a || x.id === sp.b) && youcloudTransparent(x.url))
+  })
+  const glassMatch = useStore((s) => s.settings.addons.glass.match)
+  const glassOpacity = useStore((s) => s.settings.addons.glass.opacity)
+
+  // В appMode (PWA) и YouCloud-, и сайтовое стекло отключены: под окном нет фонового слоя обоев.
+  const ycMatch = !appMode && clearYouCloud && glassMatch
+  const ycCustom = !appMode && clearYouCloud && !glassMatch
+  const siteGlassy = !appMode && activeKind === 'web' && !!activeGlassBg && !clearYouCloud
+  const siteMatch = !appMode && activeKind === 'web' && matchesPanel(activeGlassBg, dark) && !clearYouCloud
+  const cardGlassy = siteGlassy || (!appMode && clearYouCloud)
+  const cardMatch = siteMatch || ycMatch
+  const cardStyle: React.CSSProperties | undefined = ycCustom
+    ? ({ '--page-bg': `color-mix(in srgb, var(--wall) ${100 - glassOpacity}%, transparent)` } as React.CSSProperties)
+    : siteGlassy && !siteMatch
+      ? ({ '--page-bg': `rgba(${activeGlassBg}, ${(100 - glassOpacity) / 100})` } as React.CSSProperties)
+      : undefined
+  // Новая вкладка с картинкой фона: картинка чёткая, как экран блокировки Pixel, а не серое пятно.
+  const photo = !appMode && activeKind === 'newtab' && hasWallpaper
+
+  return (
+    <main
+      className={
+        'card' +
+        (activeKind === 'web' ? ' page' : ' glass') +
+        (cardGlassy ? ' glassy' : '') +
+        (cardMatch ? ' match' : '') +
+        (photo ? ' photo' : '') +
+        (inSplit ? ' split' : '')
+      }
+      style={cardStyle}
+    >
+      {(cardMatch || (activeKind !== 'web' && !photo)) && <Grain />}
+      <WebViewLayer />
+      {!appMode && <SplitDivider />}
+      {!appMode && activeKind === 'newtab' && <NewTab />}
+      {!appMode && activeKind === 'settings' && <SettingsPage />}
+      {!appMode && activeKind === 'addons' && <AddonsPage />}
+      {!appMode && activeKind === 'passwords' && <PasswordsPage />}
+      {!appMode && activeKind === 'downloads' && <DownloadsPage />}
+      {!appMode && activeKind === 'history' && <HistoryPage />}
+      {activeHasError && <ActiveErrorView />}
+    </main>
+  )
+})
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null }
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error }
+  }
+
+  componentDidCatch(error: Error): void {
+    console.error('[Masaki UI ErrorBoundary]', error)
+  }
+
+  render(): ReactNode {
+    if (this.state.error) {
+      return (
+        <div className="app dark" style={{ display: 'grid', placeItems: 'center', padding: 24 }}>
+          <div className="glass err-card" style={{ maxWidth: 460, textAlign: 'center', padding: 24, borderRadius: 24 }}>
+            <h2>Интерфейс Masaki столкнулся с ошибкой</h2>
+            <p style={{ opacity: 0.8, wordBreak: 'break-word' }}>{this.state.error.message || 'Непредвиденная ошибка отрисовки'}</p>
+            <div className="err-acts" style={{ justifyContent: 'center', marginTop: 16, display: 'flex', gap: 8 }}>
+              <button
+                className="tonal"
+                onClick={() => {
+                  const st = useStore.getState()
+                  useStore.setState({
+                    palette: { ...st.palette, open: false },
+                    popover: null,
+                    menu: null,
+                    siteInfo: null
+                  })
+                  this.setState({ error: null })
+                }}
+              >
+                Попробовать восстановить
+              </button>
+              <button className="err-sec" onClick={() => window.location.reload()}>
+                Перезагрузить интерфейс
+              </button>
+            </div>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+function AppInner(): React.JSX.Element {
+  const booted = useStore((s) => s.booted)
+  const scheme = useStore((s) => s.settings.scheme)
+  const palette = useStore((s) => s.settings.palette)
+  const customColor = useStore((s) => s.settings.customColor)
+  const glassLevel = useStore((s) => s.settings.glass)
+  const background = useStore((s) => s.settings.background)
+  const sidebarCollapsed = useStore((s) => s.settings.sidebarCollapsed)
+  const glassEnabled = useStore((s) => s.settings.addons.glass.enabled)
+  const glassStrength = useStore((s) => s.settings.addons.glass.strength)
+  const glassMatch = useStore((s) => s.settings.addons.glass.match)
+  const glassExclude = useStore((s) => s.settings.addons.glass.exclude)
+  const activeId = useStore((s) => s.activeId)
+  const activeKind = useStore((s) => (s.tabs.find((t) => t.id === s.activeId) ?? s.tabs[0])?.kind)
+  const activeWebAlive = useStore((s) => {
+    const t = s.tabs.find((x) => x.id === s.activeId) ?? s.tabs[0]
+    return !!t && t.kind === 'web' && !t.sleeping
+  })
   const paletteOpen = useStore((s) => s.palette.open)
   const paletteAnchor = useStore((s) => s.palette.anchor)
   const findOpen = useStore((s) => s.find.open)
@@ -141,15 +333,21 @@ export function App(): React.JSX.Element {
   const cleanView = useStore((s) => s.cleanView)
   const printTarget = useStore((s) => s.printTarget)
   const maximized = useStore((s) => s.winMaximized)
-  const split = useStore((s) => s.split)
   const powerMode = useStore((s) => s.powerMode)
   // Страница меняет высоту вместе с началом перетекания дока, а не после него (так просил пользователь).
   const capSmall = useStore((s) => s.capsuleSmall)
   const systemDark = useSystemDark()
-  const dark = settings.scheme === 'dark' || (settings.scheme === 'system' && systemDark)
+  const dark = scheme === 'dark' || (scheme === 'system' && systemDark)
   const [wallpaper, setWallpaper] = useState<string | null>(null)
+  const [wallUnavailable, setWallUnavailable] = useState(false)
   const [preblurredWall, setPreblurredWall] = useState<string | null>(null)
   const [dynamic, setDynamic] = useState<PalettePair | null>(null)
+  const appMode = !!window.masaki.appUrl
+
+  const glassRef = useRef(glassLevel)
+  const bgRef = useRef(background)
+  glassRef.current = glassLevel
+  bgRef.current = background
 
   useEffect(() => {
     void (async () => {
@@ -179,6 +377,28 @@ export function App(): React.JSX.Element {
     })()
     // Запасной путь для хоткеев: обычно их ловит главный процесс и до окна они не доходят.
     const onKey = (e: KeyboardEvent): void => {
+      if (!e.defaultPrevented && e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        const st = useStore.getState()
+        if (st.siteInfo) {
+          e.preventDefault()
+          useStore.setState({ siteInfo: null })
+          return
+        }
+        if (
+          st.printTarget ||
+          st.glance ||
+          st.snap ||
+          st.menu ||
+          st.palette.open ||
+          st.popover ||
+          st.find.open ||
+          (st.active()?.kind === 'web' && st.active()?.loading)
+        ) {
+          e.preventDefault()
+          handleCommand({ type: 'escape' })
+        }
+        return
+      }
       const c = commandFor({ code: e.code, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey })
       if (!c) return
       e.preventDefault()
@@ -246,7 +466,13 @@ export function App(): React.JSX.Element {
       window.masaki.onCommand(handleCommand),
       window.masaki.tray.onPowerMode((mode) => useStore.getState().setPowerMode(mode)),
       window.masaki.downloads.onUpdate((d) => useStore.getState().upsertDownload(d)),
-      window.masaki.win.onState((st) => useStore.setState({ winMaximized: st.maximized })),
+      window.masaki.win.onState((st) =>
+        useStore.setState((prev) =>
+          !st.fullscreen && prev.htmlFullscreen
+            ? { winMaximized: st.maximized, htmlFullscreen: false }
+            : { winMaximized: st.maximized }
+        )
+      ),
       // Синхронизация: пришедшие с Диска настройки и история просто встают в состояние (без отправки обратно).
       window.masaki.settings.onChanged((settings) => useStore.setState({ settings })),
       window.masaki.history.onChanged((history) => useStore.setState({ history })),
@@ -273,52 +499,106 @@ export function App(): React.JSX.Element {
     return () => offs.forEach((off) => off())
   }, [])
 
+  // Если вкладка с HTML5 fullscreen закрылась, переключилась или уснула — гарантированно снимаем .htmlfs и fullscreen окна.
+  const fsTabRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!htmlFullscreen) {
+      fsTabRef.current = null
+      return
+    }
+    if (!activeWebAlive) {
+      fsTabRef.current = null
+      useStore.setState({ htmlFullscreen: false })
+      window.masaki.win.setFullScreen(false)
+      return
+    }
+    if (fsTabRef.current === null) {
+      fsTabRef.current = activeId
+      return
+    }
+    if (activeId !== fsTabRef.current) {
+      fsTabRef.current = null
+      useStore.setState({ htmlFullscreen: false })
+      window.masaki.win.setFullScreen(false)
+    }
+  }, [htmlFullscreen, activeId, activeWebAlive])
+
   // Картинка нужна и для фона, и для палитры «из обоев» (Material You, как на Pixel).
-  // Своя картинка из файла важнее обоев Windows.
+  // Своя картинка из файла важнее обоев Windows. В трее очищаем обои и blob-кэш, при возврате перечитываем за 1 декод.
   const wallpaperRev = useStore((s) => s.wallpaperRev)
+  const inTray = powerMode === 'tray'
   const imageSource =
-    settings.background === 'custom'
+    background === 'custom'
       ? 'custom'
-      : settings.background === 'wallpaper' || settings.palette === 'wallpaper'
+      : background === 'wallpaper' || palette === 'wallpaper'
         ? 'windows'
         : null
   useEffect(() => {
-    if (!imageSource) {
+    if (!imageSource || inTray) {
       setWallpaper(null)
       setPreblurredWall(null)
+      setWallUnavailable(false)
+      if (inTray) clearBlurredWallCache()
+      if (!imageSource) setDynamic(null)
       return
     }
     let alive = true
+    setWallUnavailable(false)
     const load = imageSource === 'custom' ? window.masaki.customWallpaper() : window.masaki.wallpaper()
     void load.then(async (w) => {
       if (!alive) return
+      if (!w) {
+        setWallpaper(null)
+        setPreblurredWall(null)
+        setDynamic(null)
+        setWallUnavailable(true)
+        return
+      }
+      const img = await decodeImage(w)
+      if (!alive) return
+      const dyn = img ? paletteFromLoadedImage(img) : null
+      let baked: string | null = null
+      if (!appMode && bgRef.current !== 'shapes' && !w.startsWith('data:image/gif')) {
+        const key = wallCacheKey(w, glassRef.current)
+        const cached = blurredWallCache.get(key)
+        baked = cached ?? (img ? bakeBlurredFromImage(img, key, glassRef.current) : null)
+      }
+      if (!alive) return
       setWallpaper(w)
-      setDynamic(w ? await paletteFromImage(w) : null)
+      setDynamic(dyn)
+      setPreblurredWall(baked)
+      setWallUnavailable(false)
     })
     return () => {
       alive = false
     }
-  }, [imageSource, wallpaperRev])
+  }, [imageSource, wallpaperRev, inTray, appMode])
 
   useEffect(() => {
-    if (settings.background === 'shapes' || !wallpaper || powerMode === 'tray') {
+    if (appMode || background === 'shapes' || !wallpaper || inTray || wallpaper.startsWith('data:image/gif')) {
       setPreblurredWall(null)
       return
     }
+    const key = wallCacheKey(wallpaper, glassLevel)
+    const hit = blurredWallCache.get(key)
+    if (hit) {
+      setPreblurredWall(hit)
+      return
+    }
     let alive = true
-    void bakeBlurredWallpaper(wallpaper, settings.glass).then((baked) => {
+    void bakeBlurredWallpaper(wallpaper, glassLevel).then((baked) => {
       if (alive) setPreblurredWall(baked)
     })
     return () => {
       alive = false
     }
-  }, [wallpaper, settings.background, settings.glass, powerMode])
+  }, [wallpaper, background, glassLevel, inTray, appMode])
 
   useLayoutEffect(() => {
-    applyTokens(document.documentElement, tokensFor(settings.palette, dark, dynamic, settings.customColor))
+    applyTokens(document.documentElement, tokensFor(palette, dark, dynamic, customColor))
     // YouCloud во вкладках берёт тему браузера: сменилась палитра или светлота — и у него тоже.
     sendYouCloudTheme()
-  }, [settings.palette, settings.customColor, dark, dynamic, settings.addons.glass.exclude])
+  }, [palette, customColor, dark, dynamic, glassExclude])
 
   // Сворачивание панели: страница сразу встаёт на новое место (один пересчёт вёрстки сайта),
   // а плавность даёт сдвиг уже готовой картинки — его считает видеокарта.
@@ -336,18 +616,17 @@ export function App(): React.JSX.Element {
       easing: 'cubic-bezier(0.38, 1.21, 0.22, 1)'
     })
     anim.onfinish = anim.oncancel = () => app.classList.remove('animating')
-  }, [settings.sidebarCollapsed, cleanView])
+  }, [sidebarCollapsed, cleanView])
 
-  // Аддон «Прозрачные сайты»: включили, выключили или сменили силу — применяем ко всем вкладкам.
+  // Аддон «Прозрачные сайты»: включили, выключили или сменили силу — применяем ко всем вкладкам (кроме PWA appMode).
   // В режиме «как у панели» шапки сайтов красятся цветом панели — он меняется вместе с темой.
-  const g = settings.addons.glass
-  const glassKey = `${g.enabled}|${g.strength}|${g.match}|${g.exclude.join(',')}|${g.match ? `${dark}|${settings.palette}|${settings.customColor}|${dynamic ? 1 : 0}` : ''}`
+  const glassKey = `${glassEnabled}|${glassStrength}|${glassMatch}|${glassExclude.join(',')}|${glassMatch ? `${dark}|${palette}|${customColor}|${dynamic ? 1 : 0}` : ''}`
   useEffect(() => {
-    if (booted) syncGlassAll()
-  }, [glassKey, booted, dynamic])
+    if (!booted || appMode) return
+    const t = window.setTimeout(() => syncGlassAll(), 40)
+    return () => window.clearTimeout(t)
+  }, [glassKey, booted, dynamic, appMode])
 
-  const active = tabs.find((t) => t.id === activeId) ?? tabs[0]
-  const activeKind = active?.kind
   useEffect(() => {
     if (!activeId) return
     if (activeKind === 'web') {
@@ -374,60 +653,44 @@ export function App(): React.JSX.Element {
     return () => window.clearInterval(t)
   }, [])
 
-  // Webview рисуем в порядке создания: перестановка узла в DOM перезагрузила бы страницу.
-  const webTabs = useMemo(
-    () => tabs.filter((t) => t.kind === 'web' && !t.sleeping).sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1))),
-    [tabs]
-  )
+  if (!booted || !activeKind) return <div className={'app ' + (dark ? 'dark' : 'light')} />
 
-  if (!booted || !active) return <div className={'app ' + (dark ? 'dark' : 'light')} />
+  const isGifWall = !!wallpaper && wallpaper.startsWith('data:image/gif')
+  const syncBaked =
+    !appMode && background !== 'shapes' && wallpaper && !isGifWall && !inTray
+      ? (blurredWallCache.get(wallCacheKey(wallpaper, glassLevel)) ?? null)
+      : null
+  const effectivePreblurred = syncBaked ?? preblurredWall
+  const hasVisibleWall = !appMode && background !== 'shapes' && !!(effectivePreblurred || isGifWall)
 
-  // Прозрачный режим YouCloud оставляет обои открытыми; стекло рисуется только под его карточками.
-  const yc = active.kind === 'web' && youcloudTransparent(active.url)
   const cls = [
     'app',
     window.masaki.platform === 'darwin' ? 'mac' : '',
     dark ? 'dark' : 'light',
-    'blur-' + settings.glass,
-    settings.sidebarCollapsed ? 'collapsed' : '',
+    'blur-' + glassLevel,
+    sidebarCollapsed ? 'collapsed' : '',
     maximized ? 'max' : '',
-    capSmall && settings.sidebarCollapsed ? 'cap-small' : '',
-    settings.background !== 'shapes' && wallpaper ? 'wallbg' : '',
-    active.kind === 'newtab' ? 'on-ntp' : '',
+    capSmall && sidebarCollapsed ? 'cap-small' : '',
+    hasVisibleWall ? 'wallbg' : '',
+    activeKind === 'newtab' ? 'on-ntp' : '',
     paletteOpen ? 'pal-open pal-src-' + paletteAnchor : '',
     window.masaki.incognito ? 'incognito' : '',
     htmlFullscreen ? 'htmlfs' : '',
     cleanView ? 'clean-view' : '',
-    powerMode === 'tray' ? 'in-tray' : '',
+    inTray ? 'in-tray' : '',
     powerMode !== 'active' ? 'win-hidden' : ''
   ].join(' ')
 
-  // Две вкладки рядом показываются, только когда активна одна из них.
-  const sp = split && (split.a === active.id || split.b === active.id) ? split : null
-  const clearYouCloud = yc || !!(sp && tabs.some((t) => (t.id === sp.a || t.id === sp.b) && youcloudTransparent(t.url)))
-  // YouCloud в прозрачном режиме подчиняется тем же настройкам стекла и прозрачности, что указал пользователь.
-  const ycMatch = clearYouCloud && settings.addons.glass.match
-  const ycCustom = clearYouCloud && !settings.addons.glass.match
-  const siteGlassy = active.kind === 'web' && !!active.glassBg && !clearYouCloud
-  const siteMatch = active.kind === 'web' && matchesPanel(active.glassBg, dark) && !clearYouCloud
-  const cardGlassy = siteGlassy || clearYouCloud
-  const cardMatch = siteMatch || ycMatch
-  const cardStyle: React.CSSProperties | undefined = ycCustom
-    ? ({ '--page-bg': `color-mix(in srgb, var(--wall) ${100 - settings.addons.glass.opacity}%, transparent)` } as React.CSSProperties)
-    : siteGlassy && !siteMatch
-      ? ({ '--page-bg': `rgba(${active.glassBg}, ${(100 - settings.addons.glass.opacity) / 100})` } as React.CSSProperties)
-      : undefined
-  const pane = (id: string): 'a' | 'b' | undefined => (sp ? (sp.a === id ? 'a' : sp.b === id ? 'b' : undefined) : undefined)
-  // Новая вкладка с картинкой фона: картинка чёткая, как экран блокировки Pixel, а не серое пятно.
-  const photo = active.kind === 'newtab' && settings.background !== 'shapes' && wallpaper
-
-  const appMode = !!window.masaki.appUrl
-
   return (
     <div className={cls + (appMode ? ' app-mode' : '')}>
-      {!appMode && <MorphKeyframes />}
-      {!appMode && powerMode !== 'tray' && (
-        <Background wallpaper={settings.background !== 'shapes' ? wallpaper : null} preblurred={preblurredWall} />
+      {!appMode && <MemoMorphKeyframes />}
+      {!appMode && !inTray && (
+        <Background
+          mode={background}
+          wallpaper={background !== 'shapes' ? wallpaper : null}
+          preblurred={effectivePreblurred}
+          unavailable={wallUnavailable}
+        />
       )}
       <div className="lay">
         {!appMode && (
@@ -436,32 +699,9 @@ export function App(): React.JSX.Element {
           </div>
         )}
         <div className="stage">
-          <main
-            className={
-              'card' +
-              (active.kind === 'web' ? ' page' : ' glass') +
-              (cardGlassy ? ' glassy' : '') +
-              (cardMatch ? ' match' : '') +
-              (photo ? ' photo' : '') +
-              (sp ? ' split' : '')
-            }
-            style={cardStyle}
-          >
-            {(cardMatch || (active.kind !== 'web' && !photo)) && <Grain />}
-            {webTabs.map((t) => (
-              <WebView key={t.id} tab={t} active={t.id === active.id} pane={pane(t.id)} ratio={sp?.ratio ?? 0.5} />
-            ))}
-            {!appMode && <SplitDivider />}
-            {!appMode && active.kind === 'newtab' && <NewTab />}
-            {!appMode && active.kind === 'settings' && <SettingsPage />}
-            {!appMode && active.kind === 'addons' && <AddonsPage />}
-            {!appMode && active.kind === 'passwords' && <PasswordsPage />}
-            {!appMode && active.kind === 'downloads' && <DownloadsPage />}
-            {!appMode && active.kind === 'history' && <HistoryPage />}
-            {active.kind === 'web' && active.error && <ErrorView tab={active} />}
-          </main>
+          <StageCard appMode={appMode} dark={dark} hasWallpaper={hasVisibleWall} />
           <SwipeArrow />
-          {findOpen && active.kind === 'web' && <FindBar />}
+          {findOpen && activeKind === 'web' && <FindBar />}
           <PermissionBar />
           <PasswordBar />
           <PasskeySheet />
@@ -485,5 +725,13 @@ export function App(): React.JSX.Element {
       {printTarget && <PrintModal target={printTarget} />}
       <ContextMenu />
     </div>
+  )
+}
+
+export function App(): React.JSX.Element {
+  return (
+    <AppErrorBoundary>
+      <AppInner />
+    </AppErrorBoundary>
   )
 }

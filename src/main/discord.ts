@@ -3,6 +3,7 @@
 // ничего не уходит в интернет от Masaki, статус публикует сам Discord. Имя «YouCloud» и значок задаются
 // приложением на discord.com/developers — его ID ниже, он открытый (как у любой программы со статусом).
 
+import { app } from 'electron'
 import crypto from 'node:crypto'
 import net from 'node:net'
 import os from 'node:os'
@@ -16,10 +17,15 @@ const TEST_PIPE = process.env.MASAKI_DISCORD_PIPE
 const SITE = 'https://youcloud.inkerror67.workers.dev/'
 /** Значок YouCloud в PNG (у сайта только SVG, а Discord берёт PNG/JPG по https) — лежит на страницах Masaki. */
 const ICON = 'https://gxuser7.github.io/Masaki/youcloud.png'
+/** Верхний предел размера входящего кадра IPC (1 МБ), чтобы битый заголовок не съел память. */
+const MAX_FRAME_LEN = 1_048_576
+const HANDSHAKE_TIMEOUT_MS = 5_000
 
 let enabled = false
+let quitting = false
 let track: DiscordTrack | null = null
 let sock: net.Socket | null = null
+let connectingSock: net.Socket | null = null
 let ready = false
 let connecting = false
 let retry: NodeJS.Timeout | undefined
@@ -42,6 +48,15 @@ function frame(op: number, data: unknown): Buffer {
   return Buffer.concat([head, json])
 }
 
+function safeWrite(s: net.Socket, buf: Buffer): void {
+  if (s.destroyed || !s.writable) return
+  try {
+    s.write(buf)
+  } catch {
+    s.destroy()
+  }
+}
+
 function tryPipe(p: string): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const s = net.createConnection(p)
@@ -49,7 +64,8 @@ function tryPipe(p: string): Promise<net.Socket> {
       // Канал жив, но Discord завис: без лимита «connect» не наступил бы никогда, и статус бы умер.
       s.destroy()
       reject(new Error('Discord не ответил'))
-    }, 5000)
+    }, HANDSHAKE_TIMEOUT_MS)
+    timer.unref?.()
     s.once('connect', () => {
       clearTimeout(timer)
       resolve(s)
@@ -61,39 +77,102 @@ function tryPipe(p: string): Promise<net.Socket> {
   })
 }
 
-async function connect(): Promise<void> {
-  if (sock || connecting || !APP_ID) return
-  connecting = true
-  try {
-    for (const p of pipes()) {
-      const s = await tryPipe(p).catch(() => null)
-      if (!s) continue
-      sock = s
-      let buf = Buffer.alloc(0)
-      s.on('data', (d: Buffer) => {
-        buf = Buffer.concat([buf, d])
-        while (buf.length >= 8) {
-          const op = buf.readUInt32LE(0)
-          const len = buf.readUInt32LE(4)
-          if (buf.length < 8 + len) break
-          const msg = JSON.parse(buf.subarray(8, 8 + len).toString('utf8')) as { evt?: string }
-          buf = buf.subarray(8 + len)
-          if (op === 3) s.write(frame(4, msg)) // ping → pong
-          if (op === 1 && msg.evt === 'READY') {
+/** Открыть канал и дождаться кадра READY (не дольше 5 с), иначе закрыть и пробовать следующий discord-ipc-N. */
+async function handshakePipe(p: string): Promise<net.Socket | null> {
+  const s = await tryPipe(p).catch(() => null)
+  if (!s) return null
+  if (!enabled || quitting) {
+    s.destroy()
+    return null
+  }
+  connectingSock = s
+  return new Promise<net.Socket | null>((resolve) => {
+    let settled = false
+    let buf = Buffer.alloc(0)
+    const finish = (ok: boolean): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (connectingSock === s) connectingSock = null
+      if (!ok) {
+        if (!s.destroyed) s.destroy()
+        resolve(null)
+      } else {
+        resolve(s)
+      }
+    }
+    const timer = setTimeout(() => finish(false), HANDSHAKE_TIMEOUT_MS)
+    timer.unref?.()
+
+    s.on('data', (d: Buffer) => {
+      buf = Buffer.concat([buf, d])
+      while (buf.length >= 8) {
+        const op = buf.readUInt32LE(0)
+        const len = buf.readUInt32LE(4)
+        // Закрытие соединения со стороны Discord (op === 2) или запредельный кадр — рвём канал без OOM/падения.
+        if (op === 2 || len > MAX_FRAME_LEN) {
+          buf = Buffer.alloc(0)
+          s.destroy()
+          finish(false)
+          return
+        }
+        if (buf.length < 8 + len) break
+        const raw = buf.subarray(8, 8 + len).toString('utf8')
+        buf = buf.subarray(8 + len)
+        let msg: { evt?: string }
+        try {
+          const parsed: unknown = JSON.parse(raw)
+          if (!parsed || typeof parsed !== 'object') throw new Error('invalid payload')
+          msg = parsed as { evt?: string }
+        } catch {
+          buf = Buffer.alloc(0)
+          s.destroy()
+          finish(false)
+          return
+        }
+        if (op === 3) safeWrite(s, frame(4, msg)) // ping → pong
+        if (op === 1 && msg.evt === 'READY') {
+          if (!settled) {
+            finish(true)
+          } else if (sock === s) {
             ready = true
             shown = ''
             push()
           }
         }
-      })
-      s.on('error', () => undefined)
+      }
+    })
+    s.on('error', () => finish(false))
+    s.once('close', () => finish(false))
+    safeWrite(s, frame(0, { v: 1, client_id: APP_ID }))
+  })
+}
+
+async function connect(): Promise<void> {
+  if (sock || connecting || !APP_ID || !enabled || quitting) return
+  connecting = true
+  try {
+    for (const p of pipes()) {
+      if (!enabled || quitting) return
+      const s = await handshakePipe(p)
+      if (!s) continue
+      if (!enabled || quitting) {
+        s.destroy()
+        return
+      }
+      if (s.destroyed) continue
+      sock = s
+      ready = true
+      shown = ''
       s.on('close', () => {
-        sock = null
-        ready = false
-        shown = ''
+        if (sock === s) {
+          sock = null
+          ready = false
+          shown = ''
+        }
         later()
       })
-      s.write(frame(0, { v: 1, client_id: APP_ID }))
+      push()
       return
     }
     later()
@@ -105,14 +184,21 @@ async function connect(): Promise<void> {
 /** Discord закрыт — пробуем снова, пока есть что показать. */
 function later(): void {
   clearTimeout(retry)
-  if (enabled && track?.playing) retry = setTimeout(() => void connect(), 20_000)
+  retry = undefined
+  if (enabled && !quitting && track?.playing) {
+    retry = setTimeout(() => {
+      retry = undefined
+      void connect()
+    }, 20_000)
+    retry.unref?.()
+  }
 }
 
 /** Discord требует 2–128 символов в строках статуса. */
 const fit = (s: string, max = 128): string => (s.length >= 2 ? s.slice(0, max) : (s + '  ').slice(0, 2))
 
 function activity(t: DiscordTrack): Record<string, unknown> {
-  const cover = /^https:\/\//i.test(t.artwork) && t.artwork.length <= 300 ? t.artwork : ''
+  const cover = /^https:\/\//i.test(t.artwork) && t.artwork.length <= 256 ? t.artwork : ''
   const a: Record<string, unknown> = {
     type: 2, // «Слушает»
     details: fit(t.title),
@@ -133,14 +219,55 @@ function activity(t: DiscordTrack): Record<string, unknown> {
 }
 
 function push(): void {
-  if (!ready || !sock) return
-  const a = enabled && track?.playing ? activity(track) : null
+  if (!ready || !sock || sock.destroyed) return
+  const a = enabled && !quitting && track?.playing ? activity(track) : null
   // Сдвиг полоски на пару секунд — не повод для нового статуса; перемотка — повод.
   const key = a ? JSON.stringify({ ...a, timestamps: undefined }) + Math.round(((a.timestamps as { start: number } | undefined)?.start ?? 0) / 5000) : ''
   if (key === shown) return
   shown = key
-  sock.write(frame(1, { cmd: 'SET_ACTIVITY', args: { pid: process.pid, ...(a ? { activity: a } : {}) }, nonce: crypto.randomUUID() }))
+  safeWrite(sock, frame(1, { cmd: 'SET_ACTIVITY', args: { pid: process.pid, ...(a ? { activity: a } : {}) }, nonce: crypto.randomUUID() }))
 }
+
+function disconnect(clearActivity: boolean): void {
+  clearTimeout(retry)
+  retry = undefined
+  clearTimeout(debounce)
+  debounce = undefined
+  if (connectingSock) {
+    const pending = connectingSock
+    connectingSock = null
+    if (!pending.destroyed) pending.destroy()
+  }
+  const s = sock
+  const wasReady = ready
+  sock = null
+  ready = false
+  shown = ''
+  if (!s || s.destroyed) return
+  if (clearActivity && wasReady) {
+    safeWrite(s, frame(1, { cmd: 'SET_ACTIVITY', args: { pid: process.pid }, nonce: crypto.randomUUID() }))
+  }
+  if (quitting) {
+    s.destroy()
+    return
+  }
+  try {
+    s.end()
+  } catch {
+    s.destroy()
+    return
+  }
+  const killTimer = setTimeout(() => {
+    if (!s.destroyed) s.destroy()
+  }, 200)
+  killTimer.unref?.()
+}
+
+app?.once?.('before-quit', () => {
+  quitting = true
+  enabled = false
+  disconnect(true)
+})
 
 /** Трек от интерфейса — с проверкой типов и длины. */
 export function parseTrack(t: unknown): DiscordTrack | null {
@@ -165,15 +292,19 @@ export function parseTrack(t: unknown): DiscordTrack | null {
 export function setDiscordTrack(t: DiscordTrack | null): void {
   track = t
   clearTimeout(debounce)
+  debounce = undefined
+  if (!enabled || quitting) return
   debounce = setTimeout(() => {
-    if (enabled && track?.playing) void connect()
+    debounce = undefined
+    if (enabled && !quitting && track?.playing) void connect()
     push()
   }, 1500)
+  debounce.unref?.()
 }
 
 export function setDiscordEnabled(on: boolean): void {
   if (on === enabled) return
   enabled = on
-  if (on) setDiscordTrack(track)
-  else push() // снять статус
+  if (on && !quitting) setDiscordTrack(track)
+  else disconnect(true)
 }

@@ -9,6 +9,7 @@ import { useStore, wv } from '../store'
 import INSTALL from './glass-page.js?raw'
 
 export function glassAllowed(url: string): boolean {
+  if (window.masaki?.appUrl) return false
   const { enabled, exclude } = useStore.getState().settings.addons.glass
   if (!enabled || !/^https?:|^file:/i.test(url) || isYouCloud(url)) return false
   return !exclude.includes(hostOf(url))
@@ -38,20 +39,43 @@ function panelTint(): { rgb: number[]; dark: boolean } | null {
   return { rgb: [n >> 16, (n >> 8) & 255, n & 255], dark: !!document.querySelector('.app.dark') }
 }
 
+const syncGen = new Map<string, number>()
+
 /** Включить или снять прозрачность во вкладке по текущим настройкам. */
 export async function syncGlass(tabId: string): Promise<void> {
   const el = wv(tabId)
   const store = useStore.getState()
   const tab = store.tabs.find((t) => t.id === tabId)
   if (!el || !tab || tab.kind !== 'web') return
+  const gen = (syncGen.get(tabId) ?? 0) + 1
+  syncGen.set(tabId, gen)
+  const startUrl = tab.url
   try {
-    if (glassAllowed(tab.url)) {
+    if (glassAllowed(startUrl)) {
       const strong = store.settings.addons.glass.strength === 'strong'
       const panel = JSON.stringify(panelTint())
-      const bg = (await el.executeJavaScript(`${INSTALL}; window.__masakiGlass.apply(${strong}, ${panel})`)) as string
-      useStore.getState().updateTab(tabId, { glassBg: bg })
+      // Если скрипт уже установлен в странице — не пересылаем повторно 15 КБ кода.
+      let bg = (await el.executeJavaScript(
+        `window.__masakiGlass ? window.__masakiGlass.apply(${strong}, ${panel}) : null`
+      )) as string | null
+      if (bg === null) {
+        if (syncGen.get(tabId) !== gen) return
+        bg = (await el.executeJavaScript(`${INSTALL}; window.__masakiGlass.apply(${strong}, ${panel})`)) as string
+      }
+      if (syncGen.get(tabId) !== gen) return
+      const latest = useStore.getState().tabs.find((t) => t.id === tabId)
+      if (!latest || latest.kind !== 'web' || latest.url !== startUrl) return
+      if (!glassAllowed(latest.url)) {
+        void el.executeJavaScript('window.__masakiGlass?.remove?.()').catch(() => undefined)
+        useStore.getState().updateTab(tabId, { glassBg: undefined })
+        return
+      }
+      if (typeof bg === 'string') useStore.getState().updateTab(tabId, { glassBg: bg })
     } else if (tab.glassBg) {
       await el.executeJavaScript('window.__masakiGlass && window.__masakiGlass.remove()')
+      if (syncGen.get(tabId) !== gen) return
+      const latest = useStore.getState().tabs.find((t) => t.id === tabId)
+      if (!latest || latest.kind !== 'web' || latest.url !== startUrl || glassAllowed(latest.url)) return
       useStore.getState().updateTab(tabId, { glassBg: undefined })
     }
   } catch {
@@ -77,5 +101,4 @@ export function toggleGlassForSite(url: string): void {
   const host = hostOf(url)
   const exclude = g.exclude.includes(host) ? g.exclude.filter((h) => h !== host) : [...g.exclude, host]
   s.setSettings({ addons: { ...s.settings.addons, glass: { ...g, exclude } } })
-  syncGlassAll()
 }

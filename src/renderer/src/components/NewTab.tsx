@@ -10,8 +10,31 @@ import { moveTiles, tileKeys, useReorder } from '../lib/reorder'
 function useDateLabel(): string {
   const [d, setD] = useState(() => new Date())
   useEffect(() => {
-    const t = window.setInterval(() => setD(new Date()), 30000)
-    return () => window.clearInterval(t)
+    let timer = 0
+    const schedule = (): void => {
+      const now = new Date()
+      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1)
+      const delay = Math.max(1000, nextMidnight.getTime() - now.getTime())
+      timer = window.setTimeout(() => {
+        setD(new Date())
+        schedule()
+      }, delay)
+    }
+    schedule()
+    const onVis = (): void => {
+      if (document.hidden) return
+      const now = new Date()
+      setD((prev) =>
+        prev.getDate() !== now.getDate() || prev.getMonth() !== now.getMonth() || prev.getFullYear() !== now.getFullYear()
+          ? now
+          : prev
+      )
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVis)
+    }
   }, [])
   const s = d.toLocaleDateString('ru-RU', { weekday: 'short', day: 'numeric', month: 'short' })
   return s.charAt(0).toUpperCase() + s.slice(1)
@@ -21,10 +44,27 @@ export function NewTab(): React.JSX.Element {
   // Как в Chrome: на новой вкладке можно сразу печатать — первая буква открывает палитру.
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || e.key.length !== 1) return
       const st = useStore.getState()
-      if (st.palette.open || e.ctrlKey || e.altKey || e.metaKey || e.key.length !== 1) return
-      const el = document.activeElement
-      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return
+      if (
+        st.palette.open ||
+        st.menu ||
+        st.popover ||
+        st.glance ||
+        st.printTarget ||
+        st.siteInfo ||
+        st.snap ||
+        st.jsDialogs.length > 0 ||
+        st.pkPrompts.length > 0 ||
+        st.authAsks.length > 0 ||
+        st.displayAsks.length > 0 ||
+        st.deviceAsks.length > 0
+      ) {
+        return
+      }
+      const el = document.activeElement as HTMLElement | null
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement || el?.isContentEditable) return
+      if (e.key === ' ' && el?.closest('button, a, [role="button"], [role="radio"], [role="switch"], select, summary')) return
       e.preventDefault()
       st.openPalette(false, 'current', e.key)
     }

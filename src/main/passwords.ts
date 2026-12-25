@@ -124,10 +124,11 @@ function item(l: Login): PasswordItem {
 // ---------- Генерация, проверка, экспорт ----------
 
 // Похожие знаки (0O1lI|) из набора убраны: пароль читают с экрана и диктуют голосом.
-const GEN = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*()-_=+?'
-const GEN_LOWER = GEN.toLowerCase()
-const GEN_UPPER = GEN.toUpperCase()
+const GEN_LOWER = 'abcdefghijkmnopqrstuvwxyz'
+const GEN_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
 const GEN_DIGITS = '23456789'
+const GEN_SYMBOLS = '!@#$%^&*()-_=+?'
+const GEN = GEN_LOWER + GEN_UPPER + GEN_DIGITS + GEN_SYMBOLS
 
 /** Случайный пароль: гарантированно есть строчные, заглавные и цифры; длина 8–64, по умолчанию 16. */
 export function generate(len = 16): string {
@@ -324,9 +325,11 @@ interface CsvLogin {
   note: string
 }
 
+const MAX_CSV_BYTES = 10 * 1024 * 1024
+
 /** Понимает экспорт Google Password Manager / Chrome (name,url,username,password,note), Firefox и Bitwarden. */
-function readCsv(file: string): { logins: CsvLogin[]; skipped: number } {
-  const rows = parseCsv(fs.readFileSync(file, 'utf8').replace(/^﻿/, ''))
+function parseCsvLogins(text: string): { logins: CsvLogin[]; skipped: number } {
+  const rows = parseCsv(text.replace(/^﻿/, ''))
   const head = (rows.shift() ?? []).map((h) => h.trim().toLowerCase())
   const col = (...names: string[]): number => head.findIndex((h) => names.includes(h))
   const iUrl = col('url', 'login_uri', 'origin', 'website')
@@ -349,11 +352,17 @@ function readCsv(file: string): { logins: CsvLogin[]; skipped: number } {
   return { logins, skipped }
 }
 
+async function readCsvAsync(filePath: string): Promise<{ logins: CsvLogin[]; skipped: number }> {
+  const stat = await fs.promises.stat(filePath)
+  if (stat.size > MAX_CSV_BYTES) throw new Error('Файл слишком большой (больше 10 МБ)')
+  return parseCsvLogins(await fs.promises.readFile(filePath, 'utf8'))
+}
+
 export async function importCsv(file: string, removeAfter: boolean): Promise<PasswordImportResult> {
   if (!safeStorage.isEncryptionAvailable()) return { added: 0, updated: 0, skipped: 0, error: 'Шифрование Windows недоступно' }
   let parsed: { logins: CsvLogin[]; skipped: number }
   try {
-    parsed = readCsv(file)
+    parsed = await readCsvAsync(file)
   } catch (e) {
     return { added: 0, updated: 0, skipped: 0, error: e instanceof Error ? e.message : String(e) }
   }
@@ -387,16 +396,14 @@ export function isPasswordExport(filename: string): boolean {
 }
 
 export function csvDownloaded(file: string): void {
-  let count = 0
-  try {
-    count = readCsv(file).logins.length
-  } catch {
-    return
-  }
-  if (!count) return
-  const id = crypto.randomBytes(6).toString('hex')
-  csvFiles.set(id, file)
-  hooks.ui('passwords-csv', { id, filename: path.basename(file), count } satisfies PasswordCsv)
+  void readCsvAsync(file)
+    .then(({ logins }) => {
+      if (!logins.length) return
+      const id = crypto.randomBytes(6).toString('hex')
+      csvFiles.set(id, file)
+      hooks.ui('passwords-csv', { id, filename: path.basename(file), count: logins.length } satisfies PasswordCsv)
+    })
+    .catch(() => undefined)
 }
 
 export async function importDownloaded(id: string): Promise<PasswordImportResult> {
@@ -452,15 +459,30 @@ interface Pending {
 const pending = new Map<string, Pending>()
 /** Вход в несколько шагов: логин со страницы без пароля (почта на первом шаге входа Google). */
 const usernameSteps = new Map<number, { origin: string; username: string; at: number }>()
+const watchedTabs = new WeakSet<WebContents>()
+
+function watchTab(wc: WebContents): void {
+  if (watchedTabs.has(wc) || wc.isDestroyed() || typeof wc.once !== 'function') return
+  watchedTabs.add(wc)
+  const wcId = wc.id
+  wc.once('destroyed', () => {
+    usernameSteps.delete(wcId)
+    for (const [offerId, p] of pending) {
+      if (p.wcId === wcId) pending.delete(offerId)
+    }
+  })
+}
 
 export function onUsernameStep(wc: WebContents, origin: string | undefined, username: string): void {
   if (!origin || !originOf(origin) || !username) return
+  watchTab(wc)
   usernameSteps.set(wc.id, { origin, username: username.slice(0, 200), at: Date.now() })
 }
 
 export function onSubmit(wc: WebContents, origin: string | undefined, d: { username: string; password: string }): void {
   if (!origin || !originOf(origin) || !d.password || d.password.length > 500) return
   if (data.never.includes(origin)) return
+  watchTab(wc)
   let username = (d.username ?? '').slice(0, 200)
   const step = usernameSteps.get(wc.id)
   if (!username && step && step.origin === origin && Date.now() - step.at < 10 * 60_000) username = step.username
@@ -516,18 +538,19 @@ export interface PlainLogin {
   created: number
 }
 
-/** Все записи вместе с удалёнными. */
+/** Все записи вместе с удалёнными (живые записи со сбоем DPAPI не выгружаем, чтобы не затереть сейф пустым паролем). */
 export function syncExport(): PlainLogin[] {
-  return data.logins.map((l) => ({
-    id: l.id,
-    t: l.t,
-    deleted: l.deleted,
-    origin: l.origin,
-    username: l.username,
-    password: l.deleted ? '' : (decrypt(l) ?? ''),
-    note: l.note,
-    created: l.created
-  }))
+  const out: PlainLogin[] = []
+  for (const l of data.logins) {
+    if (l.deleted) {
+      out.push({ id: l.id, t: l.t, deleted: true, origin: l.origin, username: '', password: '', note: '', created: l.created })
+      continue
+    }
+    const password = decrypt(l)
+    if (!password) continue
+    out.push({ id: l.id, t: l.t, origin: l.origin, username: l.username, password, note: l.note, created: l.created })
+  }
+  return out
 }
 
 /** Записи с других устройств, которые новее своих (по t). */
@@ -537,7 +560,7 @@ export function syncApply(items: PlainLogin[]): void {
     const l = data.logins.find((x) => x.id === r.id)
     if (l && l.t >= r.t) continue
     const origin = originOf(r.origin)
-    if (!r.deleted && !origin) continue
+    if (!r.deleted && (!origin || typeof r.password !== 'string' || !r.password)) continue
     // Тот же логин, заведённый на двух устройствах независимо (например, оба импортировали один CSV):
     // остаётся одна запись — более новая, вторая удаляется пометкой и уйдёт на Диск.
     const twin = !l && !r.deleted ? live().find((x) => x.origin === origin && x.username === r.username) : undefined

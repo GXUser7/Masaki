@@ -1,5 +1,6 @@
 import { argbFromHex, argbFromRgb, Hct, hexFromArgb, QuantizerCelebi, Score, TonalPalette } from '@material/material-color-utilities'
 import { useEffect, useState } from 'react'
+import { isGoogleHost } from './url'
 
 /** Цвета плитки, взятые из значка сайта (или из выбранного пользователем цвета): заливка фигуры и цвет буквы. */
 export interface TileColors {
@@ -136,6 +137,49 @@ export const tileSwatches: { name: string; hex: string }[] = [
 
 // ---------- Значки сайтов ----------
 
+const SITE_CACHE_CAP = 500
+const GLYPH_CACHE_CAP = 500
+const ART_CACHE_CAP = 60
+const ART_FAIL_COOLDOWN_MS = 30_000
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, cap: number): void {
+  if (map.has(key)) map.delete(key)
+  else if (map.size >= cap) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, value)
+}
+
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  if (!map.has(key)) return undefined
+  const v = map.get(key)!
+  map.delete(key)
+  map.set(key, v)
+  return v
+}
+
+function subscribeKey(map: Map<string, Set<() => void>>, key: string, fn: () => void): () => void {
+  let set = map.get(key)
+  if (!set) {
+    set = new Set()
+    map.set(key, set)
+  }
+  set.add(fn)
+  return () => {
+    set!.delete(fn)
+    if (set!.size === 0) map.delete(key)
+  }
+}
+
+function notifyKey(map: Map<string, Set<() => void>>, key: string): void {
+  map.get(key)?.forEach((fn) => fn())
+}
+
+function notifyAll(map: Map<string, Set<() => void>>): void {
+  for (const set of map.values()) set.forEach((fn) => fn())
+}
+
 interface SiteEntry {
   src: string | null
   scan: IconScan | null
@@ -145,8 +189,7 @@ interface SiteEntry {
 
 /** Ключ — сайт; null — значок ещё грузится. */
 const sites = new Map<string, SiteEntry | null>()
-const listeners = new Set<() => void>()
-const notify = (): void => listeners.forEach((fn) => fn())
+const siteListeners = new Map<string, Set<() => void>>()
 
 function entryOf(src: string | null, scan: IconScan | null): SiteEntry {
   return { src, scan, colors: scan?.palette ? colorsOf(scan.palette, scan.lightGlyph) : null }
@@ -155,7 +198,7 @@ function entryOf(src: string | null, scan: IconScan | null): SiteEntry {
 function hostKey(url: string): string {
   try {
     const u = new URL(url)
-    if (/(^|\.)google\.[a-z.]+$/.test(u.hostname) && u.pathname.startsWith('/maps')) return 'maps.google.com'
+    if (u.protocol === 'https:' && isGoogleHost(u.hostname) && u.pathname.startsWith('/maps')) return 'maps.google.com'
     return u.hostname.replace(/^www\./, '')
   } catch {
     return url
@@ -163,16 +206,16 @@ function hostKey(url: string): string {
 }
 
 async function load(url: string, key: string): Promise<void> {
-  const src = await window.masaki.favicon(url)
+  const src = await window.masaki.favicon(url).catch(() => null)
   // Значок и его цвета показываем вместе: иначе светлый значок мигнёт белым на белом.
-  sites.set(key, entryOf(src, src ? await scanIcon(src) : null))
-  notify()
+  lruSet(sites, key, entryOf(src, src ? await scanIcon(src) : null), SITE_CACHE_CAP)
+  notifyKey(siteListeners, key)
 }
 
 // Сайт показал во вкладке свой значок — обновляем плитки этого сайта.
 window.masaki.onFaviconUpdated((host) => {
   sites.delete(host)
-  notify()
+  notifyKey(siteListeners, host)
 })
 
 // Тема Masaki переключается на лету, а SVG-значки умеют выглядеть по-разному (prefers-color-scheme):
@@ -182,15 +225,15 @@ async function rescanAll(): Promise<void> {
     [...sites.entries()].map(async ([key, entry]) => {
       if (!entry?.src) return
       const scan = await scanIcon(entry.src)
-      if (sites.get(key) === entry) sites.set(key, entryOf(entry.src, scan))
+      if (sites.get(key) === entry) lruSet(sites, key, entryOf(entry.src, scan), SITE_CACHE_CAP)
     })
   )
-  notify()
+  notifyAll(siteListeners)
 }
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   void rescanAll()
   glyphs.clear()
-  glyphListeners.forEach((fn) => fn())
+  notifyAll(glyphListeners)
 })
 
 // ---------- Значок вкладки: светлый глиф ----------
@@ -199,30 +242,29 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
 // Значок вкладки — адрес чужой картинки, canvas её пикселей без CORS не отдаст: берём копию data: у main.
 
 const glyphs = new Map<string, boolean | null>()
-const glyphListeners = new Set<() => void>()
+const glyphListeners = new Map<string, Set<() => void>>()
 
 async function scanGlyph(src: string): Promise<void> {
   const data = src.startsWith('data:') ? src : await window.masaki.faviconData(src).catch(() => null)
-  glyphs.set(src, data ? (await scanIcon(data)).lightGlyph : false)
-  glyphListeners.forEach((fn) => fn())
+  lruSet(glyphs, src, data ? (await scanIcon(data)).lightGlyph : false, GLYPH_CACHE_CAP)
+  notifyKey(glyphListeners, src)
 }
 
 /** Светлый ли значок на прозрачном фоне — тогда под ним нужен тёмный кружок. */
 export function useLightGlyph(src: string | undefined): boolean {
   const [, force] = useState(0)
   useEffect(() => {
+    if (!src) return
     const fn = (): void => force((n) => n + 1)
-    glyphListeners.add(fn)
-    return () => {
-      glyphListeners.delete(fn)
-    }
-  }, [])
+    return subscribeKey(glyphListeners, src, fn)
+  }, [src])
+  const hasGlyph = !!src && glyphs.has(src)
   useEffect(() => {
     if (!src || glyphs.has(src)) return
-    glyphs.set(src, null)
+    lruSet(glyphs, src, null, GLYPH_CACHE_CAP)
     void scanGlyph(src)
-  })
-  return !!src && glyphs.get(src) === true
+  }, [src, hasGlyph])
+  return !!src && lruGet(glyphs, src) === true
 }
 
 /** Цвета самого значка (без выбранного цвета): для кружка «Авто» в меню плитки. */
@@ -239,18 +281,16 @@ export function useSiteIcon(url: string, color?: string): { src: string | null; 
   const [, force] = useState(0)
   useEffect(() => {
     const fn = (): void => force((n) => n + 1)
-    listeners.add(fn)
-    return () => {
-      listeners.delete(fn)
-    }
-  }, [])
+    return subscribeKey(siteListeners, key, fn)
+  }, [key])
+  const hasSite = sites.has(key)
   useEffect(() => {
     if (!sites.has(key)) {
-      sites.set(key, null)
+      lruSet(sites, key, null, SITE_CACHE_CAP)
       void load(url, key)
     }
-  })
-  const entry = sites.get(key) ?? null
+  }, [url, key, hasSite])
+  const entry = lruGet(sites, key) ?? null
   const src = entry && !entry.scan?.broken ? entry.src : null
   const colors = isTileColor(color) ? tileColorsFor(color, !!entry?.scan?.lightGlyph) : (entry?.colors ?? null)
   return { src, colors }
@@ -259,31 +299,43 @@ export function useSiteIcon(url: string, color?: string): { src: string | null; 
 // ---------- Обложка мини-плеера ----------
 // Загружаем картинку через main; цвета плеера остаются из общей темы Masaki.
 
-const artCache = new Map<string, string | null>()
-const artListeners = new Set<() => void>()
+interface ArtEntry {
+  src: string | null
+  pending?: boolean
+  retryAfter?: number
+}
+
+const artCache = new Map<string, ArtEntry>()
+const artListeners = new Map<string, Set<() => void>>()
 
 async function loadArt(url: string): Promise<void> {
   const src = await window.masaki.mediaArt(url).catch(() => null)
-  artCache.set(url, src)
-  artListeners.forEach((fn) => fn())
+  if (src) {
+    lruSet(artCache, url, { src }, ART_CACHE_CAP)
+  } else {
+    // Временный сетевой сбой не кешируем навсегда: после паузы повторим загрузку.
+    lruSet(artCache, url, { src: null, retryAfter: Date.now() + ART_FAIL_COOLDOWN_MS }, ART_CACHE_CAP)
+  }
+  notifyKey(artListeners, url)
 }
 
 /** Обложка картинкой data:; пока грузится — null. */
 export function useMediaArt(url: string | undefined): string | null {
   const [, force] = useState(0)
   useEffect(() => {
+    if (!url) return
     const fn = (): void => force((n) => n + 1)
-    artListeners.add(fn)
-    return () => {
-      artListeners.delete(fn)
-    }
-  }, [])
+    return subscribeKey(artListeners, url, fn)
+  }, [url])
   useEffect(() => {
-    if (!url || artCache.has(url)) return
-    // Кэш не растёт без конца: обложек за вечер набирается много.
-    if (artCache.size > 60) artCache.delete(artCache.keys().next().value!)
-    artCache.set(url, null)
+    if (!url) return
+    const entry = artCache.get(url)
+    if (entry) {
+      if (entry.src || entry.pending) return
+      if (entry.retryAfter && Date.now() < entry.retryAfter) return
+    }
+    lruSet(artCache, url, { src: null, pending: true }, ART_CACHE_CAP)
     void loadArt(url)
   }, [url])
-  return url ? (artCache.get(url) ?? null) : null
+  return url ? (lruGet(artCache, url)?.src ?? null) : null
 }

@@ -5,16 +5,60 @@
 //   3) перехваченный сетью поток (.m3u8 / .mpd / .mp4), сопоставленный с poster/вкладкой.
 // Загрузка живёт в общем списке загрузок Masaki (кольцо прогресса, отмена, история, «открыть»).
 
-import type { WebContents, WebFrameMain } from 'electron'
+import type { Session, WebContents, WebFrameMain } from 'electron'
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import type { CopiedInfo, PageVideoHint } from '../shared/types'
-import { getDownloadDir, startCustomDownload, uniqueDownloadPath, type CustomDownloadHandle } from './downloads'
+import { getDownloadDir, startCustomDownload, type CustomDownloadHandle } from './downloads'
 import { buildRefererCandidates, fetchWithSession, type SessionFetchResponse } from './sessionFetch'
-import { ensureYtDlp, generalRelayFor, siteCookieFile, ytdlpDir } from './ytdlp'
+import { ensureYtDlp, generalRelayFor, killProcessTree, siteCookieFile, trackChild, trackTempFile, ytdlpDir } from './ytdlp'
+
+const CHUNK_IDLE_TIMEOUT_MS = 30_000
+const BLOB_TIMEOUT_MS = 30_000
+const MAX_BLOB_BYTES = 64 * 1024 * 1024
+const YTDLP_MAX_TIMEOUT_MS = 15 * 60_000
+
+const pathKey = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p)
+const inFlightPaths = new Set<string>()
+
+/** Выбрать уникальный целевой путь в зафиксированной папке загрузок и зарезервировать его до завершения записи. */
+function reserveUniquePath(dir: string, name: string): { filePath: string; release: () => void } {
+  const ext = path.extname(name)
+  const base = path.basename(name, ext)
+  let candidate = path.join(dir, name)
+  for (let i = 1; fs.existsSync(candidate) || inFlightPaths.has(pathKey(candidate)); i++) {
+    candidate = path.join(dir, `${base} (${i})${ext}`)
+  }
+  const key = pathKey(candidate)
+  inFlightPaths.add(key)
+  let released = false
+  return {
+    filePath: candidate,
+    release: () => {
+      if (released) return
+      released = true
+      inFlightPaths.delete(key)
+    }
+  }
+}
+
+/** Перемещение файла с откатом на копирование+удаление при EXDEV (смена диска) или блокировке. */
+async function moveFile(src: string, dst: string): Promise<void> {
+  try {
+    await fs.promises.rename(src, dst)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'EXDEV' || code === 'EPERM' || code === 'EACCES') {
+      await fs.promises.copyFile(src, dst)
+      await fs.promises.rm(src, { force: true }).catch(() => undefined)
+      return
+    }
+    throw err
+  }
+}
 
 export interface SniffedMedia {
   url: string
@@ -189,7 +233,9 @@ function findFrame(contents: WebContents, frameUrl: string): WebFrameMain | null
 
 /** Прямое потоковое скачивание файла видео через сессию вкладки (или defaultSession + куки при webRequest-расширениях). */
 async function downloadDirectStream(
-  contents: WebContents,
+  ses: Session,
+  ua: string,
+  downloadDir: string,
   url: string,
   referer: string,
   baseName: string,
@@ -197,7 +243,6 @@ async function downloadDirectStream(
   signal: AbortSignal
 ): Promise<{ path: string; size: number; mime: string } | null> {
   const referers = buildRefererCandidates(url, referer)
-  const ua = contents.getUserAgent()
 
   let res: SessionFetchResponse | null = null
   for (const ref of referers) {
@@ -206,7 +251,7 @@ async function downloadDirectStream(
       if (ua) headers['User-Agent'] = ua
       if (ref) headers.Referer = ref
 
-      const r = await fetchWithSession(contents.session, url, {
+      const r = await fetchWithSession(ses, url, {
         headers,
         timeoutMs: 20_000,
         signal
@@ -233,67 +278,130 @@ async function downloadDirectStream(
   }
   const total = res.contentLength
   const ext = extFromMimeOrUrl(ct, url)
-  const finalPath = uniqueDownloadPath(baseName + ext)
-  const partPath = finalPath + '.masakipart'
+  const reserved = reserveUniquePath(downloadDir, baseName + ext)
+  const finalPath = reserved.filePath
+  const partPath = `${finalPath}.${crypto.randomBytes(6).toString('hex')}.masakipart`
+  const untrackPart = trackTempFile(partPath)
   const mime = ct.startsWith('video/') ? ct : mimeFromExt(ext)
   dl.update({ filename: path.basename(finalPath), filePath: finalPath, total, mime })
 
   const out = fs.createWriteStream(partPath)
+  let streamError: Error | null = null
+  out.on('error', (err) => {
+    streamError = err
+  })
   const reader = res.body.getReader()
   let received = 0
+
+  const readChunkWithTimeout = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('таймаут потока видео')), CHUNK_IDLE_TIMEOUT_MS)
+          timer.unref?.()
+        })
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   try {
     for (;;) {
       if (signal.aborted) throw new Error('отменено')
-      const { done, value } = await reader.read()
+      if (streamError) throw streamError
+      const { done, value } = await readChunkWithTimeout()
       if (done) break
       if (!value || !value.length) continue
       const buf = Buffer.from(value)
       if (!out.write(buf)) {
         await new Promise<void>((resolve, reject) => {
-          out.once('drain', resolve)
-          out.once('error', reject)
+          const onDrain = (): void => {
+            out.off('error', onErr)
+            resolve()
+          }
+          const onErr = (err: Error): void => {
+            out.off('drain', onDrain)
+            reject(err)
+          }
+          out.once('drain', onDrain)
+          out.once('error', onErr)
         })
       }
       received += buf.length
       dl.update({ received, total })
     }
+    if (streamError) throw streamError
     await new Promise<void>((resolve, reject) => {
       out.end(() => resolve())
       out.once('error', reject)
     })
     if (received < 1024) {
-      fs.rmSync(partPath, { force: true })
+      try {
+        fs.rmSync(partPath, { force: true })
+      } catch {
+        // игнорируем
+      }
       return null
     }
-    fs.renameSync(partPath, finalPath)
+    await moveFile(partPath, finalPath)
     return { path: finalPath, size: received, mime }
   } catch (e) {
     out.destroy()
     res.cancel()
     await reader.cancel().catch(() => undefined)
-    fs.rmSync(partPath, { force: true })
+    try {
+      fs.rmSync(partPath, { force: true })
+    } catch {
+      // игнорируем
+    }
     if (signal.aborted) throw e
     return null
+  } finally {
+    untrackPart()
+    reserved.release()
   }
 }
 
 /** Обычный (не MSE) blob: URL — например, Telegram Web или предпросмотр файла прямо во вкладке. */
 async function downloadPlainBlob(
   contents: WebContents,
+  downloadDir: string,
   blobUrl: string,
   frameUrl: string,
   baseName: string,
-  dl: CustomDownloadHandle
+  dl: CustomDownloadHandle,
+  signal: AbortSignal
 ): Promise<{ path: string; size: number; mime: string } | null> {
+  if (signal.aborted || contents.isDestroyed()) return null
   const frame = findFrame(contents, frameUrl)
   if (!frame) return null
+  let reserved: { filePath: string; release: () => void } | null = null
   try {
     // Для MediaSource-блобов (YouTube, Pinterest HLS) fetch мгновенно отклоняет с TypeError — без задержек.
-    const res = (await frame.executeJavaScript(
-      `((u) => fetch(u).then(async (r) => {
+    const res = await new Promise<{ data: string; type: string } | null>((resolve) => {
+      let settled = false
+      const done = (v: { data: string; type: string } | null): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onCancel)
+        if (!contents.isDestroyed()) contents.removeListener('destroyed', onCancel)
+        resolve(v)
+      }
+      const onCancel = (): void => done(null)
+      const timer = setTimeout(onCancel, BLOB_TIMEOUT_MS)
+      timer.unref?.()
+      signal.addEventListener('abort', onCancel, { once: true })
+      contents.once('destroyed', onCancel)
+      void frame
+        .executeJavaScript(
+          `((u) => fetch(u, { signal: AbortSignal.timeout(20000) }).then(async (r) => {
         if (!r.ok) return null;
         const b = await r.blob();
-        if (!b || b.size < 1024 || b.size > ${120 * 1024 * 1024}) return null;
+        if (!b || b.size < 1024 || b.size > ${MAX_BLOB_BYTES}) return null;
         const data = await new Promise((resolve) => {
           const fr = new FileReader();
           fr.onload = () => resolve(typeof fr.result === 'string' ? fr.result : null);
@@ -302,26 +410,34 @@ async function downloadPlainBlob(
         });
         return data ? { data, type: b.type || 'video/mp4' } : null;
       }).catch(() => null))(${JSON.stringify(blobUrl)})`
-    )) as { data: string; type: string } | null
-    if (!res?.data) return null
+        )
+        .then((val) => done((val as { data: string; type: string } | null) ?? null))
+        .catch(() => done(null))
+    })
+    if (signal.aborted || !res?.data) return null
     const idx = res.data.indexOf(',')
     if (idx < 0) return null
     const bytes = Buffer.from(res.data.slice(idx + 1), 'base64')
-    if (bytes.length < 1024) return null
+    if (bytes.length < 1024 || bytes.length > MAX_BLOB_BYTES) return null
     const ext = extFromMimeOrUrl(res.type, '')
-    const finalPath = uniqueDownloadPath(baseName + ext)
-    fs.writeFileSync(finalPath, bytes)
+    reserved = reserveUniquePath(downloadDir, baseName + ext)
+    const finalPath = reserved.filePath
+    await fs.promises.writeFile(finalPath, bytes)
     const mime = res.type.startsWith('video/') ? res.type : mimeFromExt(ext)
     dl.update({ filename: path.basename(finalPath), filePath: finalPath, received: bytes.length, total: bytes.length, mime })
     return { path: finalPath, size: bytes.length, mime }
   } catch {
     return null
+  } finally {
+    reserved?.release()
   }
 }
 
 /** Скачать видео через встроенный yt-dlp (поддерживает Pinterest, YouTube, Reels, X, Reddit, HLS, DASH…). */
 async function downloadViaYtDlp(
-  contents: WebContents,
+  ses: Session,
+  ua: string,
+  downloadDir: string,
   targetUrl: string,
   referer: string,
   baseName: string,
@@ -329,61 +445,77 @@ async function downloadViaYtDlp(
   registerChild: (child: ChildProcess | null) => void,
   signal: AbortSignal
 ): Promise<{ path: string; size: number; mime: string }> {
-  if (signal.aborted) throw new Error('отменено')
-  const exe = await ensureYtDlp()
-  if (signal.aborted) throw new Error('отменено')
-
-  const loopback = isLoopbackUrl(targetUrl)
-  const ses = contents.session
-  const proxy = loopback ? null : await generalRelayFor(ses)
-  const cookies = loopback ? null : await siteCookieFile(ses, [targetUrl, referer])
-  const stageDir = path.join(getDownloadDir(), `.masaki-video-${crypto.randomBytes(6).toString('hex')}`)
-  fs.mkdirSync(stageDir, { recursive: true })
-
-  const ffmpeg = hasFfmpeg()
-  const formatArgs = ffmpeg
-    ? ['-f', 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b', '--merge-output-format', 'mp4']
-    : ['-f', 'best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]/best[ext=mp4]/best', '--downloader', 'm3u8:native']
-
-  const args = [
-    '--ignore-config',
-    '--no-playlist',
-    '--no-warnings',
-    '--newline',
-    '--socket-timeout',
-    '20',
-    '--retries',
-    '3',
-    '--fragment-retries',
-    '5',
-    ...formatArgs,
-    '--js-runtimes',
-    `node:${process.execPath}`,
-    '--cache-dir',
-    path.join(ytdlpDir(), 'cache'),
-    '--progress-template',
-    'download:MASAKI_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s',
-    '--print',
-    'after_move:MASAKI_FILE|%(filepath)s',
-    '-o',
-    path.join(stageDir, 'video.%(ext)s'),
-    ...(proxy ? ['--proxy', proxy] : []),
-    ...(cookies ? ['--cookies', cookies] : []),
-    ...(/^https?:/i.test(referer) ? ['--referer', referer] : []),
-    '--user-agent',
-    contents.getUserAgent(),
-    '--',
-    targetUrl
-  ]
+  let cookies: string | null = null
+  let untrackCookies: (() => void) | null = null
+  let stageDir: string | null = null
+  let untrackStage: (() => void) | null = null
+  let reserved: { filePath: string; release: () => void } | null = null
 
   try {
+    if (signal.aborted) throw new Error('отменено')
+    const exe = await ensureYtDlp()
+    if (signal.aborted) throw new Error('отменено')
+
+    const loopback = isLoopbackUrl(targetUrl)
+    const proxy = loopback ? null : await generalRelayFor(ses)
+    if (signal.aborted) throw new Error('отменено')
+    cookies = loopback ? null : await siteCookieFile(ses, [targetUrl, referer])
+    if (cookies) untrackCookies = trackTempFile(cookies)
+    if (signal.aborted) throw new Error('отменено')
+
+    stageDir = path.join(downloadDir, `.masaki-video-${crypto.randomBytes(6).toString('hex')}`)
+    fs.mkdirSync(stageDir, { recursive: true })
+    untrackStage = trackTempFile(stageDir)
+
+    const ffmpeg = hasFfmpeg()
+    const formatArgs = ffmpeg
+      ? ['-f', 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b', '--merge-output-format', 'mp4']
+      : ['-f', 'best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]/best[ext=mp4]/best', '--downloader', 'm3u8:native']
+
+    const args = [
+      '--ignore-config',
+      '--no-playlist',
+      '--no-warnings',
+      '--newline',
+      '--socket-timeout',
+      '20',
+      '--retries',
+      '3',
+      '--fragment-retries',
+      '5',
+      ...formatArgs,
+      '--js-runtimes',
+      `node:${process.execPath}`,
+      '--cache-dir',
+      path.join(ytdlpDir(), 'cache'),
+      '--progress-template',
+      'download:MASAKI_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s',
+      '--print',
+      'after_move:MASAKI_FILE|%(filepath)s',
+      '-o',
+      path.join(stageDir, 'video.%(ext)s'),
+      ...(proxy ? ['--proxy', proxy] : []),
+      ...(cookies ? ['--cookies', cookies] : []),
+      ...(/^https?:/i.test(referer) ? ['--referer', referer] : []),
+      ...(ua ? ['--user-agent', ua] : []),
+      '--',
+      targetUrl
+    ]
+
+    const activeStageDir = stageDir
     const resultFile = await new Promise<string>((resolve, reject) => {
       if (signal.aborted) return reject(new Error('отменено'))
-      const child = spawn(exe, args, { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true })
+      const child = spawn(exe, args, {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        windowsHide: true,
+        detached: process.platform !== 'win32'
+      })
+      const untrackChild = trackChild(child)
       registerChild(child)
       let outBuf = ''
       let errBuf = ''
       let printedFile = ''
+      let timedOut = false
 
       const parseLine = (line: string): void => {
         const trimmed = line.trim()
@@ -408,29 +540,35 @@ async function downloadViaYtDlp(
         errBuf += chunk.toString('utf8')
       })
       const onAbort = (): void => {
-        try {
-          child.kill()
-        } catch {
-          // уже завершился
-        }
+        killProcessTree(child)
       }
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true
+        killProcessTree(child)
+      }, YTDLP_MAX_TIMEOUT_MS)
+      timeoutTimer.unref?.()
       signal.addEventListener('abort', onAbort, { once: true })
       child.on('error', (e) => {
+        clearTimeout(timeoutTimer)
         signal.removeEventListener('abort', onAbort)
+        untrackChild()
         registerChild(null)
         reject(e)
       })
       child.on('close', (code) => {
+        clearTimeout(timeoutTimer)
         signal.removeEventListener('abort', onAbort)
+        untrackChild()
         registerChild(null)
         if (outBuf) parseLine(outBuf)
         if (signal.aborted) return reject(new Error('отменено'))
+        if (timedOut) return reject(new Error('превышено время скачивания видео'))
         if (code === 0) {
           if (printedFile && fs.existsSync(printedFile)) return resolve(printedFile)
           const files = fs
-            .readdirSync(stageDir)
+            .readdirSync(activeStageDir)
             .filter((f) => !f.endsWith('.part') && !f.endsWith('.ytdl'))
-            .map((f) => path.join(stageDir, f))
+            .map((f) => path.join(activeStageDir, f))
           if (files.length) return resolve(files[0])
         }
         const errLine =
@@ -443,14 +581,30 @@ async function downloadViaYtDlp(
     })
 
     const ext = path.extname(resultFile) || '.mp4'
-    const finalPath = uniqueDownloadPath(baseName + ext)
-    fs.renameSync(resultFile, finalPath)
-    const size = fs.statSync(finalPath).size
+    reserved = reserveUniquePath(downloadDir, baseName + ext)
+    const finalPath = reserved.filePath
+    await moveFile(resultFile, finalPath)
+    const size = (await fs.promises.stat(finalPath)).size
     return { path: finalPath, size, mime: mimeFromExt(ext) }
   } finally {
     registerChild(null)
-    if (cookies) fs.rmSync(cookies, { force: true })
-    fs.rmSync(stageDir, { recursive: true, force: true })
+    reserved?.release()
+    if (cookies) {
+      try {
+        fs.rmSync(cookies, { force: true })
+      } catch {
+        // игнорируем
+      }
+      untrackCookies?.()
+    }
+    if (stageDir) {
+      try {
+        fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      } catch {
+        // игнорируем
+      }
+      untrackStage?.()
+    }
   }
 }
 
@@ -464,7 +618,14 @@ export async function downloadPageVideo(
   onToast: (c: CopiedInfo) => void
 ): Promise<boolean> {
   if (contents.isDestroyed()) return false
-  const pageUrl = hint.pageUrl || contents.getURL()
+  // Фиксируем контекст вкладки и папку загрузок до первого await — закрытие вкладки или смена настроек не сломает процесс.
+  const ses = contents.session
+  const ua = contents.getUserAgent()
+  const initialUrl = contents.getURL()
+  const downloadDir = getDownloadDir()
+  const wcId = contents.id
+
+  const pageUrl = hint.pageUrl || initialUrl
   const hostFallback = (() => {
     try {
       return new URL(hint.linkUrl || pageUrl).hostname.replace(/^www\./, '') + ' video'
@@ -482,14 +643,10 @@ export async function downloadPageVideo(
     url: displayUrl,
     pageUrl: hint.linkUrl || pageUrl,
     mime: 'video/mp4',
-    wcId: contents.id,
+    wcId,
     onCancel: () => {
       controller.abort()
-      try {
-        activeChild?.kill()
-      } catch {
-        // уже завершён
-      }
+      killProcessTree(activeChild)
     }
   })
 
@@ -503,14 +660,18 @@ export async function downloadPageVideo(
 
   try {
     // 0. Локальный файл (file:// — только если сама страница открыта по file://).
-    if (hint.src.startsWith('file:') && (pageUrl.startsWith('file:') || contents.getURL().startsWith('file:'))) {
+    if (hint.src.startsWith('file:') && (pageUrl.startsWith('file:') || initialUrl.startsWith('file:'))) {
       const srcPath = fileURLToPath(hint.src)
       if (fs.existsSync(srcPath)) {
         const ext = path.extname(srcPath) || '.mp4'
-        const finalPath = uniqueDownloadPath(baseName + ext)
-        await fs.promises.copyFile(srcPath, finalPath)
-        const size = (await fs.promises.stat(finalPath)).size
-        return finish({ path: finalPath, size, mime: mimeFromExt(ext) })
+        const reserved = reserveUniquePath(downloadDir, baseName + ext)
+        try {
+          await fs.promises.copyFile(srcPath, reserved.filePath)
+          const size = (await fs.promises.stat(reserved.filePath)).size
+          return finish({ path: reserved.filePath, size, mime: mimeFromExt(ext) })
+        } finally {
+          reserved.release()
+        }
       }
     }
 
@@ -520,26 +681,26 @@ export async function downloadPageVideo(
       if (controller.signal.aborted) return false
       if (HLS_EXT.test(u) || DASH_EXT.test(u)) {
         try {
-          return finish(await downloadViaYtDlp(contents, u, pageUrl, baseName, dl, (c) => (activeChild = c), controller.signal))
+          return finish(await downloadViaYtDlp(ses, ua, downloadDir, u, pageUrl, baseName, dl, (c) => (activeChild = c), controller.signal))
         } catch (e) {
           if (controller.signal.aborted) return false
           lastError = (e as Error).message
         }
       } else {
-        const direct = await downloadDirectStream(contents, u, pageUrl, baseName, dl, controller.signal)
+        const direct = await downloadDirectStream(ses, ua, downloadDir, u, pageUrl, baseName, dl, controller.signal)
         if (direct) return finish(direct)
       }
     }
 
     // 2. Обычный blob: (не MediaSource) — Telegram Web, локальные редакторы, предпросмотр файлов.
     if (hint.src.startsWith('blob:')) {
-      const blobRes = await downloadPlainBlob(contents, hint.src, hint.pageUrl, baseName, dl)
+      const blobRes = await downloadPlainBlob(contents, downloadDir, hint.src, hint.pageUrl, baseName, dl, controller.signal)
       if (blobRes) return finish(blobRes)
     }
 
     // 3. Перехваченные сетью медиа-потоки этой вкладки, отсортированные по совпадению с обложкой и типу.
     const tokens = idTokens(hint.poster)
-    const sniffed = [...(tabMedia.get(contents.id) ?? [])]
+    const sniffed = [...(tabMedia.get(wcId) ?? [])]
       .map((item) => {
         const posterMatch = tokens.some((t) => item.url.includes(t))
         let score = posterMatch ? 1000 : 0
@@ -554,7 +715,7 @@ export async function downloadPageVideo(
     // Если среди перехваченных уже есть прямой MP4/WebM точно от этой обложки (часто на Pinterest) — качаем мгновенно.
     const exactFile = sniffed.find((s) => s.posterMatch && s.item.kind === 'file')
     if (exactFile) {
-      const direct = await downloadDirectStream(contents, exactFile.item.url, pageUrl, baseName, dl, controller.signal)
+      const direct = await downloadDirectStream(ses, ua, downloadDir, exactFile.item.url, pageUrl, baseName, dl, controller.signal)
       if (direct) return finish(direct)
     }
 
@@ -573,7 +734,7 @@ export async function downloadPageVideo(
     for (const u of pageCandidates) {
       if (controller.signal.aborted) return false
       try {
-        return finish(await downloadViaYtDlp(contents, u, pageUrl, baseName, dl, (c) => (activeChild = c), controller.signal))
+        return finish(await downloadViaYtDlp(ses, ua, downloadDir, u, pageUrl, baseName, dl, (c) => (activeChild = c), controller.signal))
       } catch (e) {
         if (controller.signal.aborted) return false
         lastError = (e as Error).message
@@ -584,11 +745,11 @@ export async function downloadPageVideo(
     for (const { item } of sniffed.slice(0, 4)) {
       if (controller.signal.aborted) return false
       if (item.kind === 'file') {
-        const direct = await downloadDirectStream(contents, item.url, pageUrl, baseName, dl, controller.signal)
+        const direct = await downloadDirectStream(ses, ua, downloadDir, item.url, pageUrl, baseName, dl, controller.signal)
         if (direct) return finish(direct)
       } else {
         try {
-          return finish(await downloadViaYtDlp(contents, item.url, pageUrl, baseName, dl, (c) => (activeChild = c), controller.signal))
+          return finish(await downloadViaYtDlp(ses, ua, downloadDir, item.url, pageUrl, baseName, dl, (c) => (activeChild = c), controller.signal))
         } catch (e) {
           if (controller.signal.aborted) return false
           lastError = (e as Error).message

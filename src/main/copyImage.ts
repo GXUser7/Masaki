@@ -10,6 +10,8 @@ import { fileURLToPath } from 'url'
 import { buildRefererCandidates, fetchWithSession, type SessionFetchResponse } from './sessionFetch'
 
 const MAX_BYTES = 40 * 1024 * 1024
+/** Порог для передачи base64 в renderer executeJavaScript, чтобы не гонять по IPC десятки мегабайт. */
+const MAX_DECODE_IPC_BYTES = 16 * 1024 * 1024
 const FETCH_TIMEOUT = 10_000
 const IMAGE_ACCEPT = 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8'
 const DECODABLE_MIMES = new Set([
@@ -69,12 +71,27 @@ async function decodeBytes(bytes: Buffer, mimeHint: string, hostWin: BrowserWind
   if (!direct.isEmpty()) return direct
 
   const mime = (sniffMime(bytes) || mimeHint.split(';')[0].trim().toLowerCase()).toLowerCase()
-  if (!DECODABLE_MIMES.has(mime) || !hostWin || hostWin.isDestroyed()) return null
+  if (!DECODABLE_MIMES.has(mime) || bytes.length > MAX_DECODE_IPC_BYTES || !hostWin || hostWin.isDestroyed()) return null
 
   const dataUrl = `data:${mime};base64,${bytes.toString('base64')}`
   try {
-    const pngDataUrl = (await hostWin.webContents.executeJavaScript(
-      `((src) => new Promise((resolve) => {
+    const wc = hostWin.webContents
+    const pngDataUrl = await new Promise<string | null>((resolve) => {
+      let settled = false
+      const finish = (v: string | null): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        wc.removeListener('destroyed', onGone)
+        resolve(v)
+      }
+      const onGone = (): void => finish(null)
+      const timer = setTimeout(() => finish(null), 12_000)
+      timer.unref?.()
+      wc.once('destroyed', onGone)
+      void wc
+        .executeJavaScript(
+          `((src) => new Promise((resolve) => {
         const img = new Image();
         const timer = setTimeout(() => resolve(null), 10000);
         const done = (v) => { clearTimeout(timer); resolve(v); };
@@ -82,7 +99,7 @@ async function decodeBytes(bytes: Buffer, mimeHint: string, hostWin: BrowserWind
           try {
             let w = img.naturalWidth || img.width || 512;
             let h = img.naturalHeight || img.height || 512;
-            const maxDim = 8192;
+            const maxDim = 4096;
             if (w > maxDim || h > maxDim) {
               const k = maxDim / Math.max(w, h);
               w = Math.max(1, Math.round(w * k));
@@ -100,7 +117,10 @@ async function decodeBytes(bytes: Buffer, mimeHint: string, hostWin: BrowserWind
         img.onerror = () => done(null);
         img.src = src;
       }))(${JSON.stringify(dataUrl)})`
-    )) as string | null
+        )
+        .then((res) => finish(typeof res === 'string' ? res : null))
+        .catch(() => finish(null))
+    })
     if (!pngDataUrl || pngDataUrl.length < 32) return null
     const decoded = nativeImage.createFromDataURL(pngDataUrl)
     return decoded.isEmpty() ? null : decoded
@@ -188,15 +208,15 @@ async function fetchHttpImage(contents: WebContents, srcURL: string, referer: st
   return null
 }
 
-/** Прочитать blob: картинку или уже загруженный <img> прямо из фрейма вкладки. */
+/** Прочитать blob: картинку или уже загруженный <img> (включая открытые ShadowRoot) прямо из фрейма вкладки. */
 async function readFromFrame(contents: WebContents, srcURL: string, frameURL: string, hostWin: BrowserWindow | null): Promise<Electron.NativeImage | null> {
   const frame = findFrame(contents, frameURL)
   if (!frame) return null
   if (srcURL.startsWith('blob:')) {
     try {
       const dataUrl = (await frame.executeJavaScript(
-        `((u) => fetch(u).then((r) => r.ok ? r.blob() : null).then((b) => {
-          if (!b || b.size > ${MAX_BYTES}) return null;
+        `((u) => fetch(u, { signal: AbortSignal.timeout(10000) }).then((r) => r.ok ? r.blob() : null).then((b) => {
+          if (!b || b.size > ${MAX_DECODE_IPC_BYTES}) return null;
           return new Promise((res) => {
             const fr = new FileReader();
             fr.onload = () => res(typeof fr.result === 'string' ? fr.result : null);
@@ -210,27 +230,94 @@ async function readFromFrame(contents: WebContents, srcURL: string, frameURL: st
       // перейдём к запасному пути
     }
   }
-  // Запасной путь для уже загруженного <img> (если повторный fetch получил 403/404 или одноразовую ссылку).
+  // Запасной путь для уже загруженного <img> (включая Shadow DOM), если повторный fetch получил 403/404 или одноразовую ссылку.
   try {
     const pngDataUrl = (await frame.executeJavaScript(
       `((u) => {
-        const imgs = [...document.querySelectorAll('img')];
-        const im = imgs.find((i) => (i.currentSrc === u || i.src === u) && i.complete && i.naturalWidth > 0);
+        const seen = new Set();
+        const findImg = (root, depth) => {
+          if (!root || depth > 8 || seen.has(root)) return null;
+          seen.add(root);
+          for (const i of root.querySelectorAll('img')) {
+            if ((i.currentSrc === u || i.src === u) && i.complete && i.naturalWidth > 0) return i;
+          }
+          for (const el of root.querySelectorAll('*')) {
+            if (el.shadowRoot) {
+              const hit = findImg(el.shadowRoot, depth + 1);
+              if (hit) return hit;
+            }
+          }
+          return null;
+        };
+        const im = findImg(document, 0);
         if (!im) return null;
         try {
+          let w = im.naturalWidth;
+          let h = im.naturalHeight;
+          const maxDim = 4096;
+          if (w > maxDim || h > maxDim) {
+            const k = maxDim / Math.max(w, h);
+            w = Math.max(1, Math.round(w * k));
+            h = Math.max(1, Math.round(h * k));
+          }
           const c = document.createElement('canvas');
-          c.width = im.naturalWidth;
-          c.height = im.naturalHeight;
+          c.width = w;
+          c.height = h;
           const ctx = c.getContext('2d');
           if (!ctx) return null;
-          ctx.drawImage(im, 0, 0);
-          return c.toDataURL('image/png');
+          ctx.drawImage(im, 0, 0, w, h);
+          const out = c.toDataURL('image/png');
+          return out.length <= ${Math.ceil(MAX_DECODE_IPC_BYTES * 1.4)} ? out : null;
         } catch { return null; }
       })(${JSON.stringify(srcURL)})`
     )) as string | null
     if (!pngDataUrl || pngDataUrl.length < 32) return null
     const img = nativeImage.createFromDataURL(pngDataUrl)
     return img.isEmpty() ? null : img
+  } catch {
+    return null
+  }
+}
+
+/** Найти <img> в точке (x, y) (включая открытые ShadowRoot), чтобы уточнить src/размеры без лишних задержек. */
+async function probeImageAt(
+  contents: WebContents,
+  x: number,
+  y: number,
+  frameURL?: string
+): Promise<{ src: string; width: number; height: number } | null> {
+  const frame = findFrame(contents, frameURL)
+  if (!frame || contents.isDestroyed()) return null
+  try {
+    const z = contents.getZoomFactor() || 1
+    const cx = x / z
+    const cy = y / z
+    const hit = (await Promise.race([
+      frame.executeJavaScript(
+        `((px, py) => {
+          const seen = new Set();
+          const probe = (root, depth) => {
+            if (!root || depth > 8 || seen.has(root)) return null;
+            seen.add(root);
+            let list;
+            try { list = root.elementsFromPoint(px, py); } catch { return null; }
+            for (const el of list) {
+              if (el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0) {
+                return { src: el.currentSrc || el.src || '', width: el.naturalWidth, height: el.naturalHeight };
+              }
+              if (el.shadowRoot && !seen.has(el.shadowRoot)) {
+                const inner = probe(el.shadowRoot, depth + 1);
+                if (inner) return inner;
+              }
+            }
+            return null;
+          };
+          return probe(document, 0);
+        })(${JSON.stringify(cx)}, ${JSON.stringify(cy)})`
+      ),
+      new Promise<null>((r) => setTimeout(() => r(null), 500))
+    ])) as { src: string; width: number; height: number } | null
+    return hit && typeof hit.width === 'number' && typeof hit.height === 'number' ? hit : null
   } catch {
     return null
   }
@@ -326,8 +413,10 @@ export async function copyPageImage(
   onCopied: (img: Electron.NativeImage) => void
 ): Promise<boolean> {
   if (contents.isDestroyed()) return false
-  if (opts.srcURL) {
-    const img = await resolveImageBySrc(contents, opts.srcURL, opts.frameURL ?? '', hostWin)
+  let probed: { src: string; width: number; height: number } | null = null
+  const directSrc = opts.srcURL || ((probed = await probeImageAt(contents, opts.x, opts.y, opts.frameURL))?.src ?? '')
+  if (directSrc) {
+    const img = await resolveImageBySrc(contents, directSrc, opts.frameURL ?? '', hostWin)
     if (img && !img.isEmpty()) {
       const png = img.toPNG()
       if (await writePngClipboard(png)) {
@@ -338,8 +427,19 @@ export async function copyPageImage(
   }
 
   // Запасной путь через Chromium: координаты обязательно целые, иначе Electron бросает TypeError.
-  // Сравниваем SHA-256 буфера до и после, чтобы никогда не выдать старую картинку за новую.
+  // Сравниваем SHA-256 буфера до и после, чтобы не выдать чужую старую картинку за новую,
+  // но при повторном копировании той же картинки с совпадающими размерами не крутим цикл 3 с впустую.
   const prev = await clipboardPngHashAndImage()
+  if (prev && !probed) {
+    probed = await probeImageAt(contents, opts.x, opts.y, opts.frameURL)
+  }
+  const prevSize = prev?.img.getSize()
+  const sameDimsAsPrev =
+    !!prevSize &&
+    !!probed &&
+    Math.abs(prevSize.width - probed.width) <= 1 &&
+    Math.abs(prevSize.height - probed.height) <= 1
+
   const ix = Math.round(opts.x)
   const iy = Math.round(opts.y)
   try {
@@ -347,14 +447,19 @@ export async function copyPageImage(
   } catch {
     return false
   }
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 100))
+  for (let i = 0; i < 25; i++) {
+    await new Promise((r) => setTimeout(r, 60))
     if (contents.isDestroyed()) return false
     const now = await clipboardPngHashAndImage()
     if (!now) continue
-    if (prev && now.hash === prev.hash) continue
-    onCopied(now.img)
-    return true
+    if (!prev || now.hash !== prev.hash) {
+      onCopied(now.img)
+      return true
+    }
+    if (sameDimsAsPrev && i >= 4) {
+      onCopied(now.img)
+      return true
+    }
   }
   return false
 }

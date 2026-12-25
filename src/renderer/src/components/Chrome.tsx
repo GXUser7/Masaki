@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   closeFind,
@@ -15,7 +15,7 @@ import {
 } from '../actions'
 import { shapes } from '../lib/shapes'
 import QRCode from 'qrcode'
-import { hostOf } from '../lib/url'
+import { hostOf, originOf } from '../lib/url'
 import { formatBytes } from '../lib/format'
 import { useReorder } from '../lib/reorder'
 import { favoriteGroups, moveFavoriteGroup, renameFavoriteFolder } from '../lib/favoriteFolders'
@@ -28,7 +28,7 @@ import { actionFor, actionIcon, badgeColor, pressAction, STORE_URL, togglePin, u
 import { tabIdOfWebContents, useStore, wv, type Tab } from '../store'
 import { Icon } from './Icon'
 import { SearchDropHint } from './SearchDropHint'
-import { AddressLabel, Fav, Grain, ProgressRing, ShapeTile, TabFav, useHoverOverPage } from './parts'
+import { AddressLabel, Fav, Grain, ProgressRing, ShapeTile, subscribeCursor, TabFav, useHoverOverPage } from './parts'
 import { LoadFill, MiniPlayer, WinButtons } from './Extras'
 import { openYouCloud } from '../lib/youcloud'
 import { syncHint, syncStatusText } from './SyncSection'
@@ -65,6 +65,7 @@ function useActive(): Tab {
  */
 function AddressBar({ where }: { where: 'side' | 'cap' }): React.JSX.Element {
   const t = useActive()
+  const sidebarCollapsed = useStore((s) => (where === 'side' ? s.settings.sidebarCollapsed : false))
   const fav = useStore((s) => s.settings.favorites.some((f) => f.url === t.url))
   const popoverOpen = useStore((s) => s.popover === 'extensions')
   const { actions, list, tabId } = useExtensions()
@@ -81,7 +82,7 @@ function AddressBar({ where }: { where: 'side' | 'cap' }): React.JSX.Element {
   const barRef = useRef<HTMLDivElement>(null)
   const [barW, setBarW] = useState(264)
   useLayoutEffect(() => {
-    if (where !== 'side') return
+    if (where !== 'side' || sidebarCollapsed) return
     const el = barRef.current
     if (!el) return
     const sync = (): void => {
@@ -91,7 +92,7 @@ function AddressBar({ where }: { where: 'side' | 'cap' }): React.JSX.Element {
     const ro = new ResizeObserver(sync)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [where])
+  }, [where, sidebarCollapsed])
 
   const arrowCount = (web && t.canBack ? 1 : 0) + (web && t.canFwd ? 1 : 0)
   const pinnedCount = shownExt.length
@@ -108,7 +109,11 @@ function AddressBar({ where }: { where: 'side' | 'cap' }): React.JSX.Element {
   const prevRectsRef = useRef<{ h: number; map: Map<string, DOMRect> } | null>(null)
   useLayoutEffect(() => {
     const bar = barRef.current
-    if (where !== 'side' || !bar) return
+    if (where !== 'side' || sidebarCollapsed || !bar) {
+      prevTwoRef.current = null
+      prevRectsRef.current = null
+      return
+    }
     const keys = ['.ad-wrap', '.abar-nav', '.a-ext', '.a-split']
     const snap = (): { h: number; map: Map<string, DOMRect> } => {
       const map = new Map<string, DOMRect>()
@@ -149,7 +154,7 @@ function AddressBar({ where }: { where: 'side' | 'cap' }): React.JSX.Element {
     }
     prevTwoRef.current = twoFloor
     prevRectsRef.current = last
-  })
+  }, [where, sidebarCollapsed, twoFloor, barW, web, t.canBack, t.canFwd, fav, pinnedCount])
 
   const openSiteInfo = (e: React.MouseEvent<HTMLElement>): void => {
     const r = e.currentTarget.getBoundingClientRect()
@@ -436,9 +441,7 @@ function openDownloads(anchor: '.cap-dl' | '.dk-dl' = '.cap-dl'): void {
 }
 
 /** Место списка загрузок в доке: над якорем, по его центру, не за краем окна. В панели — как раньше. */
-function dlPopStyle(): React.CSSProperties | undefined {
-  const anchor = dlAnchor
-  dlAnchor = '.cap-dl'
+function dlPopStyle(anchor: '.cap-dl' | '.dk-dl'): React.CSSProperties | undefined {
   if (!useStore.getState().settings.sidebarCollapsed) return undefined
   const dock = document.querySelector('.capz')
   const el = document.querySelector(`.capz ${anchor}`) ?? document.querySelector('.capz .cap-dl') ?? document.querySelector('.capz .capsule')
@@ -491,17 +494,18 @@ function DockDownloads(): React.JSX.Element | null {
   const list = useRef<HTMLDivElement>(null)
   const more = busy.length > 1
   useEffect(() => {
+    if (!more) setOpen(false)
+  }, [more])
+  useEffect(() => {
     if (!open) return
-    // Уход с острова прямо на страницу окно может не заметить — сверяемся с настоящим курсором.
-    const timer = window.setInterval(async () => {
-      const { x, y } = await window.masaki.cursor()
+    // Уход с острова прямо на страницу окно может не заметить — сверяемся через общий поллер курсора.
+    return subscribeCursor(({ x, y }) => {
       const over = [island.current, list.current].some((el) => {
         const r = el?.getBoundingClientRect()
         return !!r && x >= r.left - 6 && x <= r.right + 6 && y >= r.top - 6 && y <= r.bottom + 6
       })
       if (!over && !island.current?.parentElement?.contains(document.activeElement)) setOpen(false)
-    }, 120)
-    return () => window.clearInterval(timer)
+    })
   }, [open])
   if (!busy.length) return null
   const d = busy[0]
@@ -594,24 +598,38 @@ function GroupHeader({ group, count }: { group: TabGroup; count: number }): Reac
       className={'grp' + (group.collapsed ? ' closed' : '')}
       style={{ '--gc': group.color } as React.CSSProperties}
       onContextMenu={(e) => {
+        if (e.target instanceof HTMLInputElement) return
         e.preventDefault()
         openGroupMenu(e.clientX, e.clientY, group.id, () => setEditing(true))
       }}
     >
       {editing ? (
         <input
+          key={group.id}
           className="grp-in"
           defaultValue={group.name}
-          autoFocus
           aria-label="Название группы"
-          onFocus={(e) => e.currentTarget.select()}
+          ref={(el) => {
+            if (el && !el.dataset.inited) {
+              el.dataset.inited = '1'
+              el.focus()
+              el.select()
+            }
+          }}
           onBlur={(e) => {
+            if (useStore.getState().menu) return
             s().updateGroup(group.id, { name: e.currentTarget.value.trim() || group.name })
             setEditing(false)
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') e.currentTarget.blur()
-            if (e.key === 'Escape') setEditing(false)
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              e.currentTarget.blur()
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              setEditing(false)
+            }
           }}
         />
       ) : (
@@ -647,6 +665,7 @@ function TabList(): React.JSX.Element {
   const dialogs = useStore((s) => s.jsDialogs)
   const s = useStore.getState
   const hover = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(hover.current), [])
   // Вкладки с открытым окном страницы (alert/confirm): страница стоит, пока не ответят — фоновую
   // вкладку помечаем точкой, иначе «зависший» сайт не объяснить.
   const dialogTabs = useMemo(() => new Set(dialogs.map((d) => tabIdOfWebContents(d.wcId)).filter((x): x is string => !!x)), [dialogs])
@@ -745,7 +764,11 @@ function TabList(): React.JSX.Element {
           window.clearTimeout(hover.current)
           if (tab.id === activeId || tab.kind !== 'web') return
           const r = e.currentTarget.getBoundingClientRect()
-          hover.current = window.setTimeout(() => useStore.setState({ preview: { tabId: tab.id, x: r.right + 14, y: r.top } }), 650)
+          hover.current = window.setTimeout(() => {
+            if (useStore.getState().activeId !== tab.id) {
+              useStore.setState({ preview: { tabId: tab.id, x: r.right + 14, y: r.top } })
+            }
+          }, 650)
         }}
         onMouseLeave={() => {
           window.clearTimeout(hover.current)
@@ -758,7 +781,15 @@ function TabList(): React.JSX.Element {
           openTabMenu(e.clientX, e.clientY, tab.id)
         }}
       >
-        <button className="tab-main" title={tab.title} onClick={() => s().activate(tab.id)}>
+        <button
+          className="tab-main"
+          title={tab.title}
+          onClick={() => {
+            window.clearTimeout(hover.current)
+            if (useStore.getState().preview) useStore.setState({ preview: null })
+            s().activate(tab.id)
+          }}
+        >
           <TabFav tab={tab} />
           <span className="tt">{tab.title || hostOf(tab.url)}</span>
           {dialogTabs.has(tab.id) && <i className="dlg-dot" title="Страница ждёт ответа в окне" />}
@@ -810,11 +841,12 @@ function FolderSiteIcon({ item }: { item: { url: string; title: string } }): Rea
   return <Fav favicon={src ?? undefined} url={item.url} title={item.title} />
 }
 
-export function Sidebar(): React.JSX.Element {
+export const Sidebar = memo(function Sidebar(): React.JSX.Element {
   const drop = useSearchDrop()
-  const tabs = useStore((s) => s.tabs)
+  const tabCount = useStore((s) => s.tabs.length)
   const favorites = useStore((s) => s.settings.favorites)
   const themed = useStore((s) => s.settings.favThemed)
+  const hideChrome = useStore((s) => s.settings.sidebarCollapsed || s.cleanView || s.powerMode === 'tray')
   // Избранного может быть много (например, после переноса закладок): сначала видны два ряда.
   const [allFavs, setAllFavs] = useState(false)
   const groups = favoriteGroups(favorites)
@@ -838,15 +870,23 @@ export function Sidebar(): React.JSX.Element {
     s().setSettings({ favorites: moveFavoriteGroup(s().settings.favorites, from, to) })
   })
   useEffect(() => {
-    if (folder && !favorites.some((f) => f.folder === folder.name)) setFolder(null)
+    if (hideChrome) setFolder(null)
+  }, [hideChrome])
+  useEffect(() => {
+    if (folder && !favorites.some((f) => f.folder === folder.name || (f.folder?.trim() && f.folder.trim() === folder.name.trim()))) {
+      setFolder(null)
+    }
   }, [folder, favorites])
   useEffect(() => {
     if (!folder) return
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && !s().menu && !folder.editing) setFolder(null)
+      if (e.key === 'Escape' && !s().menu && !folder.editing) {
+        e.preventDefault()
+        setFolder(null)
+      }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
   }, [folder])
 
   return (
@@ -944,6 +984,7 @@ export function Sidebar(): React.JSX.Element {
           <div
             className="fav-folder-heading"
             onContextMenu={(e) => {
+              if (e.target instanceof HTMLInputElement) return
               e.preventDefault()
               openFavFolderMenu(e.clientX, e.clientY, folder.name, {
                 open: () => setFolder((cur) => (cur ? { ...cur, editing: false } : null)),
@@ -953,14 +994,20 @@ export function Sidebar(): React.JSX.Element {
           >
             {folder.editing ? (
               <input
+                key={folder.name}
                 className="fav-folder-in"
                 defaultValue={folder.name}
                 maxLength={48}
-                autoFocus
                 aria-label="Название группы"
-                onFocus={(e) => e.currentTarget.select()}
+                ref={(el) => {
+                  if (el && !el.dataset.inited) {
+                    el.dataset.inited = '1'
+                    el.focus()
+                    el.select()
+                  }
+                }}
                 onBlur={(e) => {
-                  if (e.currentTarget.dataset.done) return
+                  if (useStore.getState().menu || e.currentTarget.dataset.done) return
                   e.currentTarget.dataset.done = '1'
                   commitFolderRename(e.currentTarget.value)
                 }}
@@ -995,7 +1042,7 @@ export function Sidebar(): React.JSX.Element {
             )}
           </div>
           <div className="favs">
-            {favorites.map((f, index) => f.folder === folder.name && <button key={f.url + index} className="fvt" title={f.title} aria-label={f.title}
+            {favorites.map((f, index) => (f.folder === folder.name || (!!f.folder?.trim() && f.folder.trim() === folder.name.trim())) && <button key={f.url + index} className="fvt" title={f.title} aria-label={f.title}
               onClick={() => { setFolder(null); openFavorite(f.url) }}
               onContextMenu={(e) => {
                 e.preventDefault()
@@ -1010,7 +1057,7 @@ export function Sidebar(): React.JSX.Element {
       </>, document.querySelector('.app') ?? document.body)}
 
       <div className="lbl-row">
-        <span className="lbl">Вкладки · {tabs.length}</span>
+        <span className="lbl">Вкладки · {tabCount}</span>
         <button className="lbl-add halo" aria-label="Новая вкладка" title="Новая вкладка · Ctrl+T" onClick={() => s().newTab()}>
           <Icon name="add" />
         </button>
@@ -1028,7 +1075,7 @@ export function Sidebar(): React.JSX.Element {
       </div>
     </aside>
   )
-}
+})
 
 // ---------- Док (когда боковая свёрнута) ----------
 
@@ -1077,7 +1124,7 @@ function DockTabs({ tiny, morph, hot }: { tiny: boolean; morph: boolean; hot: bo
   const groups = useStore((s) => s.groups)
   const dialogs = useStore((s) => s.jsDialogs)
   const listOpen = useStore((s) => s.popover === 'tabs')
-  const sidebarCollapsed = useStore((s) => s.settings.sidebarCollapsed)
+  const cancelDragCond = useStore((st) => !st.settings.sidebarCollapsed || st.cleanView || st.htmlFullscreen || st.palette.open || st.powerMode === 'tray')
   const s = useStore.getState
   const box = useRef<HTMLDivElement>(null)
   const island = useRef<HTMLDivElement>(null)
@@ -1097,10 +1144,13 @@ function DockTabs({ tiny, morph, hot }: { tiny: boolean; morph: boolean; hot: bo
   const capOverheadRef = useRef(window.masaki.incognito ? 306 : 266)
   const lastCapzWRef = useRef(0)
 
-  useEffect(() => () => cancelDragRef.current?.(), [])
+  useEffect(() => () => {
+    window.clearTimeout(hover.current)
+    cancelDragRef.current?.()
+  }, [])
   useEffect(() => {
-    if (!sidebarCollapsed || tiny) cancelDragRef.current?.()
-  }, [sidebarCollapsed, tiny])
+    if (cancelDragCond || tiny) cancelDragRef.current?.()
+  }, [cancelDragCond, tiny])
 
   // Во время перетекания капсула меняет ширину, и .dk-left (1fr) едет вместе с ней.
   // Если пересчитывать --dk-tw и titled по этим промежуточным кадрам, 2–3 вкладки сначала
@@ -1380,10 +1430,11 @@ function DockTabs({ tiny, morph, hot }: { tiny: boolean; morph: boolean; hot: bo
                 window.clearTimeout(hover.current)
                 if (tiny || drag || tab.id === activeId || tab.kind !== 'web') return
                 const r = e.currentTarget.getBoundingClientRect()
-                hover.current = window.setTimeout(
-                  () => useStore.setState({ preview: { tabId: tab.id, x: r.left + r.width / 2, y: r.top, above: true } }),
-                  650
-                )
+                hover.current = window.setTimeout(() => {
+                  if (useStore.getState().activeId !== tab.id) {
+                    useStore.setState({ preview: { tabId: tab.id, x: r.left + r.width / 2, y: r.top, above: true } })
+                  }
+                }, 650)
               }}
               onMouseLeave={() => {
                 window.clearTimeout(hover.current)
@@ -1394,7 +1445,11 @@ function DockTabs({ tiny, morph, hot }: { tiny: boolean; morph: boolean; hot: bo
                 className="dk-main"
                 title={tiny ? name : `${name}\nТяните вверх из дока — закрыть, вдоль — переставить`}
                 aria-label={name}
-                onClick={() => s().activate(tab.id)}
+                onClick={() => {
+                  window.clearTimeout(hover.current)
+                  if (useStore.getState().preview) useStore.setState({ preview: null })
+                  s().activate(tab.id)
+                }}
               >
                 <TabFav tab={tab} />
                 {dialogs.some((d) => tabIdOfWebContents(d.wcId) === tab.id) && <i className="dlg-dot" title="Страница ждёт ответа в окне" />}
@@ -1469,7 +1524,7 @@ function useMorph(tiny: boolean): boolean {
  * плеер справа — всё в свободном месте и видно сразу. Пока страницу листают вниз, док худеет целиком;
  * наведи — вернётся.
  */
-export function Dock(): React.JSX.Element {
+export const Dock = memo(function Dock(): React.JSX.Element {
   const drop = useSearchDrop()
   const small = useStore((st) => st.capsuleSmall)
   const [ref, hot, enter] = useHoverOverPage()
@@ -1536,7 +1591,7 @@ export function Dock(): React.JSX.Element {
       </div>
     </div>
   )
-}
+})
 
 /** Все вкладки дока («ещё N»): поиск и список; Enter открывает первую найденную. */
 function TabsList({ close }: { close: () => void }): React.JSX.Element {
@@ -1562,7 +1617,10 @@ function TabsList({ close }: { close: () => void }): React.JSX.Element {
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && list[0]) pick(list[0].id)
-            if (e.key === 'Escape') close()
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              close()
+            }
           }}
         />
       </label>
@@ -1594,11 +1652,12 @@ function SiteCookiesButton({ tab }: { tab: Tab }): React.JSX.Element | null {
   if (!site) return null
   const clear = async (): Promise<void> => {
     const view = wv(tab.id)
-    if (!view) return
+    const origin = originOf(tab.url)
+    if (!view || !origin || origin === 'null') return
     setState('busy')
     setMessage('')
     try {
-      const result = await window.masaki.site.clearCookies(view.getWebContentsId(), new URL(tab.url).origin)
+      const result = await window.masaki.site.clearCookies(view.getWebContentsId(), origin)
       setState(result.ok ? 'done' : 'error')
       setMessage(result.ok
         ? `${result.site ?? site} · ${result.reloaded ? 'страница обновлена' : 'куки удалены'}`
@@ -1631,8 +1690,13 @@ const NO_DOWNLOADS: DownloadInfo[] = []
 
 export function Popover(): React.JSX.Element | null {
   const popover = useStore((s) => s.popover)
-  const pinnedKey = useStore((s) => (s.popover === 'extensions' ? s.settings.addons.pinnedExtensions.join(',') : ''))
-  const downloads = useStore((s) => (s.popover === 'downloads' ? s.downloads : NO_DOWNLOADS))
+  if (!popover) return null
+  return <PopoverInner popover={popover} />
+}
+
+function PopoverInner({ popover }: { popover: NonNullable<ReturnType<typeof useStore.getState>['popover']> }): React.JSX.Element {
+  const pinnedKey = useStore((s) => (popover === 'extensions' ? s.settings.addons.pinnedExtensions.join(',') : ''))
+  const downloads = useStore((s) => (popover === 'downloads' ? s.downloads : NO_DOWNLOADS))
   const accounts = useStore((s) => s.accounts)
   const syncSt = useStore((s) => s.sync)
   const qrUrl = useStore((s) => s.qrUrl)
@@ -1640,6 +1704,7 @@ export function Popover(): React.JSX.Element | null {
   const t = useActive()
   const s = useStore.getState
   const [pagePopPos, setPagePopPos] = useState<React.CSSProperties | undefined>(undefined)
+  const [dlPos, setDlPos] = useState<React.CSSProperties | undefined>(undefined)
   useLayoutEffect(() => {
     if (popover !== 'extensions') return
     const sync = (): void => setPagePopPos(extPopStyle())
@@ -1654,14 +1719,22 @@ export function Popover(): React.JSX.Element | null {
       window.removeEventListener('resize', sync)
     }
   }, [popover, pinnedKey, t.canBack, t.canFwd, t.kind, t.url])
-  // Место считается один раз при открытии: прогресс загрузок перерисовывает окно, а оно не должно прыгать.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const dlStyle = useMemo(() => (popover === 'downloads' ? dlPopStyle() : undefined), [popover])
+  // Место списка загрузок считается вне useMemo и обновляется при resize, не прыгая от прогресса загрузок.
+  useLayoutEffect(() => {
+    if (popover !== 'downloads') return
+    const anchor = dlAnchor
+    const sync = (): void => setDlPos(dlPopStyle(anchor))
+    sync()
+    window.addEventListener('resize', sync)
+    return () => {
+      window.removeEventListener('resize', sync)
+      dlAnchor = '.cap-dl'
+    }
+  }, [popover])
   // Файл могли удалить, пока окно было закрыто: «Открыть» для него не должно быть доступно.
   useEffect(() => {
     if (popover === 'downloads') void useStore.getState().loadDownloads()
   }, [popover])
-  if (!popover) return null
   const close = (): void => s().setPopover(null)
   const run = (fn: () => void) => () => {
     close()
@@ -1671,7 +1744,7 @@ export function Popover(): React.JSX.Element | null {
   return (
     <>
       <button className="pop-scrim" aria-label="Закрыть меню" onClick={close} />
-      <div className={'glass pop ' + popover + (popover === 'extensions' ? ' page-pop' : '')} role="menu" style={popover === 'extensions' ? (pagePopPos ?? extPopStyle()) : popover === 'downloads' ? dlStyle : undefined}>
+      <div className={'glass pop ' + popover + (popover === 'extensions' ? ' page-pop' : '')} role="menu" style={popover === 'extensions' ? (pagePopPos ?? extPopStyle()) : popover === 'downloads' ? (dlPos ?? dlPopStyle(dlAnchor)) : undefined}>
         <Grain />
         {popover === 'qr' ? (
           <QrCode url={qrUrl} />
@@ -1724,12 +1797,27 @@ export function Popover(): React.JSX.Element | null {
                 <button
                   className={'mi sy-mi ' + (syncSt?.status ?? '')}
                   title={syncSt?.account ? 'Аккаунт синхронизации: ' + syncSt.account.email : undefined}
-                  onClick={run(() => {
-                    // Ключ уже есть (встроенный или свой) — настраивать нечего — сразу вход; итог (и ошибки) покажут настройки.
+                  onClick={() => {
+                    // Ключ уже есть (встроенный или свой) — настраивать нечего — сразу вход; ошибки показываем сразу.
                     if (syncSt && !syncSt.account && (syncSt.client || syncSt.builtinKey) && syncSt.status !== 'waiting') {
-                      void window.masaki.sync.signIn(false, syncHint(accounts))
-                    } else s().openSettings()
-                  })}
+                      close()
+                      void window.masaki.sync
+                        .signIn(false, syncHint(accounts))
+                        .then((r) => {
+                          if (!r.ok && r.error) {
+                            const st = useStore.getState()
+                            if (st.sync && !st.sync.error) useStore.setState({ sync: { ...st.sync, error: r.error } })
+                            st.showCopied({ title: 'Не удалось войти в синхронизацию', text: r.error })
+                          }
+                        })
+                        .catch(() => {
+                          useStore.getState().showCopied({ title: 'Не удалось войти в синхронизацию', text: 'Попробуйте ещё раз в настройках' })
+                        })
+                    } else {
+                      close()
+                      s().openSettings()
+                    }
+                  }}
                 >
                   <Icon name={syncSt?.status === 'error' || syncSt?.status === 'signin' ? 'warn' : 'sync'} />
                   <span className="sy-mi-t">
@@ -1737,6 +1825,7 @@ export function Popover(): React.JSX.Element | null {
                     <small>{syncSt?.account ? syncStatusText(syncSt) : 'Избранное, история и вкладки на всех компьютерах'}</small>
                   </span>
                 </button>
+                {syncSt?.error && <div className="pop-empty err-text">{syncSt.error}</div>}
               </>
             )}
           </>
@@ -1877,17 +1966,38 @@ export function Popover(): React.JSX.Element | null {
 /** QR-код адреса страницы — как «Создать QR-код» в Chrome. */
 function QrCode({ url }: { url: string }): React.JSX.Element {
   const [src, setSrc] = useState('')
+  const [failed, setFailed] = useState(false)
   useEffect(() => {
-    void QRCode.toDataURL(url, { margin: 1, width: 560, color: { dark: '#1d1b20', light: '#ffffff' } }).then(setSrc)
+    let alive = true
+    setSrc('')
+    setFailed(false)
+    void QRCode.toDataURL(url, { margin: 1, width: 560, color: { dark: '#1d1b20', light: '#ffffff' } })
+      .then((data) => {
+        if (alive) setSrc(data)
+      })
+      .catch(() => {
+        if (alive) setFailed(true)
+      })
+    return () => {
+      alive = false
+    }
   }, [url])
   return (
     <>
       <div className="pop-h">QR-код страницы</div>
-      <div className="qr-box">{src && <img src={src} alt={`QR-код для ${url}`} />}</div>
+      <div className="qr-box">
+        {src ? (
+          <img src={src} alt={`QR-код для ${url}`} />
+        ) : failed ? (
+          <span className="pop-empty">Слишком длинный адрес для QR-кода</span>
+        ) : null}
+      </div>
       <div className="qr-url">{url}</div>
       <button
         className="mi"
+        disabled={!src}
         onClick={() => {
+          if (!src) return
           const a = document.createElement('a')
           a.href = src
           a.download = 'qr-код.png'
@@ -1924,7 +2034,10 @@ export function FindBar(): React.JSX.Element {
         }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') findInPage(find.text, !e.shiftKey, true)
-          if (e.key === 'Escape') closeFind()
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            closeFind()
+          }
         }}
       />
       <span className="find-n">{find.text ? `${find.active}/${find.matches}` : ''}</span>
@@ -1956,15 +2069,32 @@ export function ErrorView({ tab }: { tab: Tab }): React.JSX.Element {
     setMore(false)
     setCert(null)
     if (!isCert) return
-    const view = wv(tab.id)
-    if (!view) return
     let alive = true
-    try {
-      void window.masaki.site.certError(view.getWebContentsId()).then((info) => {
-        if (alive) setCert(info)
-      })
-    } catch {
-      // webview ещё не привязан
+    let fetched = false
+    const el = wv(tab.id) ?? document.querySelector<Electron.WebviewTag>(`webview[data-tab="${tab.id}"]`)
+    const load = (): void => {
+      if (!alive || fetched || !el) return
+      let wcId: number
+      try {
+        wcId = el.getWebContentsId()
+      } catch {
+        return
+      }
+      fetched = true
+      void window.masaki.site
+        .certError(wcId)
+        .then((info) => {
+          if (alive) setCert(info)
+        })
+        .catch(() => undefined)
+    }
+    load()
+    if (!fetched && el) {
+      el.addEventListener('dom-ready', load)
+      return () => {
+        alive = false
+        el.removeEventListener('dom-ready', load)
+      }
     }
     return () => {
       alive = false
@@ -1976,7 +2106,7 @@ export function ErrorView({ tab }: { tab: Tab }): React.JSX.Element {
     try {
       const r = await window.masaki.site.allowCert(e.url)
       if (r.ok) {
-        const view = wv(tab.id)
+        const view = wv(tab.id) ?? document.querySelector<Electron.WebviewTag>(`webview[data-tab="${tab.id}"]`)
         useStore.getState().updateTab(tab.id, { error: undefined, loading: true, certBypassed: true })
         if (view) void view.loadURL(e.url).catch(() => undefined)
       }

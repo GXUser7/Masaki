@@ -8,7 +8,7 @@
 // Отвечаем только вкладкам YouCloud (по фрейму, не со слов страницы) и ходим только к хостам
 // сервисов. Куки YouTube и токены не попадают на страницу: запрос подписывает главный процесс.
 
-import { app, BrowserWindow, ipcMain, session, webContents, type WebContents } from 'electron'
+import { app, BrowserWindow, ipcMain, net, session, webContents, type WebContents } from 'electron'
 import { createHash, randomUUID } from 'crypto'
 import fs from 'fs'
 import path from 'path'
@@ -171,6 +171,190 @@ interface Answer {
   error?: string
 }
 
+const MAX_MEDIA_RELAY_BYTES = 32 * 1024 * 1024
+const MAX_TEXT_RELAY_BYTES = 16 * 1024 * 1024
+const RELAY_TIMEOUT_MS = 45_000
+
+interface RawRelayResponse {
+  status: number
+  statusText: string
+  headers: [string, string][]
+  body: Buffer
+}
+
+async function readFetchBuffer(res: Response, maxBytes: number): Promise<Buffer> {
+  const cl = Number(res.headers.get('content-length')) || 0
+  if (cl > maxBytes) {
+    await res.body?.cancel().catch(() => undefined)
+    throw new Error('response too large')
+  }
+  if (!res.body) return Buffer.alloc(0)
+  const chunks: Buffer[] = []
+  let total = 0
+  const reader = res.body.getReader()
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || !value.length) continue
+      total += value.length
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error('response too large')
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => undefined)
+    throw err
+  }
+  return Buffer.concat(chunks)
+}
+
+/**
+ * Запасной путь через net.request в defaultSession без его cookie-хранилища:
+ * спасает релей YouCloud при баге Electron 44, когда webRequest-расширения ломают ses.fetch() с ERR_FAILED.
+ */
+function netRequestRelay(
+  urlStr: string,
+  opts: { method: string; headers: Record<string, string>; ops?: Ops; body?: string; maxBytes: number; timeoutMs: number }
+): Promise<RawRelayResponse> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const req = net.request({
+      method: opts.method,
+      url: urlStr,
+      session: session.defaultSession,
+      useSessionCookies: false,
+      redirect: 'manual'
+    })
+    const timer = setTimeout(() => {
+      fail(new Error('timeout'))
+      try {
+        req.abort()
+      } catch {
+        // уже завершён
+      }
+    }, opts.timeoutMs)
+    timer.unref?.()
+    const fail = (err: Error): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    }
+    const finalHeaders: Record<string, string> = {}
+    for (const [k, v] of Object.entries(opts.headers)) finalHeaders[k.toLowerCase()] = v
+    if (opts.ops) {
+      for (const [k, v] of Object.entries(opts.ops)) {
+        const lk = k.toLowerCase()
+        if (v == null) delete finalHeaders[lk]
+        else finalHeaders[lk] = v
+      }
+    }
+    for (const [k, v] of Object.entries(finalHeaders)) {
+      if (v) req.setHeader(k, v)
+    }
+    req.on('redirect', (statusCode, _method, redirectUrl, responseHeaders) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      const list: [string, string][] = []
+      for (const [k, v] of Object.entries(responseHeaders ?? {})) {
+        const val = Array.isArray(v) ? v.join(', ') : String(v)
+        list.push([k.toLowerCase(), val])
+      }
+      if (!list.some(([k]) => k === 'location') && redirectUrl) list.push(['location', redirectUrl])
+      try {
+        req.abort()
+      } catch {
+        // уже завершён
+      }
+      resolve({ status: statusCode || 302, statusText: '', headers: list, body: Buffer.alloc(0) })
+    })
+    req.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))))
+    req.on('response', (inc) => {
+      const status = inc.statusCode || 0
+      const statusText = inc.statusMessage || ''
+      const list: [string, string][] = []
+      for (const [k, v] of Object.entries(inc.headers ?? {})) {
+        const val = Array.isArray(v) ? v.join(', ') : String(v)
+        list.push([k.toLowerCase(), val])
+      }
+      const cl = Number(list.find(([k]) => k === 'content-length')?.[1]) || 0
+      if (cl > opts.maxBytes) {
+        try {
+          req.abort()
+        } catch {
+          // уже завершён
+        }
+        fail(new Error('response too large'))
+        return
+      }
+      const chunks: Buffer[] = []
+      let total = 0
+      inc.on('data', (chunk: Buffer) => {
+        if (settled) return
+        total += chunk.length
+        if (total > opts.maxBytes) {
+          try {
+            req.abort()
+          } catch {
+            // уже завершён
+          }
+          fail(new Error('response too large'))
+          return
+        }
+        chunks.push(Buffer.from(chunk))
+      })
+      inc.on('end', () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ status, statusText, headers: list, body: Buffer.concat(chunks) })
+      })
+      inc.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))))
+      inc.on('aborted', () => fail(new Error('aborted')))
+    })
+    if (opts.body !== undefined && opts.method !== 'GET' && opts.method !== 'HEAD') {
+      req.write(opts.body)
+    }
+    req.end()
+  })
+}
+
+async function fetchWithFallback(
+  sesFetchUrl: string,
+  cleanUrl: string,
+  opts: { method: string; headers: Record<string, string>; ops?: Ops; body?: string; maxBytes: number }
+): Promise<RawRelayResponse> {
+  try {
+    const res = await ses().fetch(sesFetchUrl, {
+      method: opts.method,
+      headers: opts.headers,
+      body: opts.method === 'GET' || opts.method === 'HEAD' ? undefined : opts.body,
+      credentials: 'omit',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(RELAY_TIMEOUT_MS)
+    })
+    const body = await readFetchBuffer(res, opts.maxBytes)
+    return { status: res.status, statusText: res.statusText, headers: [...res.headers], body }
+  } catch (err) {
+    const msg = String((err as Error)?.message ?? err)
+    if (msg === 'response too large' || (err as Error)?.name === 'TimeoutError' || (err as Error)?.name === 'AbortError') {
+      throw err
+    }
+    return netRequestRelay(cleanUrl, {
+      method: opts.method,
+      headers: opts.headers,
+      ops: opts.ops,
+      body: opts.body,
+      maxBytes: opts.maxBytes,
+      timeoutMs: RELAY_TIMEOUT_MS
+    })
+  }
+}
+
 async function relay(req: FetchRequest, from: WebContents, redirectsLeft = 3): Promise<Answer> {
   let url: URL
   try {
@@ -185,13 +369,23 @@ async function relay(req: FetchRequest, from: WebContents, redirectsLeft = 3): P
   const method = typeof req.method === 'string' ? req.method.toUpperCase() : 'GET'
   // Плейлист и куски трансляции: браузеру их не взять самому — googlevideo через границу сайтов отвечает
   // только страницам YouTube, а свой HLS Chromium не берёт куски с другого хоста, чем плейлист, без CORS.
-  if (MEDIA.some((d) => url.hostname.endsWith('.' + d))) {
+  if (MEDIA.some((d) => url.hostname === d || url.hostname.endsWith('.' + d))) {
     if (method !== 'GET') return { error: 'only GET' }
     try {
-      const range = typeof req.headers?.range === 'string' ? { range: req.headers.range } : undefined
-      const res = await ses().fetch(url.href, { headers: range, credentials: 'omit', signal: AbortSignal.timeout(45_000) })
-      const body = req.binary ? Buffer.from(await res.arrayBuffer()).toString('base64') : await res.text()
-      return { status: res.status, statusText: res.statusText, headers: [...res.headers], body, base64: !!req.binary }
+      const range: Record<string, string> = typeof req.headers?.range === 'string' ? { range: req.headers.range } : {}
+      const res = await fetchWithFallback(url.href, url.href, { method: 'GET', headers: range, maxBytes: MAX_MEDIA_RELAY_BYTES })
+      const location = res.headers.find(([k]) => k === 'location')?.[1]
+      if (res.status >= 300 && res.status < 400 && location) {
+        if (redirectsLeft <= 0) return { error: 'too many redirects' }
+        const next = new URL(location, url)
+        if (next.protocol !== 'https:' || next.port || next.username || next.password ||
+            !MEDIA.some((d) => next.hostname === d || next.hostname.endsWith('.' + d))) {
+          return { error: `redirect host not allowed: ${next.hostname}` }
+        }
+        return relay({ ...req, url: next.href }, from, redirectsLeft - 1)
+      }
+      const body = req.binary ? res.body.toString('base64') : res.body.toString('utf8')
+      return { status: res.status, statusText: res.statusText, headers: res.headers, body, base64: !!req.binary }
     } catch (e) {
       return { error: String((e as Error)?.message ?? e) }
     }
@@ -239,31 +433,64 @@ async function relay(req: FetchRequest, from: WebContents, redirectsLeft = 3): P
     }
   }
 
+  const cleanUrl = new URL(url.href)
+  cleanUrl.hash = ''
   const id = randomUUID()
   url.hash = ''
   url.searchParams.set('ycr', id)
   pending.set(id, { url: url.href, ops })
   try {
-    const res = await ses().fetch(url.href, {
+    const res = await fetchWithFallback(url.href, cleanUrl.href, {
       method,
       headers,
+      ops,
       body: method === 'GET' || method === 'HEAD' ? undefined : (req.body ?? undefined),
-      credentials: 'omit',
-      redirect: spotify ? 'manual' : 'follow',
-      signal: AbortSignal.timeout(45_000)
+      maxBytes: MAX_TEXT_RELAY_BYTES
     })
-    const location = res.headers.get('location')
-    if (spotify && redirectsLeft > 0 && (method === 'GET' || method === 'HEAD') &&
-        !headers.authorization && !ops.cookie && res.status >= 300 && res.status < 400 && location) {
-      const next = new URL(location, url)
-      if (next.origin === url.origin) {
-        await res.body?.cancel()
-        next.searchParams.delete('ycr')
-        return relay({ ...req, url: next.href }, from, redirectsLeft - 1)
+    const location = res.headers.find(([k]) => k === 'location')?.[1]
+    if (res.status >= 300 && res.status < 400 && location) {
+      let next: URL
+      try {
+        next = new URL(location, cleanUrl)
+      } catch {
+        return { error: 'bad redirect url' }
+      }
+      next.searchParams.delete('ycr')
+      if (next.protocol !== 'https:' || next.port || next.username || next.password || !allowedHost(next.hostname)) {
+        return { error: `redirect host not allowed: ${next.hostname}` }
+      }
+      if (spotify) {
+        if (redirectsLeft > 0 && (method === 'GET' || method === 'HEAD') &&
+            !headers.authorization && !ops.cookie && next.origin === cleanUrl.origin) {
+          return relay({ ...req, url: next.href }, from, redirectsLeft - 1)
+        }
+      } else if (redirectsLeft > 0 && !SPOTIFY_HOSTS.includes(next.hostname) &&
+          (method === 'GET' || method === 'HEAD' || res.status === 307 || res.status === 308)) {
+        const nextReq: FetchRequest = { ...req, url: next.href }
+        if (next.origin !== cleanUrl.origin) {
+          // На другой хост чужие заголовки авторизации и куки не переносим.
+          if (nextReq.headers) {
+            const stripped: Record<string, string> = {}
+            for (const [k, v] of Object.entries(nextReq.headers)) {
+              const lk = k.toLowerCase()
+              if (lk !== 'authorization' && lk !== 'cookie') stripped[k] = v
+            }
+            nextReq.headers = stripped
+          }
+          if (nextReq.overrides) {
+            const strippedOps: Ops = {}
+            for (const [k, v] of Object.entries(nextReq.overrides)) {
+              const lk = k.toLowerCase()
+              if (lk !== 'authorization' && lk !== 'cookie') strippedOps[k] = v
+            }
+            nextReq.overrides = strippedOps
+          }
+        }
+        return relay(nextReq, from, redirectsLeft - 1)
       }
     }
-    const responseHeaders = [...res.headers].filter(([name]) => !spotify || name !== 'set-cookie')
-    return { status: res.status, statusText: res.statusText, headers: responseHeaders, body: await res.text() }
+    const responseHeaders = res.headers.filter(([name]) => !spotify || name !== 'set-cookie')
+    return { status: res.status, statusText: res.statusText, headers: responseHeaders, body: res.body.toString('utf8') }
   } catch (e) {
     return { error: String((e as Error)?.message ?? e) }
   } finally {
@@ -373,22 +600,35 @@ function renewSoundCloud(stale: string): Promise<string | null> {
       })
       win.webContents.setAudioMuted(true)
       win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      const closedHandlers: Array<{ other: BrowserWindow; fn: () => void }> = []
       const waiter = {
         stale,
         done: (token: string | null): void => {
           if (renewWaiter !== waiter) return
           renewWaiter = null
           clearTimeout(timer)
+          for (const { other, fn } of closedHandlers) {
+            if (!other.isDestroyed()) other.off('closed', fn)
+          }
+          closedHandlers.length = 0
           if (!win.isDestroyed()) win.destroy()
           resolve(token)
         }
       }
       renewWaiter = waiter
       const timer = setTimeout(() => waiter.done(null), RENEW_TIMEOUT_MS)
+      timer.unref?.()
       // Невидимое окно не должно держать Masaki открытым, когда пользователь закрыл свои.
       for (const other of BrowserWindow.getAllWindows()) {
-        if (other !== win) other.once('closed', () => BrowserWindow.getAllWindows().every((w) => w === win) && waiter.done(null))
+        if (other !== win) {
+          const fn = (): void => {
+            if (BrowserWindow.getAllWindows().every((w) => w === win)) waiter.done(null)
+          }
+          closedHandlers.push({ other, fn })
+          other.once('closed', fn)
+        }
       }
+      win.once('closed', () => waiter.done(null))
       win.loadURL(SOUNDCLOUD_SITE).catch(() => undefined)
     })
   })().finally(() => (renewal = null))
@@ -445,8 +685,16 @@ export function noteSpotifyRequest(details: Electron.OnBeforeSendHeadersListener
   const login = logins.sp
   const loginFrom = login?.wcId === wc.id && fresh('sp') ? login.from : undefined
   const fromId = waiter?.from ?? loginFrom
-  if (fromId == null || !SPOTIFY_API.includes(new URL(details.url).hostname) ||
-      new URL(wc.getURL()).origin !== SPOTIFY_ORIGIN) return
+  if (fromId == null) return
+  let reqHost: string
+  let pageOrigin: string
+  try {
+    reqHost = new URL(details.url).hostname
+    pageOrigin = new URL(wc.getURL()).origin
+  } catch {
+    return
+  }
+  if (!SPOTIFY_API.includes(reqHost) || pageOrigin !== SPOTIFY_ORIGIN) return
   const headers = new Map(Object.entries(details.requestHeaders).map(([name, value]) => [name.toLowerCase(), value]))
   const token = headers.get('authorization')?.match(/^Bearer (\S+)$/)?.[1]
   const clientToken = headers.get('client-token')
@@ -503,9 +751,19 @@ function renewSpotify(from: WebContents, stale: unknown): Promise<SpotifySession
 }
 
 function watchCookies(): void {
-  ses().cookies.on('changed', (_e, c, _cause, removed) => {
+  ses().cookies.on('changed', (_e, c, cause, removed) => {
     const domain = c.domain ?? ''
-    if (c.name === 'sp_dc' && /(^|\.)spotify\.com$/.test(domain)) spotifySessions.clear()
+    if (c.name === 'sp_dc' && /(^|\.)spotify\.com$/.test(domain)) {
+      // При штатном обновлении cookie (overwrite) активную сессию Spotify не сбрасываем.
+      if (removed && cause !== 'overwrite') spotifySessions.clear()
+    }
+    // Вход или выход из Google: сообщаем YouCloud об изменении сессии YouTube.
+    if ((c.name === 'SAPISID' || c.name === '__Secure-3PAPISID') && /youtube\.com$/.test(domain)) {
+      if (!removed || cause !== 'overwrite') {
+        for (const wc of youcloudTabs()) wc.send('yc:event', { kind: 'session', service: 'yt' })
+      }
+      if (!removed && fresh('yt')) setTimeout(() => finishLogin('yt'), 1500)
+    }
     if (removed) return
     // SoundCloud после входа кладёт сессию в cookie oauth_token, туда же — продлённую.
     if (c.name === 'oauth_token' && /(^|\.)soundcloud\.com$/.test(domain.replace(/^\./, ''))) {
@@ -514,11 +772,6 @@ function watchCookies(): void {
         handOver('sc-token', decodeURIComponent(c.value))
         finishLogin('sc')
       }
-    }
-    // Вошли в Google: YouTube у сайта теперь «вошедший» — пусть перепроверит.
-    if (c.name === 'SAPISID' && /youtube\.com$/.test(domain)) {
-      for (const wc of youcloudTabs()) wc.send('yc:event', { kind: 'session', service: 'yt' })
-      if (fresh('yt')) setTimeout(() => finishLogin('yt'), 1500)
     }
   })
 }
@@ -587,6 +840,7 @@ export function initYouCloud(partitionName: string, h: Host): void {
   soundCloudPages = new SoundCloudPageWrites(partition)
   app.once('before-quit', () => {
     soundCloudPages.dispose()
+    renewWaiter?.done(null)
     spotifyWaiters.forEach((waiter) => waiter.done(null))
   })
   watchCookies()

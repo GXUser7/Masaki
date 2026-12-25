@@ -11,8 +11,9 @@
 // файл с ними живёт только на время запуска.
 
 import { app, net, type Session } from 'electron'
-import { spawn } from 'child_process'
+import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import crypto from 'crypto'
+import dns from 'dns'
 import fs from 'fs'
 import http from 'http'
 import { connect as tcpConnect, isIP, type Socket } from 'net'
@@ -26,10 +27,148 @@ const ASSET = process.platform === 'darwin' ? 'yt-dlp_macos' : process.platform 
 const EXE = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp'
 const DAY = 24 * 60 * 60_000
 const RUN_TIMEOUT = 60_000
+const FETCH_TIMEOUT = 30_000
+const HANDSHAKE_TIMEOUT = 10_000
+const CONNECT_TIMEOUT = 15_000
+const MAX_HANDSHAKE_BYTES = 65_536
+const MAX_FOUND = 200
 
 const dir = (): string => path.join(app.getPath('userData'), 'yt-dlp')
 const exePath = (): string => path.join(dir(), EXE)
 const stateFile = (): string => path.join(dir(), 'state.json')
+
+// ---------- Учёт живых процессов, временных кук и ретрансляторов ----------
+
+const liveChildren = new Set<ChildProcess>()
+const liveTempFiles = new Set<string>()
+const liveRelayServers = new Set<http.Server>()
+let quitHooked = false
+let staleSwept = false
+
+/** Завершить дерево дочерних процессов (на Windows PyInstaller yt-dlp порождает worker + ffmpeg + node). */
+export function killProcessTree(child: ChildProcess | null | undefined, sync = false): void {
+  if (!child) return
+  const pid = child.pid
+  if (!pid || pid <= 0) {
+    try {
+      child.kill()
+    } catch {
+      // уже завершился
+    }
+    return
+  }
+  if (process.platform === 'win32') {
+    if (sync) {
+      try {
+        spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 3000, stdio: 'ignore' })
+      } catch {
+        // taskkill недоступен или процесс уже мёртв
+      }
+    } else {
+      try {
+        const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        killer.on('error', () => undefined)
+        killer.unref()
+      } catch {
+        // резервный kill ниже
+      }
+    }
+    try {
+      child.kill()
+    } catch {
+      // уже завершился
+    }
+    return
+  }
+  try {
+    process.kill(-pid, 'SIGKILL')
+  } catch {
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      // уже завершился
+    }
+  }
+}
+
+function ensureQuitHook(): void {
+  if (quitHooked) return
+  quitHooked = true
+  app?.once?.('before-quit', () => {
+    for (const child of [...liveChildren]) {
+      killProcessTree(child, true)
+      liveChildren.delete(child)
+    }
+    for (const srv of [...liveRelayServers]) {
+      try {
+        srv.close()
+      } catch {
+        // уже закрыт
+      }
+      liveRelayServers.delete(srv)
+    }
+    relay = null
+    generalRelay = null
+    loopbackRelay = null
+    for (const tmp of [...liveTempFiles]) {
+      try {
+        fs.rmSync(tmp, { recursive: true, force: true })
+      } catch {
+        // игнорируем
+      }
+      liveTempFiles.delete(tmp)
+    }
+  })
+}
+
+export function trackChild(child: ChildProcess): () => void {
+  ensureQuitHook()
+  liveChildren.add(child)
+  return () => {
+    liveChildren.delete(child)
+  }
+}
+
+export function trackTempFile(filePath: string): () => void {
+  ensureQuitHook()
+  liveTempFiles.add(filePath)
+  return () => {
+    liveTempFiles.delete(filePath)
+  }
+}
+
+/** Удалить оставшиеся от прошлого аварийного завершения временные cookie-файлы и незавершённый .part. */
+function sweepStaleTmp(): void {
+  if (staleSwept) return
+  staleSwept = true
+  try {
+    const tmpDir = path.join(dir(), 'tmp')
+    if (fs.existsSync(tmpDir)) {
+      for (const name of fs.readdirSync(tmpDir)) {
+        if (!/cookies.*\.txt$/i.test(name)) continue
+        const full = path.join(tmpDir, name)
+        if (liveTempFiles.has(full)) continue
+        try {
+          fs.rmSync(full, { force: true })
+        } catch {
+          // файл занят — пропустим
+        }
+      }
+    }
+    const stalePart = exePath() + '.part'
+    if (!updating && fs.existsSync(stalePart)) {
+      try {
+        fs.rmSync(stalePart, { force: true })
+      } catch {
+        // игнорируем
+      }
+    }
+  } catch {
+    // каталог userData ещё не создан
+  }
+}
+
+app?.whenReady?.().then(sweepStaleTmp).catch(() => undefined)
 
 interface State {
   checkedAt: number
@@ -45,7 +184,7 @@ function readState(): State | null {
 }
 
 async function text(url: string): Promise<string> {
-  const res = await net.fetch(url)
+  const res = await net.fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT) })
   if (!res.ok) throw new Error(`GitHub ответил ${res.status}`)
   return res.text()
 }
@@ -61,16 +200,38 @@ async function update(): Promise<void> {
     fs.writeFileSync(stateFile(), JSON.stringify({ ...have, checkedAt: Date.now() }))
     return
   }
-  const res = await net.fetch(RELEASE + ASSET)
+  const res = await net.fetch(RELEASE + ASSET, { signal: AbortSignal.timeout(FETCH_TIMEOUT) })
   if (!res.ok) throw new Error(`GitHub ответил ${res.status}`)
   const body = Buffer.from(await res.arrayBuffer())
   const got = crypto.createHash('sha256').update(body).digest('hex')
   if (got !== want) throw new Error(`${ASSET} не совпал с контрольной суммой`)
   const part = exePath() + '.part'
-  fs.writeFileSync(part, body, { mode: 0o755 })
-  // Пока прежний yt-dlp работает, Windows не даст его заменить — тогда в следующий раз.
-  fs.renameSync(part, exePath())
-  fs.writeFileSync(stateFile(), JSON.stringify({ checkedAt: Date.now(), sha256: want } satisfies State))
+  try {
+    fs.writeFileSync(part, body, { mode: 0o755 })
+    try {
+      // Пока прежний yt-dlp работает, Windows не даст его заменить — удаляем .part и обновим в следующий раз.
+      fs.renameSync(part, exePath())
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      try {
+        fs.rmSync(part, { force: true })
+      } catch {
+        // игнорируем
+      }
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && fs.existsSync(exePath())) {
+        return
+      }
+      throw err
+    }
+    fs.writeFileSync(stateFile(), JSON.stringify({ checkedAt: Date.now(), sha256: want } satisfies State))
+  } catch (err) {
+    try {
+      fs.rmSync(part, { force: true })
+    } catch {
+      // игнорируем
+    }
+    throw err
+  }
 }
 
 let updating: Promise<void> | null = null
@@ -78,6 +239,7 @@ const updateOnce = (): Promise<void> => (updating ??= update().finally(() => (up
 
 /** Путь к yt-dlp: первый раз ждём скачивания, дальше проверка обновления идёт в фоне. */
 async function ensure(): Promise<string> {
+  sweepStaleTmp()
   if (!fs.existsSync(exePath())) await updateOnce()
   else if (Date.now() - (readState()?.checkedAt ?? 0) > DAY) void updateOnce().catch(() => undefined)
   return exePath()
@@ -85,6 +247,7 @@ async function ensure(): Promise<string> {
 
 /** Скачать заранее — когда открыли YouCloud, чтобы первый трек не ждал скачивания. */
 export function prepare(): void {
+  sweepStaleTmp()
   void ensure().catch(() => undefined)
 }
 
@@ -106,11 +269,23 @@ export const ensureYtDlp = (): Promise<string> => ensure()
 
 const ALLOWED = /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com|ytimg\.com|ggpht\.com|google\.com|googleapis\.com|gstatic\.com)$/i
 
-/** Первые байты ответа до признака конца (заголовков HTTP или ответа SOCKS). */
-function readUntil(sock: Socket, done: (buf: Buffer) => boolean): Promise<Buffer> {
+/** Первые байты ответа до признака конца (заголовков HTTP или ответа SOCKS) с лимитом 64 КБ и таймаутом. */
+function readUntil(sock: Socket, done: (buf: Buffer) => boolean, timeoutMs = HANDSHAKE_TIMEOUT): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let buf = Buffer.alloc(0)
+    const timer = setTimeout(() => {
+      cleanup()
+      sock.destroy()
+      reject(new Error('таймаут ответа прокси'))
+    }, timeoutMs)
+    timer.unref?.()
     const onData = (d: Buffer): void => {
+      if (buf.length + d.length > MAX_HANDSHAKE_BYTES) {
+        cleanup()
+        sock.destroy()
+        reject(new Error('ответ прокси превысил 64 КБ'))
+        return
+      }
       buf = Buffer.concat([buf, d])
       if (done(buf)) {
         cleanup()
@@ -122,41 +297,172 @@ function readUntil(sock: Socket, done: (buf: Buffer) => boolean): Promise<Buffer
       reject(new Error('прокси закрыл соединение'))
     }
     const cleanup = (): void => {
+      clearTimeout(timer)
       sock.off('data', onData)
       sock.off('error', onEnd)
       sock.off('end', onEnd)
+      sock.off('close', onEnd)
     }
     sock.on('data', onData)
     sock.on('error', onEnd)
     sock.on('end', onEnd)
+    sock.on('close', onEnd)
   })
 }
 
-const opened = (sock: Socket): Promise<void> =>
+const opened = (sock: Socket, timeoutMs = CONNECT_TIMEOUT): Promise<void> =>
   new Promise((resolve, reject) => {
-    sock.once('connect', () => resolve())
-    sock.once('secureConnect', () => resolve())
-    sock.once('error', reject)
+    const timer = setTimeout(() => {
+      cleanup()
+      sock.destroy()
+      reject(new Error('таймаут подключения'))
+    }, timeoutMs)
+    timer.unref?.()
+    const onOk = (): void => {
+      cleanup()
+      resolve()
+    }
+    const onErr = (e: Error): void => {
+      cleanup()
+      reject(e)
+    }
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      sock.off('connect', onOk)
+      sock.off('secureConnect', onOk)
+      sock.off('error', onErr)
+    }
+    sock.once('connect', onOk)
+    sock.once('secureConnect', onOk)
+    sock.once('error', onErr)
   })
 
+function isPrivateIpv4(a: number, b: number, c: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64.0.0/10
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  )
+}
+
+/** Разобрать канонический или сокращённый IPv6 (включая встроенный IPv4) в 8 16-битных групп. */
+function parseIpv6Groups(raw: string): number[] | null {
+  const ip = raw.split('%')[0].toLowerCase()
+  const parts = ip.split('::')
+  if (parts.length > 2) return null
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return []
+    const tokens = side.split(':')
+    const out: number[] = []
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return null
+        const octets = tok.split('.').map(Number)
+        if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3])
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null
+        out.push(parseInt(tok, 16))
+      }
+    }
+    return out
+  }
+  const left = parseSide(parts[0])
+  const right = parts.length === 2 ? parseSide(parts[1]) : []
+  if (!left || !right) return null
+  if (parts.length === 1) return left.length === 8 ? left : null
+  const missing = 8 - left.length - right.length
+  if (missing < 1) return null
+  return [...left, ...Array<number>(missing).fill(0), ...right]
+}
+
+/** Запрещаем локальные и приватные адреса (включая CGNAT 100.64/10, IPv4-mapped IPv6 и [IPv6]). */
+export function isPrivateHost(rawHost: string): boolean {
+  const host = rawHost.trim().replace(/^\[|\]$/g, '').split('%')[0].replace(/\.+$/, '').toLowerCase()
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true
+  const ipVer = isIP(host)
+  if (ipVer === 4) {
+    const [a, b, c] = host.split('.').map(Number)
+    return isPrivateIpv4(a, b, c)
+  }
+  if (ipVer === 6) {
+    const g = parseIpv6Groups(host)
+    if (!g) return true
+    const allZero = g.every((x) => x === 0)
+    if (allZero) return true // ::
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) return true // ::1
+    if ((g[0] & 0xfe00) === 0xfc00) return true // fc00::/7 ULA
+    if ((g[0] & 0xffc0) === 0xfe80) return true // fe80::/10 link-local
+    if ((g[0] & 0xff00) === 0xff00) return true // ff00::/8 multicast
+    // Все IPv4-в-IPv6 префиксы: ::ffff:a.b.c.d, ::a.b.c.d, ::ffff:0:a.b.c.d, 64:ff9b::a.b.c.d
+    const v4Mapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff
+    const v4Compat = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0
+    const v4Trans = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0
+    const nat64 = g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0
+    if (v4Mapped || v4Compat || v4Trans || nat64) {
+      return isPrivateIpv4(g[6] >> 8, g[6] & 0xff, g[7] >> 8)
+    }
+    return false
+  }
+  return false
+}
+
+const stripBrackets = (h: string): string => h.trim().replace(/^\[|\]$/g, '')
+const hostPortHeader = (host: string, port: number): string => (isIP(host) === 6 ? `[${host}]:${port}` : `${host}:${port}`)
+
 /** Соединение с host:port тем путём, которым ходит сессия вкладок к этому адресу. */
-async function upstream(ses: Session, host: string, port: number): Promise<Socket> {
-  const rule = (await ses.resolveProxy(`https://${host}/`)).split(';')[0].trim()
+async function upstream(ses: Session, rawHost: string, port: number, checkPublic = false): Promise<Socket> {
+  const host = stripBrackets(rawHost)
+  if (!host) throw new Error('пустой хост')
+  if (checkPublic && isPrivateHost(host)) throw new Error('запрещённый локальный адрес')
+
+  const urlHost = isIP(host) === 6 ? `[${host}]` : host
+  const rule = (await ses.resolveProxy(`https://${urlHost}/`)).split(';')[0].trim()
   const m = /^(PROXY|HTTPS|SOCKS5|SOCKS4|SOCKS)\s+\[?([^\]\s]+?)\]?:(\d+)$/i.exec(rule)
+
   if (!m) {
-    const sock = tcpConnect(port, host)
+    let connectHost = host
+    if (checkPublic && !isIP(host)) {
+      const resolved = await dns.promises.lookup(host, { all: true, verbatim: true })
+      if (!resolved.length || resolved.some((r) => isPrivateHost(r.address))) {
+        throw new Error('домен ведёт на локальный или приватный адрес')
+      }
+      connectHost = resolved[0].address
+    }
+    const sock = tcpConnect(port, connectHost)
     await opened(sock)
     return sock
   }
+
+  // Через прокси всё равно проверяем локальный DNS, если он отвечает — так отсекаем DNS-rebind на 127.0.0.1/10.x.
+  if (checkPublic && !isIP(host)) {
+    const resolved = await dns.promises.lookup(host, { all: true, verbatim: true }).catch(() => null)
+    if (resolved && resolved.some((r) => isPrivateHost(r.address))) {
+      throw new Error('домен ведёт на локальный или приватный адрес')
+    }
+  }
+
   const kind = m[1].toUpperCase()
-  const ph = m[2]
+  const ph = stripBrackets(m[2])
   const pp = Number(m[3])
   if (kind === 'PROXY' || kind === 'HTTPS') {
     const sock = kind === 'HTTPS' ? tlsConnect({ host: ph, port: pp, servername: ph }) : tcpConnect(pp, ph)
     await opened(sock)
-    sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n\r\n`)
+    const target = hostPortHeader(host, port)
+    sock.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`)
     const head = (await readUntil(sock, (b) => b.includes('\r\n\r\n'))).toString('latin1')
-    if (!/^HTTP\/1\.[01] 200/.test(head)) throw new Error('прокси отказал: ' + head.split('\r\n')[0])
+    if (!/^HTTP\/1\.[01] 200/.test(head)) {
+      sock.destroy()
+      throw new Error('прокси отказал: ' + head.split('\r\n')[0])
+    }
     return sock
   }
   const sock = tcpConnect(pp, ph)
@@ -165,17 +471,33 @@ async function upstream(ses: Session, host: string, port: number): Promise<Socke
   if (kind === 'SOCKS5') {
     sock.write(Buffer.from([5, 1, 0]))
     const hello = await readUntil(sock, (b) => b.length >= 2)
-    if (hello[1] !== 0) throw new Error('SOCKS5 просит вход')
+    if (hello[1] !== 0) {
+      sock.destroy()
+      throw new Error('SOCKS5 просит вход')
+    }
     sock.write(Buffer.concat([Buffer.from([5, 1, 0, 3, name.length]), name, Buffer.from([port >> 8, port & 255])]))
     const r = await readUntil(sock, (b) => b.length >= 5 && b.length >= (b[3] === 1 ? 10 : b[3] === 4 ? 22 : 7 + b[4]))
-    if (r[1] !== 0) throw new Error('SOCKS5 отказал: ' + r[1])
+    if (r[1] !== 0) {
+      sock.destroy()
+      throw new Error('SOCKS5 отказал: ' + r[1])
+    }
   } else {
     // SOCKS4a: имя адреса разрешает сам прокси.
     sock.write(Buffer.concat([Buffer.from([4, 1, port >> 8, port & 255, 0, 0, 0, 1, 0]), name, Buffer.from([0])]))
     const r = await readUntil(sock, (b) => b.length >= 8)
-    if (r[1] !== 0x5a) throw new Error('SOCKS4 отказал: ' + r[1])
+    if (r[1] !== 0x5a) {
+      sock.destroy()
+      throw new Error('SOCKS4 отказал: ' + r[1])
+    }
   }
   return sock
+}
+
+function registerRelayServer(server: http.Server): void {
+  ensureQuitHook()
+  server.unref()
+  liveRelayServers.add(server)
+  server.once('close', () => liveRelayServers.delete(server))
 }
 
 let relay: Promise<string> | null = null
@@ -188,27 +510,29 @@ function relayFor(ses: Session): Promise<string> {
     const server = http.createServer((_req, res) => {
       res.writeHead(405).end()
     })
+    registerRelayServer(server)
     server.on('connect', async (req: http.IncomingMessage, client: Socket, head: Buffer) => {
       client.on('error', () => client.destroy())
-      const [host, p] = (req.url ?? '').split(/:(?=\d+$)/)
+      const [rawHost, p] = (req.url ?? '').split(/:(?=\d+$)/)
+      const host = stripBrackets(rawHost ?? '')
       const port = Number(p)
-      if (req.headers['proxy-authorization'] !== auth || port !== 443 || !ALLOWED.test(host ?? '')) {
+      if (req.headers['proxy-authorization'] !== auth || port !== 443 || !ALLOWED.test(host)) {
         client.end('HTTP/1.1 403 Forbidden\r\n\r\n')
         return
       }
       try {
         // Пока подключаемся к апстриму, yt-dlp мог бросить свой сокет: без этой проверки обещание
         // висело бы вечно и копило утечку при каждом обрыве.
-        let opened: Socket | null = null
+        let openedSock: Socket | null = null
         let dead = false
         client.once('close', () => {
           dead = true
-          opened?.destroy()
+          openedSock?.destroy()
         })
-        const gone = new Promise<never>((_, reject) => client.once('close', () => reject(new Error('клиент ушёл'))))
+        const gone = new Promise<never>((_, rej) => client.once('close', () => rej(new Error('клиент ушёл'))))
         const up = await Promise.race([
-          upstream(ses, host, port).then((sock) => {
-            opened = sock
+          upstream(ses, host, port, false).then((sock) => {
+            openedSock = sock
             if (dead) sock.destroy()
             return sock
           }),
@@ -237,29 +561,8 @@ function relayFor(ses: Session): Promise<string> {
   }))
 }
 
-/** Запрещаем локальные и приватные адреса в общем ретрансляторе yt-dlp (если это не локальный тест). */
-function isPrivateHost(rawHost: string): boolean {
-  const host = rawHost.replace(/^\[|\]$/g, '').toLowerCase()
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true
-  const ipVer = isIP(host)
-  if (ipVer === 4) {
-    const [a, b] = host.split('.').map(Number)
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    )
-  }
-  if (ipVer === 6) {
-    return host === '::1' || host === '::' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:') || host.startsWith('::ffff:127.')
-  }
-  return false
-}
-
 let generalRelay: Promise<string> | null = null
+let loopbackRelay: Promise<string> | null = null
 
 /**
  * Общий CONNECT/HTTP-ретранслятор для скачивания видео с любых сайтов (Pinterest, Instagram, X, Reddit…):
@@ -268,7 +571,10 @@ let generalRelay: Promise<string> | null = null
  */
 export function generalRelayFor(ses: Session, allowLoopback = false): Promise<string> {
   if (allowLoopback) {
-    return createGeneralRelay(ses, true)
+    return (loopbackRelay ??= createGeneralRelay(ses, true).catch((e) => {
+      loopbackRelay = null
+      throw e
+    }))
   }
   return (generalRelay ??= createGeneralRelay(ses, false).catch((e) => {
     generalRelay = null
@@ -280,13 +586,14 @@ function createGeneralRelay(ses: Session, allowLoopback: boolean): Promise<strin
   return new Promise((resolve, reject) => {
     const token = crypto.randomBytes(18).toString('base64url')
     const auth = 'Basic ' + Buffer.from('masaki:' + token).toString('base64')
-    const allowedTarget = (host: string, port: number): boolean => {
+    const allowedTarget = (rawHost: string, port: number): boolean => {
+      const host = stripBrackets(rawHost)
       if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return false
       if (allowLoopback) return true
       return (port === 443 || port === 80) && !isPrivateHost(host)
     }
 
-    // Обычные HTTP-запросы через прокси (если видео на http:// без CONNECT).
+    // Обычные HTTP-запросы через прокси (только http://; для https:// клиент обязан использовать CONNECT).
     const server = http.createServer((req, res) => {
       if (req.headers['proxy-authorization'] !== auth || !req.url) {
         res.writeHead(403).end()
@@ -299,19 +606,20 @@ function createGeneralRelay(ses: Session, allowLoopback: boolean): Promise<strin
         res.writeHead(400).end()
         return
       }
-      const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80))
-      if ((target.protocol !== 'http:' && target.protocol !== 'https:') || !allowedTarget(target.hostname, port)) {
+      const host = stripBrackets(target.hostname)
+      const port = Number(target.port || 80)
+      if (target.protocol !== 'http:' || !allowedTarget(host, port)) {
         res.writeHead(403).end()
         return
       }
       const headers: http.OutgoingHttpHeaders = { ...req.headers }
       delete headers['proxy-authorization']
       delete headers['proxy-connection']
-      void upstream(ses, target.hostname, port)
+      void upstream(ses, host, port, !allowLoopback)
         .then((sock) => {
           const out = http.request(
             {
-              host: target.hostname,
+              host,
               port,
               method: req.method,
               path: target.pathname + target.search,
@@ -334,12 +642,14 @@ function createGeneralRelay(ses: Session, allowLoopback: boolean): Promise<strin
           res.end()
         })
     })
+    registerRelayServer(server)
 
     server.on('connect', async (req: http.IncomingMessage, client: Socket, head: Buffer) => {
       client.on('error', () => client.destroy())
-      const [host, p] = (req.url ?? '').split(/:(?=\d+$)/)
+      const [rawHost, p] = (req.url ?? '').split(/:(?=\d+$)/)
+      const host = stripBrackets(rawHost ?? '')
       const port = Number(p)
-      if (req.headers['proxy-authorization'] !== auth || !allowedTarget(host ?? '', port)) {
+      if (req.headers['proxy-authorization'] !== auth || !allowedTarget(host, port)) {
         client.end('HTTP/1.1 403 Forbidden\r\n\r\n')
         return
       }
@@ -352,7 +662,7 @@ function createGeneralRelay(ses: Session, allowLoopback: boolean): Promise<strin
         })
         const gone = new Promise<never>((_, rej) => client.once('close', () => rej(new Error('клиент ушёл'))))
         const up = await Promise.race([
-          upstream(ses, host, port).then((sock) => {
+          upstream(ses, host, port, !allowLoopback).then((sock) => {
             openedSock = sock
             if (dead) sock.destroy()
             return sock
@@ -381,6 +691,7 @@ function createGeneralRelay(ses: Session, allowLoopback: boolean): Promise<strin
 
 /** Куки указанных сайтов (по их eTLD+1) в формате Netscape для yt-dlp; вызывающий удаляет файл после запуска. */
 export async function siteCookieFile(ses: Session, urls: string[]): Promise<string | null> {
+  sweepStaleTmp()
   const domains = new Set<string>()
   for (const raw of urls) {
     try {
@@ -504,18 +815,26 @@ function run(exe: string, videoId: string, proxy: string, cookies: string | null
     `https://www.youtube.com/watch?v=${videoId}`
   ]
   return new Promise((resolve, reject) => {
-    const child = spawn(exe, args, { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true })
+    const child = spawn(exe, args, {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      windowsHide: true,
+      detached: process.platform !== 'win32'
+    })
+    const untrack = trackChild(child)
     let out = ''
     let err = ''
     child.stdout.on('data', (d) => (out += d))
     child.stderr.on('data', (d) => (err += d))
-    const timer = setTimeout(() => child.kill(), RUN_TIMEOUT)
+    const timer = setTimeout(() => killProcessTree(child), RUN_TIMEOUT)
+    timer.unref?.()
     child.on('error', (e) => {
       clearTimeout(timer)
+      untrack()
       reject(e)
     })
     child.on('close', (code) => {
       clearTimeout(timer)
+      untrack()
       try {
         const j = JSON.parse(out) as { url?: string; is_live?: boolean }
         if (!j.url) throw new Error('без ссылки')
@@ -555,12 +874,22 @@ async function runWith(exe: string, videoId: string, ses: Session, live: boolean
   try {
     return await attempt(null)
   } catch (anonymous) {
-    const cookies = await cookieFile(ses)
-    if (!cookies) throw anonymous
+    let cookies: string | null = null
+    let untrackCookies: (() => void) | null = null
     try {
+      cookies = await cookieFile(ses)
+      if (!cookies) throw anonymous
+      untrackCookies = trackTempFile(cookies)
       return await attempt(cookies)
     } finally {
-      fs.rmSync(cookies, { force: true })
+      if (cookies) {
+        try {
+          fs.rmSync(cookies, { force: true })
+        } catch {
+          // игнорируем
+        }
+        untrackCookies?.()
+      }
     }
   }
 }
@@ -569,12 +898,33 @@ const found = new Map<string, Found>()
 const inflight = new Map<string, Promise<Found>>()
 let lastForcedUpdate = 0
 
+function rememberFound(key: string, f: Found): void {
+  const now = Date.now()
+  for (const [k, v] of found) {
+    if (v.expire - now <= 10 * 60_000) found.delete(k)
+  }
+  found.delete(key)
+  while (found.size >= MAX_FOUND) {
+    const oldest = found.keys().next().value
+    if (oldest === undefined) break
+    found.delete(oldest)
+  }
+  found.set(key, f)
+}
+
 /** Ссылка на звук (или <= 720p видео при [video]) ролика: из запаса, пока не истекает, иначе свежая от yt-dlp. */
 export function resolve(videoId: string, ses: Session, live = false, video = false): Promise<Found> {
   if (!/^[\w-]{11}$/.test(videoId)) return Promise.reject(new Error('неверный id ролика'))
   const key = cacheKey(videoId, video)
   const kept = found.get(key)
-  if (kept && kept.expire - Date.now() > 10 * 60_000) return Promise.resolve(kept)
+  if (kept) {
+    if (kept.expire - Date.now() > 10 * 60_000) {
+      found.delete(key)
+      found.set(key, kept)
+      return Promise.resolve(kept)
+    }
+    found.delete(key)
+  }
   let p = inflight.get(key)
   if (!p) {
     p = (async () => {
@@ -592,7 +942,7 @@ export function resolve(videoId: string, ses: Session, live = false, video = fal
       }
     })()
       .then((f) => {
-        found.set(key, f)
+        rememberFound(key, f)
         return f
       })
       .finally(() => inflight.delete(key))

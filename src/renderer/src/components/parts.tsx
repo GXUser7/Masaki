@@ -11,14 +11,15 @@ import { Icon } from './Icon'
 const internalIcon = { settings: 'settings', addons: 'extension', passwords: 'key', downloads: 'download', history: 'history' } as const
 
 let grainTileReady = false
+let grainTileLoading = false
 
 /**
- * Один раз за сессию запекает оригинальный SVG feTurbulence в 128×128 blob-PNG (~16 КБ VRAM)
- * и подключает через отдельный <style> на .grain (без наследования тяжёлой data-URL переменной по всему :root).
+ * Один раз за сессию запекает оригинальный SVG feTurbulence в 128×128 PNG (data-URL, разрешён CSP img-src data:)
+ * и подключает через отдельный <style> на .grain (без наследования переменной по всему :root).
  */
 function ensureGrainTile(): void {
-  if (grainTileReady) return
-  grainTileReady = true
+  if (grainTileReady || grainTileLoading) return
+  grainTileLoading = true
   const size = 128
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}">` +
@@ -36,6 +37,8 @@ function ensureGrainTile(): void {
       document.head.appendChild(tag)
     }
     tag.textContent = `.grain{background-image:url("${url}")}`
+    grainTileReady = true
+    grainTileLoading = false
   }
   const img = new Image()
   img.onload = () => {
@@ -44,15 +47,18 @@ function ensureGrainTile(): void {
       c.width = size
       c.height = size
       const ctx = c.getContext('2d')
-      if (!ctx) return
+      if (!ctx) {
+        grainTileLoading = false
+        return
+      }
       ctx.drawImage(img, 0, 0)
-      c.toBlob((blob) => {
-        if (blob) applyUrl(URL.createObjectURL(blob))
-        else applyUrl(c.toDataURL('image/png'))
-      }, 'image/png')
+      applyUrl(c.toDataURL('image/png'))
     } catch {
-      // без зерна — чистое стекло
+      grainTileLoading = false
     }
+  }
+  img.onerror = () => {
+    grainTileLoading = false
   }
   img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
 }
@@ -242,6 +248,47 @@ export function TabFav({ tab, className }: { tab: Tab; className?: string }): Re
   return <Fav favicon={tab.favicon} title={tab.title} url={tab.url} className={className} loading={tab.loading} />
 }
 
+type CursorListener = (pos: { x: number; y: number }) => void
+const cursorSubs = new Set<CursorListener>()
+let cursorTimer: number | undefined
+let cursorInFlight = false
+
+function pollCursorTick(): void {
+  if (cursorInFlight || cursorSubs.size === 0) return
+  cursorInFlight = true
+  void window.masaki
+    .cursor()
+    .then((pos) => {
+      if (cursorSubs.size === 0) return
+      for (const fn of [...cursorSubs]) {
+        try {
+          fn(pos)
+        } catch {
+          // ошибка одного подписчика не ломает остальных
+        }
+      }
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      cursorInFlight = false
+    })
+}
+
+/** Общий поллер позиции курсора: один таймер 120 мс с защитой от наложения IPC, активен только при > 0 подписчиков. */
+export function subscribeCursor(cb: CursorListener): () => void {
+  cursorSubs.add(cb)
+  if (cursorTimer === undefined) {
+    cursorTimer = window.setInterval(pollCursorTick, 120)
+  }
+  return () => {
+    cursorSubs.delete(cb)
+    if (cursorSubs.size === 0 && cursorTimer !== undefined) {
+      window.clearInterval(cursorTimer)
+      cursorTimer = undefined
+    }
+  }
+}
+
 /**
  * Наведение над элементом, который лежит поверх страницы. Когда курсор уходит с него прямо
  * на страницу во вкладке, окно не получает события ухода мыши и :hover залипает.
@@ -252,20 +299,17 @@ export function useHoverOverPage(): [React.RefObject<HTMLDivElement | null>, boo
   const [hot, setHot] = useState(false)
   useEffect(() => {
     if (!hot) return
-    let alive = true
-    const timer = window.setInterval(async () => {
+    return subscribeCursor(({ x, y }) => {
       const el = ref.current
-      if (!el) return
-      const { x, y } = await window.masaki.cursor()
+      if (!el || !el.isConnected) {
+        setHot(false)
+        return
+      }
       const r = el.getBoundingClientRect()
       const pad = 6
       const inside = x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
-      if (alive && !inside) setHot(false)
-    }, 120)
-    return () => {
-      alive = false
-      window.clearInterval(timer)
-    }
+      if (!inside) setHot(false)
+    })
   }, [hot])
   return [ref, hot, () => setHot(true)]
 }
@@ -298,7 +342,7 @@ export function AddressLabel({ tab, hideSecurity = false, hideSearchIcon = false
       </>
     )
   }
-  const query = searchQueryOf(tab.url)
+  const query = !tab.certBypassed ? searchQueryOf(tab.url) : null
   if (query) {
     return (
       <>
@@ -307,8 +351,8 @@ export function AddressLabel({ tab, hideSecurity = false, hideSearchIcon = false
       </>
     )
   }
-  const secure = tab.url.startsWith('https:')
-  const insecure = tab.url.startsWith('http:')
+  const secure = tab.url.startsWith('https:') && !tab.certBypassed
+  const insecure = tab.url.startsWith('http:') || !!tab.certBypassed
   let rest = ''
   try {
     const u = new URL(tab.url)

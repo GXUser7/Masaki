@@ -124,11 +124,25 @@ const cardItem = (c: Card): CardItem => ({
   expYear: c.expYear
 })
 
+/** Оплата картой разрешена только по HTTPS (и на localhost/127.0.0.1 для локальных тестов). */
+export function isCardOriginAllowed(origin: string | undefined): boolean {
+  if (!origin) return false
+  try {
+    const u = new URL(origin)
+    if (u.protocol === 'https:') return true
+    if (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]')) return true
+    return false
+  } catch {
+    return false
+  }
+}
+
 export function listAddresses(): AddressItem[] {
   return liveA().map(addressItem)
 }
 
-export function listCards(): CardItem[] {
+export function listCards(origin?: string): CardItem[] {
+  if (origin !== undefined && !isCardOriginAllowed(origin)) return []
   return liveC().map(cardItem)
 }
 
@@ -224,10 +238,21 @@ export const isPlainCard = (x: object): x is { kind: 'card' } & Omit<Card, 'numb
   (x as { kind?: unknown }).kind === 'card'
 
 export function syncExport(): PlainAutofill[] {
+  const cards: PlainAutofill[] = []
+  for (const c of data.cards) {
+    if (c.deleted) {
+      cards.push({ kind: 'card', ...c, number: '' })
+      continue
+    }
+    const num = decrypt(c)
+    // Сбой DPAPI не должен отправлять пустой номер карты в сейф и затирать карту на других устройствах.
+    if (!num) continue
+    cards.push({ kind: 'card', ...c, number: num })
+  }
   return [
     ...data.addresses.map((a) => ({ kind: 'address' as const, ...a })),
     // Полный номер карты уходит на Диск уже зашифрованным ключом сейфа (sync.ts шифрует каждую запись).
-    ...data.cards.map((c) => ({ kind: 'card' as const, ...c, number: c.deleted ? '' : decrypt(c) ?? '' }))
+    ...cards
   ]
 }
 
@@ -245,24 +270,27 @@ export function syncApply(items: PlainAutofill[]): void {
     } else if (isPlainCard(r)) {
       const c = data.cards.find((x) => x.id === r.id)
       if (c && c.t >= r.t) continue
-      const num = r.deleted ? '' : String(r.number ?? '')
+      const num = r.deleted ? '' : String(r.number ?? '').trim()
+      if (!r.deleted && !num) continue
       const next: Card = {
         id: r.id,
         t: r.t,
         deleted: r.deleted || undefined,
-        holder: r.holder ?? '',
+        holder: r.deleted ? '' : (r.holder ?? ''),
         number: num ? encrypt(num) : '',
-        last4: num ? num.slice(-4) : (r.last4 ?? ''),
-        expMonth: r.expMonth ?? 0,
-        expYear: r.expYear ?? 0,
-        nick: r.nick ?? ''
+        last4: r.deleted ? '' : (num ? num.slice(-4) : (r.last4 ?? '')),
+        expMonth: r.deleted ? 0 : (r.expMonth ?? 0),
+        expYear: r.deleted ? 0 : (r.expYear ?? 0),
+        nick: r.deleted ? '' : (r.nick ?? '')
       }
       if (c) Object.assign(c, next)
       else data.cards.push(next)
       changed = true
     }
   }
-  if (changed) persist()
+  if (!changed) return
+  file.write(data, 200)
+  hooks.ui('autofill-changed')
 }
 
 // ---------- Подстановка в страницу ----------
@@ -315,6 +343,16 @@ export function cardValues(number: string, c: Card): Record<string, string> {
 export function fill(wcId: number, kind: 'address' | 'card', recordId: string, frame?: Electron.WebFrameMain): void {
   const wc = webContents.fromId(wcId)
   if (!wc || wc.isDestroyed() || wc.getType() !== 'webview') return
+  const target = frame ?? wc.mainFrame
+  if (!target) return
+  let origin = ''
+  try {
+    if (target.detached) return
+    origin = target.origin
+  } catch {
+    return
+  }
+  if (kind === 'card' && !isCardOriginAllowed(origin)) return
   let values: Record<string, string> | null = null
   if (kind === 'address') {
     const a = getAddress(recordId)
@@ -322,7 +360,7 @@ export function fill(wcId: number, kind: 'address' | 'card', recordId: string, f
   } else {
     const c = liveC().find((x) => x.id === recordId)
     const num = c ? decrypt(c) : null
-    if (c && num != null) values = cardValues(num, c)
+    if (c && num) values = cardValues(num, c)
   }
   if (values) {
     if (frame) frame.send('af:fill', values)

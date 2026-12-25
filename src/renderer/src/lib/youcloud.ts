@@ -9,14 +9,16 @@ export const YOUCLOUD_URL = 'https://youcloud.inkerror67.workers.dev/'
 const ORIGINS = ['https://youcloud.inkerror67.workers.dev', 'http://localhost:5190']
 
 export function isYouCloud(url: string): boolean {
-  try {
-    return ORIGINS.includes(new URL(url).origin)
-  } catch {
-    return false
+  for (const origin of ORIGINS) {
+    if (!url.startsWith(origin)) continue
+    const next = url.charCodeAt(origin.length)
+    if (Number.isNaN(next) || next === 47 || next === 63 || next === 35) return true
   }
+  return false
 }
 
 export function youcloudTransparent(url: string): boolean {
+  if (window.masaki.appUrl) return false
   return isYouCloud(url) && !useStore.getState().settings.addons.glass.exclude.includes(hostOf(url))
 }
 
@@ -52,13 +54,24 @@ export function startDiscordPresence(): () => void {
     )
   }
   update()
-  return useStore.subscribe(update)
+  return useStore.subscribe((s, prev) => {
+    if (s.tabs === prev.tabs) return
+    update()
+  })
 }
+
+let ycHistoryRef: unknown = null
+let ycHistoryFound = false
 
 /** Пользовались ли YouCloud в Masaki: тогда палитра предлагает искать музыку и там. */
 export function youcloudKnown(): boolean {
   const s = useStore.getState()
-  return s.tabs.some((t) => t.kind === 'web' && isYouCloud(t.url)) || s.history.some((h) => isYouCloud(h.url))
+  if (s.tabs.some((t) => t.kind === 'web' && isYouCloud(t.url))) return true
+  if (s.history !== ycHistoryRef) {
+    ycHistoryRef = s.history
+    ycHistoryFound = s.history.some((h) => isYouCloud(h.url))
+  }
+  return ycHistoryFound
 }
 
 /** Открыть YouCloud — уже открытую вкладку, если есть; с запросом — сразу на его поиск. */
@@ -74,9 +87,14 @@ export function openYouCloud(query?: string): void {
   const el = wv(open.id)
   if (route && el) void el.executeJavaScript(`location.hash = ${JSON.stringify(route)}`).catch(() => undefined)
   else if (route) {
-    const url = new URL(open.url)
-    url.hash = route
-    s.updateTab(open.id, { url: url.href, initialUrl: url.href, resumeKey: undefined })
+    try {
+      const url = new URL(open.url)
+      url.hash = route
+      s.updateTab(open.id, { url: url.href, initialUrl: url.href, resumeKey: undefined })
+    } catch {
+      const href = YOUCLOUD_URL + route
+      s.updateTab(open.id, { url: href, initialUrl: href, resumeKey: undefined })
+    }
   }
 }
 
@@ -120,7 +138,9 @@ export function mediaAction(t: Tab, action: 'play' | 'pause' | 'previoustrack' |
   if (!el) return
   el.send('media:action', action, time)
   if (action === 'pause') useStore.getState().updateTab(t.id, { pausedByUs: true })
-  if (action === 'play') useStore.getState().updateTab(t.id, { pausedByUs: false })
+  if (action === 'play' || action === 'nexttrack' || action === 'previoustrack') {
+    useStore.getState().updateTab(t.id, { pausedByUs: false })
+  }
 }
 
 const ACTIONS = new Set(['play', 'pause', 'previoustrack', 'nexttrack', 'seekto', 'seekbackward', 'seekforward', 'stop'])

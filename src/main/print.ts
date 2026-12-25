@@ -14,6 +14,13 @@ interface PrintHooks {
 
 const MM_PER_INCH = 25.4
 const PX_PER_INCH = 96
+const PRINT_TIMEOUT_MS = 60_000
+const PDF_TIMEOUT_MS = 30_000
+const JS_TIMEOUT_MS = 3_000
+const MAX_PAGE_NUM = 100_000
+
+const guestQueues = new Map<number, Promise<unknown>>()
+const previewSeq = new Map<number, number>()
 
 function clamp(n: number, min: number, max: number): number {
   return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : min
@@ -48,27 +55,39 @@ function nativeMargins(opts: PrintOptions): WebContentsPrintOptions['margins'] {
   return { marginType: 'default' }
 }
 
-/** Разбор строки диапазонов «1-3, 5» в 0-indexed интервалы для webContents.print. */
-function parsePageRanges(raw: string): { from: number; to: number }[] | undefined {
-  const s = raw.trim()
-  if (!s) return undefined
+export type ParsedPageRanges =
+  | { ok: true; ranges: { from: number; to: number }[] | undefined; normalized: string | undefined }
+  | { ok: false; error: string }
+
+/** Строгий разбор строки диапазонов «1-3, 5» в 0-indexed интервалы с проверкой синтаксиса и границ. */
+export function parsePageRanges(raw: string, maxPages?: number): ParsedPageRanges {
+  const s = (raw ?? '').trim()
+  if (!s) return { ok: true, ranges: undefined, normalized: undefined }
   const out: { from: number; to: number }[] = []
-  for (const part of s.split(',')) {
-    const p = part.trim()
-    if (!p) continue
+  const parts = s.split(',')
+  for (const rawPart of parts) {
+    const p = rawPart.trim()
+    if (!p) return { ok: false, error: 'Некорректный диапазон страниц (пример: 1-3, 5)' }
     const m = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(p)
-    if (!m) continue
-    const a = Math.max(1, parseInt(m[1], 10))
-    const b = m[2] ? Math.max(a, parseInt(m[2], 10)) : a
+    if (!m) return { ok: false, error: 'Некорректный диапазон страниц (пример: 1-3, 5)' }
+    const a = parseInt(m[1], 10)
+    const b = m[2] !== undefined ? parseInt(m[2], 10) : a
+    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 1 || b < 1) {
+      return { ok: false, error: 'Номера страниц начинаются с 1' }
+    }
+    if (b < a) {
+      return { ok: false, error: `Начало диапазона больше конца (${a}-${b})` }
+    }
+    if (b > MAX_PAGE_NUM) {
+      return { ok: false, error: 'Слишком большой номер страницы' }
+    }
+    if (typeof maxPages === 'number' && maxPages > 0 && b > maxPages) {
+      return { ok: false, error: `Страница ${b} выходит за пределы документа (всего ${maxPages})` }
+    }
     out.push({ from: a - 1, to: b - 1 })
   }
-  return out.length ? out : undefined
-}
-
-function normalizePageRangesString(raw: string): string | undefined {
-  const parsed = parsePageRanges(raw)
-  if (!parsed) return undefined
-  return parsed.map((r) => (r.from === r.to ? String(r.from + 1) : `${r.from + 1}-${r.to + 1}`)).join(', ')
+  const normalized = out.map((r) => (r.from === r.to ? String(r.from + 1) : `${r.from + 1}-${r.to + 1}`)).join(', ')
+  return { ok: true, ranges: out, normalized }
 }
 
 function countPdfPages(buf: Buffer): number {
@@ -84,7 +103,84 @@ function resolveGuest(wcId: unknown, sender: WebContents, isUi: (wc: WebContents
   return wc
 }
 
+/** Выполнить операцию над гостем, гарантированно завершив обещание при destroyed / render-process-gone / таймауте. */
+function withGuestGuard<T>(guest: WebContents, timeoutMs: number, timeoutMsg: string, start: () => Promise<T>): Promise<T> {
+  if (guest.isDestroyed()) return Promise.reject(new Error('Вкладка закрыта'))
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      if (!guest.isDestroyed()) {
+        guest.removeListener('destroyed', onGone)
+        guest.removeListener('render-process-gone', onGone)
+      }
+    }
+    const ok = (val: T): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(val)
+    }
+    const fail = (err: Error): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const onGone = (): void => fail(new Error('Вкладка была закрыта или перезагружена'))
+    const timer = setTimeout(() => fail(new Error(timeoutMsg)), timeoutMs)
+    timer.unref?.()
+    guest.once('destroyed', onGone)
+    guest.once('render-process-gone', onGone)
+    try {
+      start().then(ok, (err) => fail(err instanceof Error ? err : new Error(String(err))))
+    } catch (err) {
+      fail(err instanceof Error ? err : new Error(String(err)))
+    }
+  })
+}
+
+/** Сериализовать операции печати/рендера PDF по guest.id, чтобы grayscale CSS и suspend/resume не перемешивались. */
+function enqueueGuest<T>(guest: WebContents, task: () => Promise<T>): Promise<T> {
+  const id = guest.id
+  const prev = guestQueues.get(id) ?? Promise.resolve()
+  const next = prev
+    .catch(() => undefined)
+    .then(() => {
+      if (guest.isDestroyed()) throw new Error('Вкладка закрыта')
+      return task()
+    })
+  const tail = next.then(
+    () => undefined,
+    () => undefined
+  )
+  guestQueues.set(id, tail)
+  void tail.finally(() => {
+    if (guestQueues.get(id) === tail) guestQueues.delete(id)
+  })
+  return next
+}
+
+/** Временно отключить прозрачность «Прозрачных сайтов» на время печати, чтобы тёмные сайты не выходили белыми на белом. */
+async function withGlassSuspended<T>(guest: WebContents, fn: () => Promise<T>): Promise<T> {
+  await withGuestGuard(guest, JS_TIMEOUT_MS, 'Таймаут подготовки страницы', () =>
+    guest.executeJavaScript('window.__masakiGlass?.suspend?.()', true)
+  ).catch(() => undefined)
+  try {
+    return await fn()
+  } finally {
+    if (!guest.isDestroyed()) {
+      await withGuestGuard(guest, JS_TIMEOUT_MS, 'Таймаут восстановления страницы', () =>
+        guest.executeJavaScript('window.__masakiGlass?.resume?.()', true)
+      ).catch(() => undefined)
+    }
+  }
+}
+
 async function renderPdf(guest: WebContents, opts: PrintOptions): Promise<Buffer> {
+  const parsed = parsePageRanges(opts.pageRanges || '')
+  if (!parsed.ok) throw new Error(parsed.error)
+
   const pdfOpts: PrintToPDFOptions = {
     pageSize: opts.paperSize,
     landscape: !!opts.landscape,
@@ -94,24 +190,29 @@ async function renderPdf(guest: WebContents, opts: PrintOptions): Promise<Buffer
     displayHeaderFooter: !!opts.headersFooters,
     preferCSSPageSize: false
   }
-  const ranges = normalizePageRangesString(opts.pageRanges || '')
-  if (ranges) pdfOpts.pageRanges = ranges
+  if (parsed.normalized) pdfOpts.pageRanges = parsed.normalized
 
-  let cssKey: string | null = null
-  if (!opts.color) {
-    try {
-      cssKey = await guest.insertCSS(':root { filter: grayscale(1) !important; }')
-    } catch {
-      cssKey = null
-    }
-  }
-  try {
-    return await guest.printToPDF(pdfOpts)
-  } finally {
-    if (cssKey && !guest.isDestroyed()) {
-      await guest.removeInsertedCSS(cssKey).catch(() => undefined)
-    }
-  }
+  return enqueueGuest(guest, () =>
+    withGlassSuspended(guest, async () => {
+      let cssKey: string | null = null
+      if (!opts.color) {
+        try {
+          cssKey = await withGuestGuard(guest, JS_TIMEOUT_MS, 'Таймаут применения фильтра', () =>
+            guest.insertCSS(':root { filter: grayscale(1) !important; }')
+          )
+        } catch {
+          cssKey = null
+        }
+      }
+      try {
+        return await withGuestGuard(guest, PDF_TIMEOUT_MS, 'Таймаут формирования PDF', () => guest.printToPDF(pdfOpts))
+      } finally {
+        if (cssKey && !guest.isDestroyed()) {
+          await guest.removeInsertedCSS(cssKey).catch(() => undefined)
+        }
+      }
+    })
+  )
 }
 
 export function registerPrintIpc(hooks: PrintHooks): void {
@@ -137,12 +238,32 @@ export function registerPrintIpc(hooks: PrintHooks): void {
     const guest = resolveGuest(wcId, e.sender, hooks.isUi)
     if (!guest) return null
     try {
-      return (await guest.executeJavaScript(`(() => {
+      return (await withGuestGuard(guest, JS_TIMEOUT_MS, 'Таймаут чтения изображения', () =>
+        guest.executeJavaScript(`(() => {
         const root = document.documentElement;
         if (root && root.tagName.toLowerCase() === 'svg') {
+          const parseSvgLen = (raw) => {
+            if (!raw) return 0;
+            const s = raw.trim();
+            if (!s || /(%|vw|vh|vmin|vmax|em|rem)$/i.test(s)) return 0;
+            const m = /^([+-]?(?:\\d+\\.?\\d*|\\.\\d+))(px|mm|cm|in|pt|pc)?$/i.exec(s);
+            if (!m) return 0;
+            const val = parseFloat(m[1]);
+            if (!Number.isFinite(val) || val <= 0) return 0;
+            const unit = (m[2] || 'px').toLowerCase();
+            if (unit === 'in') return val * 96;
+            if (unit === 'cm') return val * (96 / 2.54);
+            if (unit === 'mm') return val * (96 / 25.4);
+            if (unit === 'pt') return val * (96 / 72);
+            if (unit === 'pc') return val * 16;
+            return val;
+          };
           const vb = root.getAttribute('viewBox')?.trim().split(/[\\s,]+/).map(Number);
-          const w = parseFloat(root.getAttribute('width') || '') || (vb && vb.length === 4 ? vb[2] : 0) || root.getBoundingClientRect().width;
-          const h = parseFloat(root.getAttribute('height') || '') || (vb && vb.length === 4 ? vb[3] : 0) || root.getBoundingClientRect().height;
+          const vbW = vb && vb.length === 4 && Number.isFinite(vb[2]) && vb[2] > 0 ? vb[2] : 0;
+          const vbH = vb && vb.length === 4 && Number.isFinite(vb[3]) && vb[3] > 0 ? vb[3] : 0;
+          const rect = root.getBoundingClientRect();
+          const w = parseSvgLen(root.getAttribute('width')) || vbW || rect.width;
+          const h = parseSvgLen(root.getAttribute('height')) || vbH || rect.height;
           if (w > 0 && h > 0) return { isImage: true, width: w, height: h };
         }
         const imgs = [...document.querySelectorAll('img')].filter((i) => i.naturalWidth > 0 && i.naturalHeight > 0);
@@ -153,7 +274,8 @@ export function registerPrintIpc(hooks: PrintHooks): void {
           return { isImage: true, width: imgs[0].naturalWidth, height: imgs[0].naturalHeight };
         }
         return { isImage: false, width: 0, height: 0 };
-      })()`)) as { isImage: boolean; width: number; height: number }
+      })()`)
+      )) as { isImage: boolean; width: number; height: number }
     } catch {
       return null
     }
@@ -162,8 +284,44 @@ export function registerPrintIpc(hooks: PrintHooks): void {
   ipcMain.handle('print:preview', async (e, wcId: unknown, opts: PrintOptions) => {
     const guest = resolveGuest(wcId, e.sender, hooks.isUi)
     if (!guest) return { ok: false, error: 'Вкладка недоступна для печати' }
+    const parsed = parsePageRanges(opts.pageRanges || '')
+    if (!parsed.ok) return { ok: false, error: parsed.error }
+    const seq = (previewSeq.get(guest.id) ?? 0) + 1
+    previewSeq.set(guest.id, seq)
     try {
-      const buf = await renderPdf(guest, opts)
+      const buf = await enqueueGuest(guest, async () => {
+        if (previewSeq.get(guest.id) !== seq) return null
+        return withGlassSuspended(guest, async () => {
+          let cssKey: string | null = null
+          if (!opts.color) {
+            try {
+              cssKey = await withGuestGuard(guest, JS_TIMEOUT_MS, 'Таймаут применения фильтра', () =>
+                guest.insertCSS(':root { filter: grayscale(1) !important; }')
+              )
+            } catch {
+              cssKey = null
+            }
+          }
+          try {
+            const pdfOpts: PrintToPDFOptions = {
+              pageSize: opts.paperSize,
+              landscape: !!opts.landscape,
+              scale: clamp((opts.scale || 100) / 100, 0.1, 2.0),
+              margins: pdfMarginsInches(opts),
+              printBackground: !!opts.printBackground,
+              displayHeaderFooter: !!opts.headersFooters,
+              preferCSSPageSize: false
+            }
+            if (parsed.normalized) pdfOpts.pageRanges = parsed.normalized
+            return await withGuestGuard(guest, PDF_TIMEOUT_MS, 'Таймаут формирования PDF', () => guest.printToPDF(pdfOpts))
+          } finally {
+            if (cssKey && !guest.isDestroyed()) {
+              await guest.removeInsertedCSS(cssKey).catch(() => undefined)
+            }
+          }
+        })
+      })
+      if (!buf) return { ok: false, superseded: true }
       return { ok: true, pdf: new Uint8Array(buf), pages: countPdfPages(buf) }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -173,6 +331,9 @@ export function registerPrintIpc(hooks: PrintHooks): void {
   ipcMain.handle('print:run', async (e, wcId: unknown, opts: PrintOptions) => {
     const guest = resolveGuest(wcId, e.sender, hooks.isUi)
     if (!guest) return { ok: false, error: 'Вкладка недоступна для печати' }
+    const parsed = parsePageRanges(opts.pageRanges || '')
+    if (!parsed.ok) return { ok: false, error: parsed.error }
+
     const owner = hooks.parentWin(e.sender)
     if (!opts.deviceName || opts.deviceName === '__pdf__') {
       try {
@@ -184,6 +345,7 @@ export function registerPrintIpc(hooks: PrintHooks): void {
         }
         const { canceled, filePath } = owner ? await dialog.showSaveDialog(owner, dlgOpts) : await dialog.showSaveDialog(dlgOpts)
         if (canceled || !filePath) return { ok: false, canceled: true }
+        if (guest.isDestroyed()) return { ok: false, error: 'Вкладка была закрыта' }
         const buf = await renderPdf(guest, opts)
         await fs.promises.writeFile(filePath, buf)
         return { ok: true, savedPath: filePath }
@@ -204,23 +366,59 @@ export function registerPrintIpc(hooks: PrintHooks): void {
       margins: nativeMargins(opts),
       duplexMode: opts.duplex || 'simplex'
     }
-    const ranges = parsePageRanges(opts.pageRanges || '')
-    if (ranges) nativeOpts.pageRanges = ranges
+    if (opts.headersFooters) {
+      const title = (guest.getTitle() || '').trim()
+      const url = guest.getURL() || ''
+      const date = new Date().toLocaleDateString('ru-RU')
+      nativeOpts.header = title ? `${date} — ${title}` : date
+      nativeOpts.footer = url
+    }
+    if (parsed.ranges) nativeOpts.pageRanges = parsed.ranges
 
-    return new Promise<{ ok: boolean; error?: string }>((resolve) => {
-      try {
-        guest.print(nativeOpts, (success, failureReason) => {
-          resolve(success ? { ok: true } : { ok: false, error: failureReason || 'Принтер не принял задание' })
-        })
-      } catch (err) {
-        resolve({ ok: false, error: err instanceof Error ? err.message : String(err) })
-      }
-    })
+    try {
+      return await enqueueGuest(guest, () =>
+        withGlassSuspended(guest, () =>
+          withGuestGuard<{ ok: boolean; error?: string }>(
+            guest,
+            PRINT_TIMEOUT_MS,
+            'Принтер не ответил вовремя',
+            () =>
+              new Promise((resolve) => {
+                try {
+                  guest.print(nativeOpts, (success, failureReason) => {
+                    resolve(success ? { ok: true } : { ok: false, error: failureReason || 'Принтер не принял задание' })
+                  })
+                } catch (err) {
+                  resolve({ ok: false, error: err instanceof Error ? err.message : String(err) })
+                }
+              })
+          )
+        )
+      )
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
   })
 
-  ipcMain.handle('print:system', (e, wcId: unknown) => {
+  ipcMain.handle('print:system', async (e, wcId: unknown) => {
     const guest = resolveGuest(wcId, e.sender, hooks.isUi)
     if (!guest) return
-    guest.print({ silent: false })
+    await enqueueGuest(guest, () =>
+      withGlassSuspended(guest, () =>
+        withGuestGuard<void>(
+          guest,
+          PRINT_TIMEOUT_MS * 5,
+          'Системный диалог печати закрыт по таймауту',
+          () =>
+            new Promise((resolve) => {
+              try {
+                guest.print({ silent: false }, () => resolve())
+              } catch {
+                resolve()
+              }
+            })
+        )
+      )
+    ).catch(() => undefined)
   })
 }

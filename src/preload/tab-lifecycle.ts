@@ -29,10 +29,26 @@ function installTabLifecycle(report: (protectedFromSleep: boolean) => void): voi
     return false
   }
 
+  const isPeerActive = (peer: RTCPeerConnection): boolean => {
+    if (peer.signalingState === 'closed') return false
+    const cs = peer.connectionState
+    if (cs === 'failed' || cs === 'disconnected' || cs === 'closed') return false
+    const ics = peer.iceConnectionState
+    if (ics === 'failed' || ics === 'disconnected' || ics === 'closed') return false
+    return true
+  }
+
   const update = (): void => {
     for (const el of touched) if (!isStillDirty(el)) touched.delete(el)
     for (const stream of streams) if (!stream.getTracks().some((track) => track.readyState === 'live')) streams.delete(stream)
-    for (const peer of peers) if (peer.signalingState === 'closed') peers.delete(peer)
+    for (const peer of peers) {
+      if (!isPeerActive(peer)) {
+        peers.delete(peer)
+        peer.removeEventListener('signalingstatechange', update)
+        peer.removeEventListener('connectionstatechange', update)
+        peer.removeEventListener('iceconnectionstatechange', update)
+      }
+    }
     const value = touched.size > 0 || streams.size > 0 || peers.size > 0
     if (value !== last) { last = value; report(value) }
   }
@@ -99,6 +115,8 @@ function installTabLifecycle(report: (protectedFromSleep: boolean) => void): voi
       const peer = new target(...args)
       peers.add(peer)
       peer.addEventListener('signalingstatechange', update)
+      peer.addEventListener('connectionstatechange', update)
+      peer.addEventListener('iceconnectionstatechange', update)
       update()
       return peer
     }

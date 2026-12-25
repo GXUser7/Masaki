@@ -2,6 +2,8 @@
 // за курсором — до MAX px — и пружиной возвращаются. Двигаем свойство translate, а не transform: transform
 // у кнопок занят их собственными пружинами (наведение, нажатие).
 
+import { subscribeCursor } from '../components/parts'
+
 const SEL = '.ib.wb, .capsule > .ib, .dk-add, .lbl-add'
 const PULL = 0.3
 const MAX = 6
@@ -19,11 +21,15 @@ export function startMagnet(): () => void {
   let hot: HTMLElement | null = null
   let hotRect: DOMRect | null = null
   let raf = 0
-  let poll: number | undefined
+  let stopPoll: (() => void) | null = null
 
   const loop = (): void => {
     raf = 0
     for (const [node, s] of springs) {
+      if (!node.isConnected) {
+        springs.delete(node)
+        continue
+      }
       s.x += (s.tx - s.x) * 0.2
       s.y += (s.ty - s.y) * 0.2
       if (node !== hot && Math.abs(s.x) < 0.05 && Math.abs(s.y) < 0.05) {
@@ -39,8 +45,8 @@ export function startMagnet(): () => void {
     if (!raf) raf = requestAnimationFrame(loop)
   }
   const release = (): void => {
-    window.clearInterval(poll)
-    poll = undefined
+    stopPoll?.()
+    stopPoll = null
     if (!hot) return
     const s = springs.get(hot)
     if (s) {
@@ -66,13 +72,15 @@ export function startMagnet(): () => void {
       const r = node.getBoundingClientRect()
       hotRect = new DOMRect(r.x - s.x, r.y - s.y, r.width, r.height)
       // Курсор может уйти с кнопки прямо на страницу во вкладке — окно этого не заметит: сверяемся
-      // с настоящим курсором, как useHoverOverPage.
-      poll = window.setInterval(async () => {
+      // с настоящим курсором через общий поллер.
+      stopPoll = subscribeCursor(({ x, y }) => {
         const rect = hotRect
-        if (!rect) return
-        const { x, y } = await window.masaki.cursor()
+        if (!rect || !hot || !hot.isConnected) {
+          release()
+          return
+        }
         if (x < rect.left - 8 || x > rect.right + 8 || y < rect.top - 8 || y > rect.bottom + 8) release()
-      }, 120)
+      })
     }
     if (!hot || !hotRect) return
     const s = springs.get(hot)

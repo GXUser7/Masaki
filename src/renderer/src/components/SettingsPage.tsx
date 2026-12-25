@@ -17,7 +17,7 @@ import {
   type UpdateState,
   type WebHandler
 } from '../../../shared/types'
-import { customPairFromSeed, handmadeIds, handmadeNames, seedPresets, swatchOf } from '../lib/theme'
+import { applyTokens, customPairFromSeed, handmadeIds, handmadeNames, seedPresets, swatchOf } from '../lib/theme'
 import { assignFavoriteFolder, deleteFavoriteFolder, folderNames, renameFavoriteFolder, ungroupFavoriteFolder } from '../lib/favoriteFolders'
 import { moveTiles, tileKeys } from '../lib/reorder'
 import { getSettingsProgress, patchSettingsProgress, pruneSettingsProgress, settingsDataCache } from '../lib/settingsCache'
@@ -387,15 +387,15 @@ const ShortcutRow = memo(function ShortcutRow({
         <small>{item.url}</small>
       </span>
       {allowFolders &&
-        (item.folder ? (
+        (item.folder?.trim() ? (
           <button
             className="sc-folder-pick"
-            aria-label={`Папка закладки «${item.title}»: ${item.folder}`}
+            aria-label={`Папка закладки «${item.title}»: ${item.folder.trim()}`}
             title="Сменить или убрать папку"
             onClick={(e) => onFolderMenu(e, index)}
           >
             <Icon name="folderOpen" />
-            <span>{item.folder}</span>
+            <span>{item.folder.trim()}</span>
             <Icon name="down" />
           </button>
         ) : (
@@ -530,10 +530,11 @@ const ShortcutEditor = memo(function ShortcutEditor({
     const out: { item: Shortcut; realIndex: number; key: string }[] = []
     for (let i = 0; i < items.length; i++) {
       const it = items[i]
+      const folder = it.folder?.trim()
       if (activeFilter === FILTER_NONE) {
-        if (it.folder?.trim()) continue
+        if (folder) continue
       } else if (activeFilter !== FILTER_ALL) {
-        if (it.folder !== activeFilter) continue
+        if (folder !== activeFilter) continue
       }
       out.push({ item: it, realIndex: i, key: allKeys[i] })
     }
@@ -590,17 +591,18 @@ const ShortcutEditor = memo(function ShortcutEditor({
     if (!it) return
     const r = e.currentTarget.getBoundingClientRect()
     const names = folderNames(cur)
+    const currentFolder = it.folder?.trim()
     const entries: MenuEntry[] = [
       { kind: 'header', label: it.title, sub: 'Папка избранного' },
       ...names.map(
         (name): MenuEntry => ({
           kind: 'item',
-          icon: it.folder === name ? 'check' : 'folderOpen',
+          icon: currentFolder === name ? 'check' : 'folderOpen',
           label: name,
           run: () => onChangeRef.current(assignFavoriteFolder(itemsRef.current, realIndex, name))
         })
       ),
-      ...(it.folder
+      ...(currentFolder
         ? [
             {
               kind: 'item' as const,
@@ -610,7 +612,7 @@ const ShortcutEditor = memo(function ShortcutEditor({
             }
           ]
         : []),
-      ...(names.length > 0 || it.folder ? [{ kind: 'sep' as const }] : []),
+      ...(names.length > 0 || currentFolder ? [{ kind: 'sep' as const }] : []),
       {
         kind: 'item',
         icon: 'add',
@@ -839,8 +841,14 @@ const ShortcutEditor = memo(function ShortcutEditor({
                 aria-label="Название папки"
                 onChange={(e) => setPromptVal(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') submitPrompt()
-                  else if (e.key === 'Escape') setPrompt(null)
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    submitPrompt()
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setPrompt(null)
+                  }
                 }}
               />
               <div className="sc-folder-pop-acts">
@@ -961,19 +969,24 @@ const ChromeImport = memo(function ChromeImport({ tabId }: { tabId: string }): R
     setBusy(true)
     setDone(null)
     setError(null)
-    const r = await window.masaki.chrome.import(p.dir, pick)
-    const st = useStore.getState()
-    const fav = mergeSites(st.settings.favorites, r.bookmarks)
-    const sc = mergeSites(st.settings.shortcuts, r.shortcuts)
-    st.setSettings({ favorites: fav.list, shortcuts: sc.list })
-    if (r.history) useStore.setState({ history: await window.masaki.history.list() })
-    const parts: string[] = []
-    if (pick.bookmarks) parts.push(`в избранное — ${fav.added}`)
-    if (pick.shortcuts) parts.push(`ярлыков — ${sc.added}`)
-    if (pick.history && !r.error) parts.push(`страниц истории — ${r.history}`)
-    if (parts.length) setDone('Перенесено: ' + parts.join(', ') + '. Повторы пропущены.')
-    setError(r.error ?? null)
-    setBusy(false)
+    try {
+      const r = await window.masaki.chrome.import(p.dir, pick)
+      const st = useStore.getState()
+      const fav = mergeSites(st.settings.favorites, r.bookmarks)
+      const sc = mergeSites(st.settings.shortcuts, r.shortcuts)
+      st.setSettings({ favorites: fav.list, shortcuts: sc.list })
+      if (r.history) useStore.setState({ history: await window.masaki.history.list() })
+      const parts: string[] = []
+      if (pick.bookmarks) parts.push(`в избранное — ${fav.added}`)
+      if (pick.shortcuts) parts.push(`ярлыков — ${sc.added}`)
+      if (pick.history && !r.error) parts.push(`страниц истории — ${r.history}`)
+      if (parts.length) setDone('Перенесено: ' + parts.join(', ') + '. Повторы пропущены.')
+      setError(r.error ?? null)
+    } catch {
+      setError('Не удалось перенести данные из Chrome.')
+    } finally {
+      setBusy(false)
+    }
   }
   const toggle =
     (k: keyof typeof what) =>
@@ -1131,11 +1144,15 @@ const CustomColor = memo(function CustomColor({
   const svRef = useRef<HTMLDivElement>(null)
   const hueRef = useRef<HTMLDivElement>(null)
   const rafRef = useRef(0)
-  const pendingRef = useRef<string | null>(null)
+  const pendingPreviewRef = useRef<string | null>(null)
+  const uncommittedRef = useRef<string | null>(null)
+  const darkRef = useRef(dark)
+  darkRef.current = dark
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
 
   useEffect(() => {
+    if (uncommittedRef.current) return
     const curHex = hsvToHex(hsvRef.current.h, hsvRef.current.s, hsvRef.current.v)
     if (normProp !== curHex) {
       setHsv((prev) => hexToHsv(normProp, prev.h))
@@ -1146,31 +1163,55 @@ const CustomColor = memo(function CustomColor({
   useEffect(
     () => () => {
       if (rafRef.current) window.cancelAnimationFrame(rafRef.current)
+      if (uncommittedRef.current) {
+        const finalHex = uncommittedRef.current
+        uncommittedRef.current = null
+        onChangeRef.current(finalHex)
+      }
     },
     []
   )
 
-  const scheduleEmit = useCallback((hex: string, immediate = false): void => {
-    if (immediate) {
-      if (rafRef.current) {
-        window.cancelAnimationFrame(rafRef.current)
-        rafRef.current = 0
-      }
-      pendingRef.current = null
-      onChangeRef.current(hex)
-      return
-    }
-    pendingRef.current = hex
-    if (rafRef.current) return
-    rafRef.current = window.requestAnimationFrame(() => {
-      rafRef.current = 0
-      if (pendingRef.current) {
-        const next = pendingRef.current
-        pendingRef.current = null
-        onChangeRef.current(next)
-      }
-    })
+  // Во время перетаскивания обновляем только CSS-переменные превью (0 записей на диск и 0 syncGlassAll);
+  // сохранение в настройки уходит один раз при pointerup / вводе HEX / стрелках / пипетке.
+  const applyLiveCss = useCallback((hex: string): void => {
+    const pair = customPairFromSeed(hex)
+    applyTokens(document.documentElement, darkRef.current ? pair.dark : pair.light)
   }, [])
+
+  const scheduleEmit = useCallback(
+    (hex: string, immediate = false): void => {
+      if (immediate) {
+        if (rafRef.current) {
+          window.cancelAnimationFrame(rafRef.current)
+          rafRef.current = 0
+        }
+        pendingPreviewRef.current = null
+        uncommittedRef.current = null
+        applyLiveCss(hex)
+        onChangeRef.current(hex)
+        return
+      }
+      uncommittedRef.current = hex
+      pendingPreviewRef.current = hex
+      if (rafRef.current) return
+      rafRef.current = window.requestAnimationFrame(() => {
+        rafRef.current = 0
+        if (pendingPreviewRef.current) {
+          const next = pendingPreviewRef.current
+          pendingPreviewRef.current = null
+          applyLiveCss(next)
+        }
+      })
+    },
+    [applyLiveCss]
+  )
+
+  const commitDrag = useCallback((): void => {
+    const finalHex = uncommittedRef.current
+    if (!finalHex) return
+    scheduleEmit(finalHex, true)
+  }, [scheduleEmit])
 
   const applyHsv = useCallback(
     (next: Hsv, immediate = false): void => {
@@ -1243,7 +1284,11 @@ const CustomColor = memo(function CustomColor({
         aria-valuetext={`${currentHex}, насыщенность ${Math.round(hsv.s * 100)}%, яркость ${Math.round(hsv.v * 100)}%`}
         style={{ backgroundColor: hueHex }}
         onPointerDown={(e) => {
-          e.currentTarget.setPointerCapture(e.pointerId)
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId)
+          } catch {
+            // синтетическое событие без активного pointerId
+          }
           pickSv(e.clientX, e.clientY)
         }}
         onPointerMove={(e) => {
@@ -1253,8 +1298,12 @@ const CustomColor = memo(function CustomColor({
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             pickSv(e.clientX, e.clientY, true)
             e.currentTarget.releasePointerCapture(e.pointerId)
+          } else {
+            commitDrag()
           }
         }}
+        onPointerCancel={commitDrag}
+        onLostPointerCapture={commitDrag}
         onKeyDown={(e) => {
           const step = e.shiftKey ? 0.1 : 0.02
           if (e.key === 'ArrowRight') {
@@ -1292,7 +1341,11 @@ const CustomColor = memo(function CustomColor({
         aria-valuemax={360}
         aria-valuenow={Math.round(hsv.h)}
         onPointerDown={(e) => {
-          e.currentTarget.setPointerCapture(e.pointerId)
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId)
+          } catch {
+            // синтетическое событие без активного pointerId
+          }
           pickHue(e.clientX)
         }}
         onPointerMove={(e) => {
@@ -1302,8 +1355,12 @@ const CustomColor = memo(function CustomColor({
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             pickHue(e.clientX, true)
             e.currentTarget.releasePointerCapture(e.pointerId)
+          } else {
+            commitDrag()
           }
         }}
+        onPointerCancel={commitDrag}
+        onLostPointerCapture={commitDrag}
         onKeyDown={(e) => {
           const step = e.shiftKey ? 15 : 3
           if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
@@ -1613,12 +1670,20 @@ const TabsSection = memo(function TabsSection({
   const sleepAfter = useStore((s) => s.settings.sleepAfter)
   const archiveAfter = useStore((s) => s.settings.archiveAfter)
   const memorySaver = useStore((s) => s.settings.memorySaver)
+  const powerMode = useStore((s) => s.powerMode)
   const set = useStore.getState().setSettings
   const secRef = useRef<HTMLElement>(null)
-  const [visible, setVisible] = useState(true)
+  const [visible, setVisible] = useState(false)
+  const [docHidden, setDocHidden] = useState(() => document.hidden)
   const [mem, setMem] = useState<MemorySummary | null>(null)
   const [purging, setPurging] = useState(false)
   const [purgeNote, setPurgeNote] = useState<string | null>(null)
+
+  useEffect(() => {
+    const onVis = (): void => setDocHidden(document.hidden)
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [])
 
   useEffect(() => {
     const el = secRef.current
@@ -1641,11 +1706,11 @@ const TabsSection = memo(function TabsSection({
   }, [])
 
   useEffect(() => {
-    if (!visible) return
+    if (!visible || powerMode !== 'active' || docHidden) return
     loadMem()
     const t = window.setInterval(loadMem, 4000)
     return () => window.clearInterval(t)
-  }, [visible, loadMem])
+  }, [visible, powerMode, docHidden, loadMem])
 
   const purgeNow = async (): Promise<void> => {
     setPurging(true)
@@ -1765,7 +1830,11 @@ const TraySection = memo(function TraySection(): React.JSX.Element | null {
           Значок Masaki в системном трее
           <small>Показывает значок рядом с часами Windows для быстрого возврата и фоновой работы</small>
         </span>
-        <Switch label="Значок в системном трее" on={trayEnabled} onChange={(v) => set({ trayEnabled: v })} />
+        <Switch
+          label="Значок в системном трее"
+          on={trayEnabled}
+          onChange={(v) => set(v ? { trayEnabled: true } : { trayEnabled: false, trayOnClose: false })}
+        />
       </div>
       <div className="set-row">
         <span>
@@ -2011,20 +2080,27 @@ function useSectionReveal(scrollRef: React.RefObject<HTMLDivElement | null>, tab
     const update = (animate: boolean): void => {
       const inner = scrollEl.firstElementChild
       if (!inner) return
+      // Фаза 1: пакетно считываем все геометрические свойства до любых мутаций classList (0 layout thrashing).
       const visTop = scrollEl.scrollTop
       const visBottom = visTop + scrollEl.clientHeight
+      const restoring = scrollEl.dataset.restoring === '1'
       const sections = inner.children
+      const metrics: { sec: HTMLElement; top: number; height: number }[] = []
       for (let i = 0; i < sections.length; i++) {
         const sec = sections[i] as HTMLElement
         if (sec.tagName !== 'SECTION') continue
+        metrics.push({ sec, top: sec.offsetTop, height: sec.offsetHeight })
+      }
+      // Фаза 2: применяем классы без повторных чтений геометрии.
+      for (let i = 0; i < metrics.length; i++) {
+        const { sec, top, height } = metrics[i]
         // Высокие разделы с виртуализованными списками анимируют сами строки — не поднимаем весь раздел в GPU-слой.
-        if (sec.offsetHeight > 1200) {
+        if (height > 1200) {
           visible.add(sec)
           sec.classList.remove('dlp-off', 'dlp-off-top', 'dlp-off-bot', 'dlp-enter-down', 'dlp-enter-up')
           continue
         }
-        const top = sec.offsetTop
-        const bottom = top + sec.offsetHeight
+        const bottom = top + height
         const inView = bottom > visTop && top < visBottom
         if (!inView) {
           visible.delete(sec)
@@ -2034,7 +2110,7 @@ function useSectionReveal(scrollRef: React.RefObject<HTMLDivElement | null>, tab
         } else if (!visible.has(sec)) {
           visible.add(sec)
           sec.classList.remove('dlp-off', 'dlp-off-top', 'dlp-off-bot')
-          if (animate && scrolling && scrollEl.dataset.restoring !== '1') {
+          if (animate && scrolling && !restoring) {
             sec.classList.remove('dlp-enter-down', 'dlp-enter-up')
             sec.classList.add(dir === 'down' ? 'dlp-enter-down' : 'dlp-enter-up')
           } else {

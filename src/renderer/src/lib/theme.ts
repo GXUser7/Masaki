@@ -142,20 +142,28 @@ function tokensFromScheme(s: DynamicScheme, dark: boolean): Tokens {
   }
 }
 
+const PAIR_CACHE_CAP = 128
 const pairCache = new Map<string, PalettePair>()
 
 /** Светлая и тёмная палитры по одному базовому цвету. */
 export function pairFromSeed(seed: number | string, variant: Variant = 'tonal'): PalettePair {
   const argb = typeof seed === 'string' ? argbFromHex(seed) : seed
   const key = argb + '|' + variant
-  let pair = pairCache.get(key)
-  if (!pair) {
-    pair = {
-      light: tokensFromScheme(makeScheme(argb, variant, false), false),
-      dark: tokensFromScheme(makeScheme(argb, variant, true), true)
-    }
-    pairCache.set(key, pair)
+  const hit = pairCache.get(key)
+  if (hit) {
+    pairCache.delete(key)
+    pairCache.set(key, hit)
+    return hit
   }
+  const pair: PalettePair = {
+    light: tokensFromScheme(makeScheme(argb, variant, false), false),
+    dark: tokensFromScheme(makeScheme(argb, variant, true), true)
+  }
+  if (pairCache.size >= PAIR_CACHE_CAP) {
+    const oldest = pairCache.keys().next().value
+    if (oldest !== undefined) pairCache.delete(oldest)
+  }
+  pairCache.set(key, pair)
   return pair
 }
 
@@ -172,15 +180,9 @@ export function hueOf(hex: string): number {
   }
 }
 
-/** Палитра Material You из картинки, как на Pixel: главный цвет обоев → палитра M3. */
-export async function paletteFromImage(src: string): Promise<PalettePair | null> {
-  const img = new Image()
-  img.src = src
-  try {
-    await img.decode()
-  } catch {
-    return null
-  }
+/** Палитра Material You из уже декодированной картинки (чтобы не декодировать обои дважды). */
+export function paletteFromLoadedImage(img: HTMLImageElement): PalettePair | null {
+  if (!img.naturalWidth || !img.naturalHeight) return null
   const w = 112
   const h = Math.max(1, Math.round((img.naturalHeight / img.naturalWidth) * w))
   const canvas = document.createElement('canvas')
@@ -201,6 +203,18 @@ export async function paletteFromImage(src: string): Promise<PalettePair | null>
   // Серые и почти серые обои дают монохромную тему, как на Pixel.
   if (best === NONE || Hct.fromInt(best).chroma < 12) return pairFromSeed(best === NONE ? '#808080' : best, 'mono')
   return pairFromSeed(best, 'tonal')
+}
+
+/** Палитра Material You из картинки, как на Pixel: главный цвет обоев → палитра M3. */
+export async function paletteFromImage(src: string): Promise<PalettePair | null> {
+  const img = new Image()
+  img.src = src
+  try {
+    await img.decode()
+  } catch {
+    return null
+  }
+  return paletteFromLoadedImage(img)
 }
 
 /**

@@ -109,6 +109,22 @@ function Row({ it, editing, onEdit }: { it: PasswordItem; editing: boolean; onEd
     const t = window.setTimeout(() => setCopied(false), 1500)
     return () => window.clearTimeout(t)
   }, [copied])
+  // Показанный пароль сам прячется через 30 с или при переключении окна.
+  useEffect(() => {
+    if (shown === null) return
+    const hide = (): void => setShown(null)
+    const onVis = (): void => {
+      if (document.hidden) hide()
+    }
+    const t = window.setTimeout(hide, 30_000)
+    window.addEventListener('blur', hide)
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.clearTimeout(t)
+      window.removeEventListener('blur', hide)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [shown !== null])
   if (editing) return <Editor item={it} onDone={() => onEdit(null)} />
   return (
     <div className="pw-row">
@@ -325,7 +341,7 @@ function CardEditor({ item, onDone }: { item?: CardItem; onDone: () => void }): 
       {err && <p className="err-text">{err}</p>}
       <div className="pw-edit-acts">
         <button className="perm-btn ghost" onClick={onDone}>Отмена</button>
-        <button className="perm-btn primary" disabled={!holder && !number} onClick={save}>Сохранить</button>
+        <button className="perm-btn primary" disabled={!item && !holder.trim() && !number.trim()} onClick={save}>Сохранить</button>
       </div>
     </div>
   )
@@ -359,52 +375,48 @@ function AutofillSection(): React.JSX.Element {
       {editing === 'new-address' && <AddressEditor onDone={() => setEditing(null)} />}
       {editing === 'new-card' && <CardEditor onDone={() => setEditing(null)} />}
       <div className="pw-list">
-        {addresses.map((a) => (
-          <div key={a.id} className="pw-row">
-            <Fav url="about:blank" title="Адрес" />
-            <span className="pw-t">
-              <b>{a.name || 'Адрес'}</b>
-              <small>{[a.summary, a.phone, a.email].filter(Boolean).join(' · ')}</small>
-            </span>
-            {editing === a.id ? (
-              <AddressEditor item={a} onDone={() => setEditing(null)} />
-            ) : (
-              <>
-                <button className="ib" aria-label="Изменить адрес" title="Изменить" onClick={() => setEditing(a.id)}>
-                  <Icon name="edit" />
-                </button>
-                <button className="ib" aria-label="Удалить адрес" title="Удалить" onClick={() => window.masaki.autofill.remove('address', a.id)}>
-                  <Icon name="delete" />
-                </button>
-              </>
-            )}
-          </div>
-        ))}
-        {cards.map((c) => (
-          <div key={c.id} className="pw-row">
-            <Fav url="about:blank" title="Карта" />
-            <span className="pw-t">
-              <b>{c.nick || c.holder || 'Карта'}</b>
-              <small>
-                •••• {c.last4}
-                {c.expMonth ? ` · ${String(c.expMonth).padStart(2, '0')}/${String(c.expYear).slice(-2)}` : ''}
-                {c.holder ? ` · ${c.holder}` : ''}
-              </small>
-            </span>
-            {editing === c.id ? (
-              <CardEditor item={c} onDone={() => setEditing(null)} />
-            ) : (
-              <>
-                <button className="ib" aria-label="Изменить карту" title="Изменить" onClick={() => setEditing(c.id)}>
-                  <Icon name="edit" />
-                </button>
-                <button className="ib" aria-label="Удалить карту" title="Удалить" onClick={() => window.masaki.autofill.remove('card', c.id)}>
-                  <Icon name="delete" />
-                </button>
-              </>
-            )}
-          </div>
-        ))}
+        {addresses.map((a) =>
+          editing === a.id ? (
+            <AddressEditor key={a.id} item={a} onDone={() => setEditing(null)} />
+          ) : (
+            <div key={a.id} className="pw-row">
+              <Fav url="about:blank" title="Адрес" />
+              <span className="pw-t">
+                <b>{a.name || 'Адрес'}</b>
+                <small>{[a.summary, a.phone, a.email].filter(Boolean).join(' · ')}</small>
+              </span>
+              <button className="ib" aria-label="Изменить адрес" title="Изменить" onClick={() => setEditing(a.id)}>
+                <Icon name="edit" />
+              </button>
+              <button className="ib" aria-label="Удалить адрес" title="Удалить" onClick={() => window.masaki.autofill.remove('address', a.id)}>
+                <Icon name="delete" />
+              </button>
+            </div>
+          )
+        )}
+        {cards.map((c) =>
+          editing === c.id ? (
+            <CardEditor key={c.id} item={c} onDone={() => setEditing(null)} />
+          ) : (
+            <div key={c.id} className="pw-row">
+              <Fav url="about:blank" title="Карта" />
+              <span className="pw-t">
+                <b>{c.nick || c.holder || 'Карта'}</b>
+                <small>
+                  •••• {c.last4}
+                  {c.expMonth ? ` · ${String(c.expMonth).padStart(2, '0')}/${String(c.expYear).slice(-2)}` : ''}
+                  {c.holder ? ` · ${c.holder}` : ''}
+                </small>
+              </span>
+              <button className="ib" aria-label="Изменить карту" title="Изменить" onClick={() => setEditing(c.id)}>
+                <Icon name="edit" />
+              </button>
+              <button className="ib" aria-label="Удалить карту" title="Удалить" onClick={() => window.masaki.autofill.remove('card', c.id)}>
+                <Icon name="delete" />
+              </button>
+            </div>
+          )
+        )}
         {!addresses.length && !cards.length && <p className="hint">Пока ничего нет — добавьте адрес или карту.</p>}
       </div>
     </section>
@@ -442,11 +454,12 @@ function PinRow(): React.JSX.Element {
       <span className="pw-t">
         <b>PIN-код ключей</b>
         <small>{set ? 'Перед каждым подтверждением окно спросит PIN' : 'Дополнительное подтверждение перед созданием и входом по ключу'}</small>
+        {!editing && err && <small className="err-text">{err}</small>}
       </span>
       {editing ? (
         <span className="pw-pin-edit">
-          <input type="password" placeholder="Новый PIN" value={a} inputMode="numeric" autoComplete="new-password" aria-label="Новый PIN" onChange={(e) => setA(e.target.value)} />
-          <input type="password" placeholder="Ещё раз" value={b} inputMode="numeric" autoComplete="new-password" aria-label="Повторите PIN" onChange={(e) => setB(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && save()} />
+          <input type="password" placeholder="Новый PIN" value={a} inputMode="numeric" autoComplete="new-password" aria-label="Новый PIN" onChange={(e) => (setA(e.target.value), setErr(null))} />
+          <input type="password" placeholder="Ещё раз" value={b} inputMode="numeric" autoComplete="new-password" aria-label="Повторите PIN" onChange={(e) => (setB(e.target.value), setErr(null))} onKeyDown={(e) => e.key === 'Enter' && save()} />
           {err && <small className="err-text">{err}</small>}
           <button className="perm-btn primary" disabled={a.length < 4 || a !== b} onClick={save}>
             {set ? 'Сменить' : 'Задать'}
@@ -457,7 +470,7 @@ function PinRow(): React.JSX.Element {
         </span>
       ) : (
         <>
-          <button className="ib" aria-label={set ? 'Сменить PIN' : 'Задать PIN'} title={set ? 'Сменить PIN' : 'Задать PIN'} onClick={() => setEditing(true)}>
+          <button className="ib" aria-label={set ? 'Сменить PIN' : 'Задать PIN'} title={set ? 'Сменить PIN' : 'Задать PIN'} onClick={() => (setErr(null), setEditing(true))}>
             <Icon name="edit" />
           </button>
           {set && (
@@ -465,7 +478,16 @@ function PinRow(): React.JSX.Element {
               className="ib"
               aria-label="Убрать PIN"
               title="Убрать PIN — подтверждение останется, но без кода"
-              onClick={() => void window.masaki.passkeys.setPin(null).then(() => setSet(false))}
+              onClick={() =>
+                void window.masaki.passkeys.setPin(null).then((r) => {
+                  if (r.ok) {
+                    setSet(false)
+                    setErr(null)
+                  } else {
+                    setErr(r.error ?? 'Не получилось убрать PIN')
+                  }
+                })
+              }
             >
               <Icon name="delete" />
             </button>

@@ -1,5 +1,8 @@
 import { useStore, wv, type Tab } from '../store'
 
+const BACKOFF_STEPS_MS = [2 * 60_000, 5 * 60_000, 15 * 60_000]
+const failBackoff = new Map<string, { count: number; until: number; lastActive: number | undefined; url: string }>()
+
 const visible = (id: string): boolean => {
   const s = useStore.getState()
   if (s.powerMode === 'tray') return false
@@ -10,7 +13,7 @@ const visible = (id: string): boolean => {
 }
 
 function isTabProtected(tab: Tab, s: ReturnType<typeof useStore.getState>): boolean {
-  if (tab.kind !== 'web' || tab.sleeping || tab.loading || tab.audible || tab.media?.playing) return true
+  if (tab.kind !== 'web' || tab.sleeping || tab.loading || tab.audible || tab.media?.playing || tab.pausedByUs) return true
   let wcId: number | undefined
   try {
     wcId = wv(tab.id)?.getWebContentsId()
@@ -38,7 +41,15 @@ export async function sleepInactiveTabs(
   const includeActive = !!opts?.includeActive
   const s0 = useStore.getState()
 
-  if (!force && s0.settings.sleepAfter <= 0) return 0
+  if (!force && (s0.powerMode === 'tray' || s0.settings.sleepAfter <= 0)) return 0
+
+  // Чистим backoff для уже закрытых вкладок.
+  if (failBackoff.size > 0) {
+    const liveIds = new Set(s0.tabs.map((t) => t.id))
+    for (const id of failBackoff.keys()) {
+      if (!liveIds.has(id)) failBackoff.delete(id)
+    }
+  }
 
   const saver = s0.settings.memorySaver ?? 'balanced'
   const effectiveTimeoutMs =
@@ -68,6 +79,14 @@ export async function sleepInactiveTabs(
     if (includeActive && force && s.powerMode !== 'tray') return false
     if (force) return true
     if (s.settings.sleepAfter <= 0) return false
+    const fb = failBackoff.get(tab.id)
+    if (fb) {
+      if (fb.lastActive !== tab.lastActive || fb.url !== tab.url) {
+        failBackoff.delete(tab.id)
+      } else if (now < fb.until) {
+        return false
+      }
+    }
     const idleMs = now - (tab.lastActive ?? now)
     return idleMs >= effectiveTimeoutMs || overCapIds.has(tab.id)
   }
@@ -80,7 +99,7 @@ export async function sleepInactiveTabs(
   if (!candidates.length) {
     if (force) {
       useStore.setState({ thumbs: {} })
-      window.masaki.memory.clearUiCache()
+      if (useStore.getState().powerMode === 'tray') window.masaki.memory.clearUiCache()
     }
     return 0
   }
@@ -94,7 +113,17 @@ export async function sleepInactiveTabs(
         return null
       }
       const key = await window.masaki.tabMemory.save(wcId).catch(() => null)
-      return key ? { tab, el, key } : null
+      if (!key) {
+        if (!force) {
+          const prev = failBackoff.get(tab.id)
+          const count = prev && prev.lastActive === tab.lastActive && prev.url === tab.url ? prev.count + 1 : 0
+          const delay = BACKOFF_STEPS_MS[Math.min(count, BACKOFF_STEPS_MS.length - 1)]
+          failBackoff.set(tab.id, { count, until: Date.now() + delay, lastActive: tab.lastActive, url: tab.url })
+        }
+        return null
+      }
+      failBackoff.delete(tab.id)
+      return { tab, el, key }
     })
   )
 
@@ -132,7 +161,7 @@ export async function sleepInactiveTabs(
 
   if (patches.size > 0 || force) {
     if (force) useStore.setState({ thumbs: {} })
-    window.masaki.memory.clearUiCache()
+    if (useStore.getState().powerMode === 'tray') window.masaki.memory.clearUiCache()
   }
   return patches.size
 }
@@ -140,7 +169,7 @@ export async function sleepInactiveTabs(
 export function startTabMemory(): () => void {
   let checking = false
   const timer = window.setInterval(() => {
-    if (checking) return
+    if (checking || useStore.getState().powerMode === 'tray') return
     checking = true
     void sleepInactiveTabs().finally(() => {
       checking = false

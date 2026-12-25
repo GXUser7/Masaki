@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { shapes } from '../lib/shapes'
-import { tabIdOfWebContents, useStore } from '../store'
+import { tabIdOfWebContents, useStore, wv } from '../store'
 import { Icon } from './Icon'
 import { Grain } from './parts'
 
@@ -16,7 +16,9 @@ export const passwordsWord = (n: number): string => `${n} ${plural(n, ['паро
 
 /** Плашка над страницей: сохранить пароль после входа или перенести скачанный экспорт паролей. */
 export function PasswordBar(): React.JSX.Element | null {
-  const offer = useStore((s) => s.pwOffers[0])
+  const offers = useStore((s) => s.pwOffers)
+  const activeId = useStore((s) => s.activeId)
+  const offer = offers.find((o) => o.wcId !== undefined && tabIdOfWebContents(o.wcId) === activeId)
   const csv = useStore((s) => s.pwCsv[0])
   const permissionShown = useStore((s) => s.permissions.length > 0)
   const [done, setDone] = useState<{ text: string; error: boolean } | null>(null)
@@ -146,10 +148,72 @@ export function pickAutofill(index: number): void {
   useStore.setState({ autofill: null })
 }
 
+function dismissAutofill(): void {
+  const cur = useStore.getState().autofill
+  if (!cur) return
+  useStore.setState({ autofill: null })
+  try {
+    wv(cur.tabId)?.send('pw:force-hide')
+  } catch {
+    // webview уже выгружен или закрыт
+  }
+}
+
 export function AutofillMenu(): React.JSX.Element | null {
   const af = useStore((s) => s.autofill)
+  const activeId = useStore((s) => s.activeId)
+  const split = useStore((s) => s.split)
   const paletteOpen = useStore((s) => s.palette.open)
+  const popover = useStore((s) => s.popover)
+  const menu = useStore((s) => s.menu)
+  const printTarget = useStore((s) => s.printTarget)
+  const sidebarCollapsed = useStore((s) => s.settings.sidebarCollapsed)
+  const cleanView = useStore((s) => s.cleanView)
+  const powerMode = useStore((s) => s.powerMode)
+  const capsuleSmall = useStore((s) => s.capsuleSmall)
   const list = useRef<HTMLDivElement>(null)
+  const hasAf = af !== null
+
+  // Любое переключение вкладки, макета или перекрывающее окно интерфейса закрывает список автозаполнения.
+  useEffect(() => {
+    dismissAutofill()
+  }, [activeId, split?.a, split?.b, split?.ratio, paletteOpen, popover, menu, printTarget, sidebarCollapsed, cleanView, powerMode, capsuleSmall])
+
+  // Уход фокуса с окна, клик мимо меню, изменение размера окна или Escape в интерфейсе.
+  useEffect(() => {
+    if (!hasAf) return
+    const onBlur = (): void => dismissAutofill()
+    const onResize = (): void => dismissAutofill()
+    const onPointerDown = (e: PointerEvent): void => {
+      if (list.current && e.target instanceof Node && list.current.contains(e.target)) return
+      dismissAutofill()
+    }
+    const onFocusIn = (e: FocusEvent): void => {
+      const t = e.target
+      if (!(t instanceof Node)) return
+      if (list.current?.contains(t)) return
+      if (t instanceof HTMLElement && t.tagName === 'WEBVIEW') return
+      dismissAutofill()
+    }
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      dismissAutofill()
+    }
+    window.addEventListener('blur', onBlur)
+    window.addEventListener('resize', onResize)
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('focusin', onFocusIn, true)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('blur', onBlur)
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('focusin', onFocusIn, true)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [hasAf])
+
   // Строку, выбранную стрелками, держим на виду: список прокручивается сам.
   useEffect(() => {
     const box = list.current
@@ -158,27 +222,40 @@ export function AutofillMenu(): React.JSX.Element | null {
     if (row.offsetTop < box.scrollTop) box.scrollTop = row.offsetTop - 6
     else if (row.offsetTop + row.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = row.offsetTop + row.offsetHeight - box.clientHeight + 6
   }, [af?.sel])
-  if (!af || paletteOpen) return null
+
+  if (!af || paletteOpen || popover || menu || printTarget || powerMode === 'tray') return null
+  const inVisibleTab = af.tabId === activeId || (split !== null && (split.a === af.tabId || split.b === af.tabId))
+  if (!inVisibleTab) return null
   const el = document.querySelector(`webview[data-tab="${af.tabId}"]`)
   if (!el) return null
   const wr = el.getBoundingClientRect()
+  if (wr.width < 20 || wr.height < 20) return null
   // Масштаб вкладки: devicePixelRatio страницы включает её зум, у окна — только масштаб Windows.
   const k = af.req.dpr / window.devicePixelRatio
   const r = af.req.rect
-  const width = Math.max(280, Math.min(420, r.w * k))
-  const left = Math.min(wr.left + r.x * k, window.innerWidth - width - 8)
+  const fieldLeft = wr.left + r.x * k
+  const fieldRight = wr.left + (r.x + r.w) * k
   const fieldTop = wr.top + r.y * k
   const fieldBottom = wr.top + (r.y + r.h) * k
-  // Место считаем в пределах страницы, а не окна: внизу может быть док. Не влезает — список
-  // прокручивается; сверху места больше — открывается вверх, как в Chrome.
+  // Если поле вне видимой области webview — не рисуем оторванное меню.
+  if (fieldRight <= wr.left || fieldLeft >= wr.right || fieldBottom <= wr.top || fieldTop >= wr.bottom) return null
+  const width = Math.min(Math.max(160, wr.width - 16), Math.max(280, Math.min(420, r.w * k)))
+  const minLeft = Math.max(8, wr.left + 8)
+  const maxLeft = Math.max(minLeft, Math.min(window.innerWidth - width - 8, wr.right - width - 8))
+  const left = Math.min(Math.max(fieldLeft, minLeft), maxLeft)
+  // Место считаем строго в пределах webview: не залезаем на док и соседнюю половину split-режима.
+  const clampedTop = Math.max(wr.top, fieldTop)
+  const clampedBottom = Math.min(wr.bottom, fieldBottom)
   const want = 58 * af.req.items.length + 70
-  const below = wr.bottom - fieldBottom - 14
-  const above = fieldTop - wr.top - 14
+  const below = Math.max(0, wr.bottom - clampedBottom - 14)
+  const above = Math.max(0, clampedTop - wr.top - 14)
   const down = below >= Math.min(want, 240) || below >= above
-  const maxHeight = Math.max(120, Math.min(want, down ? below : above))
+  const avail = down ? below : above
+  if (avail < 48) return null
+  const maxHeight = Math.min(want, avail)
   const style: React.CSSProperties = down
-    ? { left, top: fieldBottom + 6, width, maxHeight }
-    : { left, bottom: window.innerHeight - fieldTop + 6, width, maxHeight }
+    ? { left, top: clampedBottom + 6, width, maxHeight }
+    : { left, bottom: window.innerHeight - clampedTop + 6, width, maxHeight }
 
   const pick = (index: number) => (e: React.MouseEvent) => {
     // mousedown, а не click: клик уводит фокус со страницы, и она прячет список раньше, чем он сработает.
@@ -326,6 +403,7 @@ export function PasskeySheet(): React.JSX.Element | null {
                 role="option"
                 aria-selected={false}
                 autoFocus={i === 0 && !p.pinRequired}
+                disabled={!!(p.pinRequired && !pin)}
                 onClick={answer('ok', a.id)}
               >
                 <span className="pk-av">{letter(a.displayName || a.userName)}</span>

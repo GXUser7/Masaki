@@ -78,6 +78,10 @@ let keys: Item[] = []
 let loading: Promise<Item[]> | null = null
 let active: Fields | null = null
 let shown = false
+/** В верхнем фрейме открыто меню из вложенного iframe — скролл/ресайз/Escape/клик родителя обязаны его закрыть. */
+let childShown = false
+let activeNonce: string | null = null
+let connectPoll: ReturnType<typeof setInterval> | undefined
 /** Пока вписываем логин и пароль, фокус прыгает по полям — список при этом не показываем. */
 let filling = false
 let hideTimer: ReturnType<typeof setTimeout> | undefined
@@ -85,48 +89,235 @@ let hideTimer: ReturnType<typeof setTimeout> | undefined
 let focusRequest = 0
 const filledValues = new WeakMap<FormControl, string>()
 let addressItems: Item[] | null = null
+let clickedControl: FormControl | null = null
+let clickedTimer: ReturnType<typeof setTimeout> | undefined
+let lastFocusInAt = 0
+let lastChildShowAt = 0
 
 const TEXTY = new Set(['text', 'email', 'tel', ''])
 const WEBAUTHN = /(^|\s)webauthn(\s|$)/i
-const USERISH = /user|login|email|e-mail|mail|identifier|account|phone|логин|почт/i
+const AUTOCOMPLETE_NON_AUTH = /(^|\s)(off|one-time-code|search)(\s|$)/i
+const AUTOCOMPLETE_NEW_PASS = /(^|\s)new-password(\s|$)/i
+const AUTOCOMPLETE_OTP = /(^|\s)one-time-code(\s|$)/i
+const AUTOCOMPLETE_USER = /(^|\s)(username|webauthn)(\s|$)/i
+const AUTOCOMPLETE_EMAIL = /(^|\s)email(\s|$)/i
 
-function visible(el: FormControl): boolean {
-  if (el.disabled || ('readOnly' in el && el.readOnly) || el.hidden) return false
-  const r = el.getBoundingClientRect()
-  if (r.width < 4 || r.height < 4) return false
-  const cs = getComputedStyle(el)
-  return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05
+// Разделители токенов: не буква и не цифра (учитывая латиницу и кириллицу), плюс camelCase разбираем заранее.
+const NON_AUTH_TOKENS =
+  /(?:^|[^a-zа-яё0-9])(search|searchbox|find|filter|query|q|keyword|chat|prompt|message|msg|comment|reply|post|note|memo|subject|title|invite|newsletter|subscribe|unsubscribe|captcha|otp|totp|mfa|2fa|pin|passcode|verif(?:y|ication)?|confirm(?:ation)?|code|coupon|promo|voucher|gift|tag|tags|поиск|искать|найти|фильтр|запрос|чат|промпт|сообщен[а-яё]*|коммент[а-яё]*|рассылк[а-яё]*|подпис[а-яё]*|приглас[а-яё]*|капч[а-яё]*|код|промокод)(?=$|[^a-zа-яё0-9])/i
+
+const USER_STRONG =
+  /(?:^|[^a-zа-яё0-9])(user(?:name|id|[_ -]?name|[_ -]?id)?|login|log[_ -]?in|signin|sign[_ -]?in|email|e-mail|identifier|userid|логин|эл\.?\s*почт[а-яё]*)(?=$|[^a-zа-яё0-9])/i
+
+// «mail», «account», «phone», «почта», «телефон» сами по себе часто встречаются вне входа (поиск писем, заказы) —
+// считаем их логином только при подтверждённом контексте входа.
+const USER_SOFT =
+  /(?:^|[^a-zа-яё0-9])(mail|account|phone|tel|mobile|почт[а-яё]*|телефон[а-яё]*|аккаунт[а-яё]*)(?=$|[^a-zа-яё0-9])/i
+
+const NON_USER_PROFILE =
+  /(?:^|[^a-zа-яё0-9])(first[_ -]?name|last[_ -]?name|given[_ -]?name|family[_ -]?name|middle[_ -]?name|full[_ -]?name|display[_ -]?name|nick(?:name)?|company|organization|city|street|address|zip|postal|country|birthday|dob|age|gender|имя|фамили[а-яё]*|отчеств[а-яё]*|город|улиц[а-яё]*|адрес)(?=$|[^a-zа-яё0-9])/i
+
+const AUTH_URL = /(?:^|[/?&#._-])(login|log-in|signin|sign-in|auth|oauth|sso|session|two-step|identif(?:y|ier)|вход|авториз)/i
+const AUTH_HEADING =
+  /(?:^|[^a-zа-яё0-9])(log\s*in|sign\s*in|login|signin|authenticate|вход|войти|авторизац[а-яё]*)(?=$|[^a-zа-яё0-9])/i
+const SIGNUP_OR_NEWSLETTER =
+  /(?:^|[^a-zа-яё0-9])(sign\s*up|signup|register|registration|create\s+account|newsletter|subscribe|unsubscribe|подписат[а-яё]*|рассылк[а-яё]*|регистрац[а-яё]*|создать\s+аккаунт)(?=$|[^a-zа-яё0-9])/i
+
+const NON_SUBMIT_BUTTON =
+  /(?:^|[^a-zа-яё0-9])(show|hide|reveal|toggle|eye|visibility|visible|cancel|close|dismiss|clear|reset|back|forgot|help|info|menu|copy|generate|показать|скрыть|отмен[а-яё]*|закрыт[а-яё]*|очистит[а-яё]*|сброс[а-яё]*|назад|забыли|помощ[а-яё]*|скопироват[а-яё]*)(?=$|[^a-zа-яё0-9])/i
+
+function splitTokens(s: string): string {
+  return s
+    .replace(/([a-zа-яё0-9])([A-ZА-ЯЁ])/g, '$1 $2')
+    .replace(/([A-ZА-ЯЁ]+)([A-ZА-ЯЁ][a-zа-яё])/g, '$1 $2')
+    .toLowerCase()
 }
 
-const isPass = (i: HTMLInputElement): boolean => i.type === 'password'
+function inputMeta(i: HTMLInputElement): string {
+  return splitTokens(`${i.name} ${i.id} ${i.placeholder} ${i.getAttribute('aria-label') ?? ''}`)
+}
+
+function isCardOriginAllowed(origin: string): boolean {
+  try {
+    const u = new URL(origin)
+    if (u.protocol === 'https:') return true
+    return u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]')
+  } catch {
+    return false
+  }
+}
+
+function eventTargetControl(e: Event): EventTarget | null {
+  const path = typeof e.composedPath === 'function' ? e.composedPath() : []
+  return path[0] ?? e.target
+}
+
+function deepActiveElement(): Element | null {
+  let el: Element | null = document.activeElement
+  while (el && (el as HTMLElement).shadowRoot?.activeElement) {
+    el = (el as HTMLElement).shadowRoot!.activeElement
+  }
+  return el
+}
+
+function visible(el: FormControl): boolean {
+  if (!el.isConnected || el.disabled || ('readOnly' in el && el.readOnly) || el.hidden) return false
+  if (typeof el.checkVisibility === 'function') {
+    try {
+      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false
+    } catch {
+      // старая сборка без словаря опций checkVisibility
+    }
+  }
+  const r = el.getBoundingClientRect()
+  if (r.width < 4 || r.height < 4) return false
+  if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth || r.top >= window.innerHeight) return false
+  const cs = getComputedStyle(el)
+  if (cs.visibility === 'hidden' || cs.visibility === 'collapse' || cs.display === 'none' || Number(cs.opacity) <= 0.05) return false
+  // Отсекаем скрытые обрезкой предки (например, overflow:hidden; height:0 у скрытых панелей).
+  if (cs.position !== 'fixed') {
+    for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      const pcs = getComputedStyle(p)
+      if (pcs.display === 'none' || pcs.visibility === 'hidden' || Number(pcs.opacity) <= 0.05) return false
+      const clipX = pcs.overflowX === 'hidden' || pcs.overflowX === 'clip'
+      const clipY = pcs.overflowY === 'hidden' || pcs.overflowY === 'clip'
+      if (clipX || clipY) {
+        const pr = p.getBoundingClientRect()
+        if (clipX && (pr.width < 4 || r.right <= pr.left || r.left >= pr.right)) return false
+        if (clipY && (pr.height < 4 || r.bottom <= pr.top || r.top >= pr.bottom)) return false
+      }
+      if (pcs.position === 'fixed') break
+    }
+  }
+  return true
+}
+
+function isNonAuthInput(i: HTMLInputElement): boolean {
+  if (i.type === 'search') return true
+  const role = (i.getAttribute('role') || '').toLowerCase()
+  if (role === 'searchbox' || role === 'combobox') return true
+  if (i.closest('form[role="search"], [role="search"]')) return true
+  const im = (i.getAttribute('inputmode') || '').toLowerCase()
+  const ekh = (i.getAttribute('enterkeyhint') || '').toLowerCase()
+  if (im === 'search' || ekh === 'search') return true
+  const ac = (i.getAttribute('autocomplete') || '').toLowerCase()
+  if (AUTOCOMPLETE_NON_AUTH.test(ac)) return true
+  return NON_AUTH_TOKENS.test(inputMeta(i))
+}
+
+function isNonAuthPass(i: HTMLInputElement): boolean {
+  const ac = (i.getAttribute('autocomplete') || '').toLowerCase()
+  if (AUTOCOMPLETE_OTP.test(ac)) return true
+  const meta = inputMeta(i)
+  const im = (i.getAttribute('inputmode') || '').toLowerCase()
+  const otpHint = /(?:^|[^a-zа-яё0-9])(otp|totp|mfa|2fa|pin|passcode|verif(?:y|ication)?|code|код|пин)(?=$|[^a-zа-яё0-9])/i.test(meta)
+  if (otpHint && (im === 'numeric' || im === 'tel' || (i.maxLength > 0 && i.maxLength <= 8))) return true
+  return false
+}
+
+const isPass = (i: HTMLInputElement): boolean => i.type === 'password' && !isNonAuthPass(i)
+const isAutofillPass = (i: HTMLInputElement): boolean => isPass(i) && !AUTOCOMPLETE_NEW_PASS.test(i.getAttribute('autocomplete') || '')
 const isTexty = (i: HTMLInputElement): boolean => TEXTY.has(i.type)
 const inputsIn = (scope: ParentNode): HTMLInputElement[] => [...scope.querySelectorAll('input')].filter(visible)
 
-function looksUser(i: HTMLInputElement): boolean {
-  const ac = (i.autocomplete || '').toLowerCase()
-  if (/username|email/.test(ac) || i.type === 'email') return true
-  return USERISH.test(`${i.name} ${i.id} ${i.placeholder} ${i.getAttribute('aria-label') ?? ''}`)
+function isSeparateLandmark(a: Element, b: Element): boolean {
+  const lm = (el: Element): Element | null => el.closest('header, nav, footer, aside, dialog, [role="dialog"], [role="navigation"], [role="banner"], [role="search"]')
+  return lm(a) !== lm(b)
 }
 
-/** Поле логина — последнее текстовое поле перед первым полем пароля. */
+function visuallyClose(a: Element, b: Element): boolean {
+  if (a instanceof HTMLInputElement && b instanceof HTMLInputElement && a.form && a.form === b.form) return true
+  if (isSeparateLandmark(a, b)) return false
+  const ra = a.getBoundingClientRect()
+  const rb = b.getBoundingClientRect()
+  const dy = Math.max(0, rb.top - ra.bottom, ra.top - rb.bottom)
+  const dx = Math.max(0, rb.left - ra.right, ra.left - rb.right)
+  return dy <= 280 && dx <= 420
+}
+
+function authContainerFor(t: Element): ParentNode {
+  if (t instanceof HTMLInputElement && t.form) return t.form
+  const root = t.getRootNode()
+  const base: ParentNode = root instanceof ShadowRoot ? root : document
+  const box = t.closest('form, [role="form"], dialog, [role="dialog"], fieldset, header, nav, footer, aside')
+  if (box && box !== document.body && box !== document.documentElement) return box
+  return base
+}
+
+function looksUser(i: HTMLInputElement, authContext = false): boolean {
+  if (!isTexty(i) || isNonAuthInput(i)) return false
+  const ac = (i.getAttribute('autocomplete') || '').toLowerCase()
+  if (AUTOCOMPLETE_USER.test(ac)) return true
+  const meta = inputMeta(i)
+  if (AUTOCOMPLETE_EMAIL.test(ac) || i.type === 'email') return authContext || USER_STRONG.test(meta)
+  if (USER_STRONG.test(meta)) return true
+  return authContext && USER_SOFT.test(meta)
+}
+
+function hasAuthIntent(t: HTMLInputElement): boolean {
+  if (t.closest('header, nav, footer, aside')) return false
+  const form = t.form
+  const box = form ?? t.closest('dialog, [role="dialog"], [role="form"], section, article, main') ?? document.body
+  if (form) {
+    const action = form.getAttribute('action') ?? ''
+    if (SIGNUP_OR_NEWSLETTER.test(splitTokens(action))) return false
+    const formButtons = [...form.querySelectorAll('button, input[type="submit"]')]
+      .map((b) => (b instanceof HTMLInputElement ? b.value : b.textContent ?? ''))
+      .join(' ')
+    if (SIGNUP_OR_NEWSLETTER.test(splitTokens(formButtons))) return false
+    if (AUTH_HEADING.test(splitTokens(formButtons))) return true
+    if (AUTH_URL.test(action)) return true
+  }
+  if (box && box !== document.body) {
+    const heads = [...box.querySelectorAll('h1, h2, h3, legend, button[type="submit"], button:not([type])')]
+      .slice(0, 6)
+      .map((n) => n.textContent ?? '')
+      .join(' ')
+    if (SIGNUP_OR_NEWSLETTER.test(splitTokens(heads))) return false
+    if (AUTH_HEADING.test(splitTokens(heads))) return true
+  }
+  if (AUTH_URL.test(location.pathname + location.search) || AUTH_HEADING.test(splitTokens(document.title))) {
+    const nearby = box
+      ? splitTokens(
+          (box.querySelector('h1, h2, h3, legend')?.textContent ?? '') +
+            ' ' +
+            (box.querySelector('button[type="submit"], button:not([type]), input[type="submit"]')?.textContent ?? '')
+        )
+      : ''
+    if (!SIGNUP_OR_NEWSLETTER.test(nearby)) return true
+  }
+  return false
+}
+
+/** Поле логина — подходящее текстовое поле перед первым полем пароля (предпочитаем явный логин/почту). */
 function userBefore(all: HTMLInputElement[], pass: HTMLInputElement): HTMLInputElement | null {
-  return all.slice(0, all.indexOf(pass)).reverse().find(isTexty) ?? null
+  const idx = all.indexOf(pass)
+  if (idx <= 0) return null
+  const before = all.slice(0, idx).reverse().filter((i) => isTexty(i) && !isNonAuthInput(i) && visuallyClose(i, pass))
+  return before.find((i) => looksUser(i, true)) ?? before.find((i) => !NON_USER_PROFILE.test(inputMeta(i))) ?? null
 }
 
 function fieldsFor(t: HTMLInputElement): Fields | null {
-  const all = inputsIn(t.form ?? document)
-  const passes = all.filter(isPass)
-  if (isPass(t)) {
-    // Новый пароль (регистрация, смена пароля) не подставляем.
-    if (/new-password/i.test(t.autocomplete)) return null
+  if (!visible(t)) return null
+  const allInScope = inputsIn(authContainerFor(t))
+  const all = t.form ? allInScope : allInScope.filter((i) => i === t || visuallyClose(t, i))
+  const allPasses = all.filter(isPass)
+  const passes = allPasses.filter(isAutofillPass)
+  if (t.type === 'password') {
+    // Новый пароль (регистрация, смена пароля) и маскированный OTP не подставляем.
+    if (!isAutofillPass(t)) return null
     return { user: userBefore(all, passes[0] ?? t), pass: t, focus: t }
   }
-  if (!isTexty(t)) return null
+  if (!isTexty(t) || isNonAuthInput(t)) return null
   if (passes.length) {
     return userBefore(all, passes[0]) === t ? { user: t, pass: passes[0], focus: t } : null
   }
-  // Вход в несколько шагов (сначала почта, потом пароль): на странице только поле логина.
-  return looksUser(t) ? { user: t, pass: null, focus: t } : null
+  // В форме есть только new-password (регистрация) — не предлагаем сохранённый логин на поле почты.
+  if (allPasses.length > 0) return null
+  // Вход в несколько шагов (сначала почта/логин, потом пароль): только явный username/webauthn или экран входа.
+  const ac = (t.getAttribute('autocomplete') || '').toLowerCase()
+  if (AUTOCOMPLETE_USER.test(ac)) return { user: t, pass: null, focus: t }
+  return hasAuthIntent(t) && looksUser(t, true) ? { user: t, pass: null, focus: t } : null
 }
 
 function loadItems(): Promise<Item[]> {
@@ -147,12 +338,24 @@ ipcRenderer.on('pk:used', () => {
   keys = []
   hide()
 })
+ipcRenderer.on('pw:force-hide', () => hide())
 
 function hide(): void {
   focusRequest++
   clearTimeout(hideTimer)
-  if (!shown) return
+  if (connectPoll !== undefined) {
+    clearInterval(connectPoll)
+    connectPoll = undefined
+  }
+  const hadNonce = activeNonce
+  activeNonce = null
+  if (hadNonce) ipcRenderer.send('form:clear', hadNonce)
+  else if (TOP && childShown) ipcRenderer.send('form:clear')
+  if (!shown && !childShown) return
   shown = false
+  childShown = false
+  shownCount = 0
+  picked = -1
   ipcRenderer.sendToHost('pw:hide')
 }
 
@@ -160,97 +363,201 @@ function hide(): void {
 let shownCount = 0
 let picked = -1
 
-function show(f: Fields, list: Item[]): void {
-  // Пока печатают логин — только подходящие аккаунты, как в Chrome.
-  const typed = f.focus === f.user ? f.focus.value.trim().toLowerCase() : ''
-  const all = [...keys, ...list]
-  const fit = typed ? all.filter((x) => x.username.toLowerCase().startsWith(typed) && x.username.toLowerCase() !== typed) : all
+function show(f: Fields, list: Item[], explicit = false): void {
+  if (!f.focus.isConnected || !visible(f.focus)) return hide()
+  const isAddressOrCard = !f.user && !f.pass
+  const rawVal = f.focus.value
+  // Повторный клик по заполненному полю показывает все аккаунты (чтобы можно было переключить аккаунт).
+  const bypassFilter = explicit || filledValues.get(f.focus) === rawVal
+  const typed = !bypassFilter && (f.focus === f.user || isAddressOrCard) ? rawVal.trim().toLowerCase() : ''
+  const all = isAddressOrCard ? list : [...keys, ...list]
+  const fit = !typed
+    ? all
+    : isAddressOrCard
+      ? all.filter((x) => {
+          const u = x.username.toLowerCase()
+          const h = x.host.toLowerCase()
+          return (u.includes(typed) || h.includes(typed)) && u !== typed
+        })
+      : all.filter((x) => x.username.toLowerCase().startsWith(typed) && x.username.toLowerCase() !== typed)
   if (!fit.length) return hide()
   clearTimeout(hideTimer)
   const r = f.focus.getBoundingClientRect()
   shown = true
   shownCount = fit.length
   picked = -1
+  if (connectPoll === undefined) {
+    connectPoll = setInterval(() => {
+      if (!shown || !active || !active.focus.isConnected || !visible(active.focus)) hide()
+    }, 100)
+  }
   const request = {
     rect: { x: r.left, y: r.top, w: r.width, h: r.height },
     dpr: window.devicePixelRatio,
     items: fit,
     role: f.focus === f.pass ? 'password' : 'username'
   }
-  const revision = focusRequest
-  void ipcRenderer.invoke('form:register', request).then((token: string | null) => {
-    if (!token || !shown || revision !== focusRequest) return
-    projectForm({ token, rect: request.rect, dpr: request.dpr })
+  const revision = ++focusRequest
+  void ipcRenderer.invoke('form:register', request).then((nonce: string | null) => {
+    if (!nonce) return
+    if (!shown || revision !== focusRequest || !f.focus.isConnected || deepActiveElement() !== f.focus) {
+      ipcRenderer.send('form:clear', nonce)
+      return
+    }
+    activeNonce = nonce
+    projectForm({ token: nonce, rect: request.rect, dpr: request.dpr }, revision)
   })
 }
 
 type FormPosition = { token: string; rect: { x: number; y: number; w: number; h: number }; dpr: number }
-function projectForm(data: FormPosition): void {
+function projectForm(data: FormPosition, revision?: number): void {
   if (!TOP) {
     contextBridge.executeInMainWorld({ func: (position: FormPosition) => window.parent.postMessage({ masakiFormPosition: position }, '*'), args: [data] })
     return
   }
+  const topRev = revision ?? focusRequest
   void ipcRenderer.invoke('form:project', data.token, data.rect, data.dpr).then((request) => {
-    if (request) ipcRenderer.sendToHost('pw:show', request)
+    if (!request) return
+    if (revision !== undefined) {
+      if (!shown || revision !== focusRequest || !active || !active.focus.isConnected || deepActiveElement() !== active.focus) {
+        ipcRenderer.send('form:clear', data.token)
+        ipcRenderer.sendToHost('pw:hide')
+        return
+      }
+    } else {
+      if (topRev !== focusRequest) {
+        ipcRenderer.send('form:clear', data.token)
+        ipcRenderer.sendToHost('pw:hide')
+        return
+      }
+      clearTimeout(hideTimer)
+      childShown = true
+      lastChildShowAt = performance.now()
+    }
+    ipcRenderer.sendToHost('pw:show', request)
   })
 }
-// Через границы origin передаём только геометрию и непрозрачный токен; аккаунты остаются в main.
+
+function findFrameByWindow(
+  root: Document | ShadowRoot,
+  source: MessageEventSource | null,
+  seen = new Set<Document | ShadowRoot>(),
+  depth = 0
+): HTMLIFrameElement | HTMLFrameElement | null {
+  if (!source || depth > 6 || seen.has(root)) return null
+  seen.add(root)
+  for (const f of root.querySelectorAll<HTMLIFrameElement | HTMLFrameElement>('iframe, frame')) {
+    if (f.contentWindow === source) return f
+  }
+  for (const el of root.querySelectorAll('*')) {
+    const sr = (el as HTMLElement).shadowRoot
+    if (sr && !seen.has(sr)) {
+      const hit = findFrameByWindow(sr, source, seen, depth + 1)
+      if (hit) return hit
+    }
+  }
+  return null
+}
+
+// Через границы origin передаём только геометрию и одноразовый projection nonce; аккаунты и fillToken остаются в main.
 window.addEventListener('message', (event) => {
   const d = event.data?.masakiFormPosition as FormPosition | undefined
   if (!d || typeof d.token !== 'string' || !d.rect) return
-  const frame = [...document.querySelectorAll<HTMLIFrameElement>('iframe, frame')].find((f) => f.contentWindow === event.source)
+  if (![d.rect.x, d.rect.y, d.rect.w, d.rect.h].every(Number.isFinite) || d.rect.w <= 0 || d.rect.h <= 0) return
+  const frame = findFrameByWindow(document, event.source)
   if (!frame) return
   const r = frame.getBoundingClientRect()
-  const sx = r.width / (frame.offsetWidth || r.width)
-  const sy = r.height / (frame.offsetHeight || r.height)
-  projectForm({ token: d.token, dpr: devicePixelRatio, rect: { x: r.left + (frame.clientLeft + d.rect.x) * sx, y: r.top + (frame.clientTop + d.rect.y) * sy, w: d.rect.w * sx, h: d.rect.h * sy } })
+  if (r.width <= 0 || r.height <= 0) return
+  const cs = getComputedStyle(frame)
+  const padL = parseFloat(cs.paddingLeft) || 0
+  const padT = parseFloat(cs.paddingTop) || 0
+  const sx = r.width / (frame.offsetWidth || r.width || 1)
+  const sy = r.height / (frame.offsetHeight || r.height || 1)
+  clearTimeout(hideTimer)
+  projectForm({
+    token: d.token,
+    dpr: devicePixelRatio,
+    rect: {
+      x: r.left + (frame.clientLeft + padL + d.rect.x) * sx,
+      y: r.top + (frame.clientTop + padT + d.rect.y) * sy,
+      w: d.rect.w * sx,
+      h: d.rect.h * sy
+    }
+  })
 })
 
 function offerFor(t: HTMLInputElement, explicit = false): void {
   if (filling || (!explicit && filledValues.get(t) === t.value)) return
   // Поле входа по ключу доступа (autocomplete="username webauthn") — ключи сайта в том же списке.
-  const webauthn = WEBAUTHN.test(t.getAttribute('autocomplete') ?? '')
-  const f = fieldsFor(t) ?? (webauthn && isTexty(t) ? { user: t, pass: null, focus: t } : null)
+  const webauthn = WEBAUTHN.test(t.getAttribute('autocomplete') ?? '') && isTexty(t) && !isNonAuthInput(t)
+  const f = fieldsFor(t) ?? (webauthn && visible(t) ? { user: t, pass: null, focus: t } : null)
   if (!f) return
   const pk: Promise<Item[]> = webauthn ? ipcRenderer.invoke('pk:conditional').catch(() => []) : Promise.resolve([])
   const request = ++focusRequest
   void Promise.all([loadItems(), pk]).then(([list, ks]) => {
-    if (request !== focusRequest || filling || !t.isConnected || document.activeElement !== t) return
+    if (request !== focusRequest || filling || !t.isConnected || deepActiveElement() !== t) return
     keys = Array.isArray(ks) ? ks : []
     addressItems = null
     if (!list.length && !keys.length) return hide()
     active = f
-    show(f, list)
+    show(f, list, explicit)
   })
 }
 
 document.addEventListener('focusin', (e) => {
-  const t = e.target
-  if (isFormControl(t) && wantsAddress(t)) offerAf(t)
-  else if (t instanceof HTMLInputElement) offerFor(t)
-  else hide()
+  const t = eventTargetControl(e)
+  const explicit = t === clickedControl
+  if (explicit) {
+    clickedControl = null
+    clearTimeout(clickedTimer)
+  }
+  if (isFormControl(t) && wantsAddress(t)) {
+    lastFocusInAt = performance.now()
+    void offerAf(t, explicit)
+  } else if (t instanceof HTMLInputElement) {
+    lastFocusInAt = performance.now()
+    offerFor(t, explicit)
+  } else {
+    hide()
+  }
 }, true)
 document.addEventListener('pointerdown', (e) => {
-  const t = e.target
+  const t = eventTargetControl(e)
+  const alreadyFocused = deepActiveElement() === t
   if (isFormControl(t) && wantsAddress(t)) {
-    setTimeout(() => { if (document.activeElement === t) offerAf(t) }, 0)
+    lastFocusInAt = performance.now()
+    if (alreadyFocused) {
+      setTimeout(() => { if (deepActiveElement() === t) void offerAf(t, true) }, 0)
+    } else {
+      clickedControl = t
+      clearTimeout(clickedTimer)
+      clickedTimer = setTimeout(() => { if (clickedControl === t) clickedControl = null }, 300)
+    }
     return
   }
-  if (!(t instanceof HTMLInputElement) || !fieldsFor(t)) return hide()
-  // Повторный щелчок по уже заполненному полю позволяет выбрать другой аккаунт.
-  // Ждём штатного фокуса, но не открываем ничего при программном focus() после заполнения.
-  setTimeout(() => { if (document.activeElement === t) offerFor(t, true) }, 0)
+  const webauthn = t instanceof HTMLInputElement && WEBAUTHN.test(t.getAttribute('autocomplete') ?? '') && isTexty(t) && !isNonAuthInput(t)
+  if (!(t instanceof HTMLInputElement) || (!fieldsFor(t) && !webauthn)) return hide()
+  lastFocusInAt = performance.now()
+  // Повторный щелчок по уже сфокусированному полю открывает список сразу; при первом клике это сделает focusin без дубля IPC.
+  if (alreadyFocused) {
+    setTimeout(() => { if (deepActiveElement() === t) offerFor(t, true) }, 0)
+  } else {
+    clickedControl = t
+    clearTimeout(clickedTimer)
+    clickedTimer = setTimeout(() => { if (clickedControl === t) clickedControl = null }, 300)
+  }
 }, true)
 ipcRenderer.on('pk:conditional-changed', () => {
-  const t = document.activeElement
+  const t = deepActiveElement()
   if (t instanceof HTMLInputElement && WEBAUTHN.test(t.autocomplete)) offerFor(t)
 })
 
 document.addEventListener(
   'input',
   (e) => {
-    if (!filling && active && e.target === active.focus && (addressItems?.length || items?.length || keys.length)) {
+    if (!filling && active && eventTargetControl(e) === active.focus && (addressItems?.length || items?.length || keys.length)) {
       filledValues.delete(active.focus)
+      if (!shown && addressItems?.length && active.focus.value.trim().length > 0) return
       show(active, addressItems ?? items ?? [])
     }
   },
@@ -259,7 +566,13 @@ document.addEventListener(
 
 document.addEventListener(
   'focusout',
-  () => {
+  (e) => {
+    const leftEl = eventTargetControl(e)
+    // Мгновенная потеря фокуса окна сразу после клика при сохранившемся activeElement (например, сброс focus-emulation)
+    // не должна срывать открытие списка; реальный уход фокуса окна всегда закрывает хост (PasswordUi -> pw:force-hide).
+    if (e.relatedTarget === null && leftEl instanceof Element && deepActiveElement() === leftEl && performance.now() - lastFocusInAt < 80) {
+      return
+    }
     focusRequest++
     // Клик по списку в интерфейсе тоже уводит фокус со страницы — даём ему успеть.
     clearTimeout(hideTimer)
@@ -267,12 +580,28 @@ document.addEventListener(
   },
   true
 )
+window.addEventListener('blur', () => {
+  if (!shown && !childShown) return
+  const ae = deepActiveElement()
+  // Переход фокуса из родителя во вложенный iframe вызывает blur родителя, но меню внутри iframe должно остаться открытым.
+  if (childShown && (ae instanceof HTMLIFrameElement || ae instanceof HTMLFrameElement || performance.now() - lastChildShowAt < 80)) return
+  if (active && ae === active.focus && performance.now() - lastFocusInAt < 80) return
+  focusRequest++
+  clearTimeout(hideTimer)
+  hideTimer = setTimeout(hide, 200)
+})
 window.addEventListener('scroll', hide, { capture: true, passive: true })
 window.addEventListener('resize', hide)
 window.addEventListener('pagehide', hide)
+window.addEventListener('popstate', hide)
+window.addEventListener('hashchange', hide)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hide()
+})
 
 /** Значение ставим нативным сеттером и шлём input/change — так его видят и React, и обычные формы. */
 function setValue(input: FormControl, value: string): void {
+  if (!input.isConnected) return
   const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : input instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype
   const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
   input.focus()
@@ -288,11 +617,11 @@ ipcRenderer.on('pw:fill', (_e, d: { username: string; password: string }) => {
   if (!f) return
   filling = true
   try {
-    if (f.user && d.username) {
+    if (f.user && f.user.isConnected && d.username) {
       filledValues.set(f.user, d.username)
       setValue(f.user, d.username)
     }
-    if (f.pass) {
+    if (f.pass && f.pass.isConnected) {
       filledValues.set(f.pass, d.password)
       setValue(f.pass, d.password)
     }
@@ -304,50 +633,99 @@ ipcRenderer.on('pw:fill', (_e, d: { username: string; password: string }) => {
 // 3б. Адреса и карты: поле с autocomplete «name|tel|postal-code|cc-number|…» показывает список записей,
 // выбор заполняет ВСЮ форму сразу (адрес — улицу, город, индекс; карту — номер, срок, держателя).
 const AF_AUTOS = /^(name|given-name|additional-name|family-name|fname|lname|email|tel|organization|street-address|address-line[123]|address-level[123]|postal-code|country|country-name|cc-name|cc-given-name|cc-family-name|cc-number|cc-exp|cc-exp-month|cc-exp-year)$/
+const AF_AMBIGUOUS = /^(email|tel|name|organization|country|country-name)$/
+const AF_STRONG_ADDRESS = /^(given-name|additional-name|family-name|fname|lname|street-address|address-line[123]|address-level[123]|postal-code)$/
+const AF_ALL_ADDRESS = /^(name|given-name|additional-name|family-name|fname|lname|email|tel|organization|street-address|address-line[123]|address-level[123]|postal-code|country|country-name)$/
+const AF_CARD = /^(cc-name|cc-given-name|cc-family-name|cc-number|cc-exp|cc-exp-month|cc-exp-year)$/
 const isFormControl = (t: unknown): t is FormControl => t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement
+const isAddressTextControl = (t: unknown): t is HTMLInputElement | HTMLTextAreaElement =>
+  t instanceof HTMLTextAreaElement || (t instanceof HTMLInputElement && TEXTY.has(t.type))
 const afTokens = (t: FormControl): { field: string; section: string } => {
   const tokens = (t.getAttribute('autocomplete') || '').toLowerCase().trim().split(/\s+/)
   return { field: tokens[tokens.length - 1] ?? '', section: tokens.filter((v) => v.startsWith('section-') || v === 'shipping' || v === 'billing').join(' ') }
 }
 function wantsAddress(t: FormControl): boolean {
+  if (!isAddressTextControl(t) || !visible(t)) return false
+  if (t instanceof HTMLInputElement && isNonAuthInput(t)) return false
   const { field } = afTokens(t)
   if (!AF_AUTOS.test(field)) return false
-  if (field !== 'email') return true
-  const scope = t.form ?? document
-  // Поле почты на экране входа остаётся у менеджера паролей, даже с пустой адресной книгой.
-  return !scope.querySelector('input[type="password"]') && [...scope.querySelectorAll('input, textarea, select')].some((el) => isFormControl(el) && /^(name|given-name|street-address|address-line1|postal-code|tel)$/.test(afTokens(el).field))
+  if (AF_CARD.test(field)) return isCardOriginAllowed(location.origin)
+  const scope: ParentNode = t.form ?? (t.getRootNode() instanceof ShadowRoot ? (t.getRootNode() as ShadowRoot) : document)
+  // Поля email/tel/name на форме с паролем остаются у менеджера паролей, даже при сохранённых адресах.
+  if (/^(email|tel|name)$/.test(field)) {
+    const hasPass = [...scope.querySelectorAll('input[type="password"]')].some(
+      (p) => p instanceof HTMLInputElement && isPass(p) && visible(p) && (t.form || visuallyClose(t, p))
+    )
+    if (hasPass) return false
+  }
+  if (!AF_AMBIGUOUS.test(field)) return true
+  // Одиночные name/organization/country/tel/email без соседних адресных полей не открывают автозаполнение адресов.
+  const peers = [...scope.querySelectorAll('input, textarea, select')].filter((el): el is FormControl => el !== t && isFormControl(el) && visible(el))
+  const otherAddress = peers.filter((el) => {
+    const f = afTokens(el).field
+    return f !== field && AF_ALL_ADDRESS.test(f)
+  })
+  return otherAddress.some((el) => AF_STRONG_ADDRESS.test(afTokens(el).field)) || otherAddress.length >= 2
 }
 
-async function offerAf(t: FormControl): Promise<void> {
+async function offerAf(t: FormControl, explicit = false): Promise<void> {
   const ac = afTokens(t).field
-  if (filling || !AF_AUTOS.test(ac) || t.disabled || ('readOnly' in t && t.readOnly)) return
-  const kind = /^cc-/.test(ac) ? 'card' : 'address'
+  if (filling || !AF_AUTOS.test(ac) || !isAddressTextControl(t) || !visible(t)) return
+  if (!explicit && filledValues.get(t) === t.value) return
+  const kind = AF_CARD.test(ac) ? 'card' : 'address'
+  if (kind === 'card' && !isCardOriginAllowed(location.origin)) return
   const request = ++focusRequest
-  const items = (await ipcRenderer.invoke('af:list', kind).catch(() => [])) as Item[]
-  if (request !== focusRequest || filling || !t.isConnected || document.activeElement !== t) return
-  if (!Array.isArray(items) || !items.length) return
+  const list = (await ipcRenderer.invoke('af:list', kind).catch(() => [])) as Item[]
+  if (request !== focusRequest || filling || !t.isConnected || deepActiveElement() !== t) return
+  if (!Array.isArray(list) || !list.length) {
+    if (kind === 'address' && t instanceof HTMLInputElement) offerFor(t, explicit)
+    return
+  }
   keys = []
-  addressItems = items
+  addressItems = list
   const f: Fields = { user: null, pass: null, focus: t }
   active = f
-  show(f, items)
+  show(f, list, explicit)
 }
 
-/** Заполнить всю форму значениями выбранной записи (autocomplete поля ↔ ключ значения, иначе name/id). */
+/** Заполнить всю форму значениями выбранной записи (autocomplete поля ↔ ключ значения, name/id — только в явной <form>). */
 ipcRenderer.on('af:fill', (_e, values: Record<string, string>) => {
-  const scope: ParentNode = active?.focus ? (active.focus.form ?? document) : document
-  const section = active ? afTokens(active.focus).section : ''
+  const focus = active?.focus ?? null
+  if (!focus || !focus.isConnected) {
+    hide()
+    return
+  }
+  const explicitForm = focus.form
+  const scope: ParentNode = explicitForm ?? (focus.getRootNode() instanceof ShadowRoot ? (focus.getRootNode() as ShadowRoot) : document)
+  const section = afTokens(focus).section
   hide()
   filling = true
   try {
     for (const input of [...scope.querySelectorAll('input, textarea, select')].filter(isFormControl).filter(visible)) {
+      if (!input.isConnected) continue
+      const rawAc = (input.getAttribute('autocomplete') || '').toLowerCase()
+      if (AUTOCOMPLETE_NON_AUTH.test(rawAc)) continue
+      if (input instanceof HTMLInputElement && !TEXTY.has(input.type)) continue
       const info = afTokens(input)
-      if (info.section !== section || input instanceof HTMLInputElement && input.type === 'password') continue
+      if (info.section !== section) continue
       const ac = info.field
-      const key = values[ac] !== undefined ? ac : (input.name || input.id || '').toLowerCase()
-      let v = key ? values[key] : undefined
+      let key = ''
+      if (ac && values[ac] !== undefined) key = ac
+      else if (explicitForm) key = (input.name || input.id || '').toLowerCase()
+      if (!key) continue
+      if (!explicitForm && input !== focus) {
+        const ra = focus.getBoundingClientRect()
+        const rb = input.getBoundingClientRect()
+        if (Math.abs(rb.top - ra.top) > 600 || Math.abs(rb.left - ra.left) > 800) continue
+      }
+      let v = values[key]
       if (v && input instanceof HTMLSelectElement) {
-        const option = [...input.options].find((o) => o.value.toLowerCase() === v!.toLowerCase() || o.text.trim().toLowerCase() === v!.toLowerCase() || ac === 'cc-exp-month' && /^\d+$/.test(o.value) && Number(o.value) === Number(v))
+        const option = [...input.options].find(
+          (o) =>
+            o.value.toLowerCase() === v!.toLowerCase() ||
+            o.text.trim().toLowerCase() === v!.toLowerCase() ||
+            (ac === 'cc-exp-month' && /^\d+$/.test(o.value) && Number(o.value) === Number(v))
+        )
         if (!option) continue
         v = option.value
       }
@@ -363,19 +741,50 @@ ipcRenderer.on('af:fill', (_e, values: Record<string, string>) => {
 
 // ---------- После отправки формы: предложить сохранить ----------
 
+function looksLikeOtpValue(pass: HTMLInputElement): boolean {
+  const ac = (pass.getAttribute('autocomplete') || '').toLowerCase()
+  if (AUTOCOMPLETE_OTP.test(ac) || isNonAuthPass(pass)) return true
+  if (!/^\d{4,8}$/.test(pass.value)) return false
+  const im = (pass.getAttribute('inputmode') || '').toLowerCase()
+  if (im === 'numeric' || im === 'decimal' || im === 'tel') return true
+  if (pass.maxLength > 0 && pass.maxLength <= 8) return true
+  const meta = inputMeta(pass)
+  return /(?:^|[^a-zа-яё0-9])(code|otp|totp|pin|2fa|mfa|sms|token|verif(?:y|ication)?|confirm(?:ation)?|код|пин)(?=$|[^a-zа-яё0-9])/i.test(meta)
+}
+
+function isNonSubmitControl(b: Element): boolean {
+  if (b instanceof HTMLInputElement && b.type !== 'submit' && b.type !== 'image') return true
+  if (b instanceof HTMLButtonElement && (b.type === 'button' || b.type === 'reset')) return true
+  if (b.hasAttribute('aria-pressed') || b.hasAttribute('aria-expanded') || b.hasAttribute('aria-controls')) return true
+  const meta = splitTokens(`${b.textContent ?? ''} ${b.getAttribute('aria-label') ?? ''} ${b.getAttribute('title') ?? ''} ${b.id} ${b.getAttribute('name') ?? ''}`)
+  if (NON_SUBMIT_BUTTON.test(meta)) return true
+  // Вне <form> роль button в навбаре или тулбаре не должна запускать сохранение пароля.
+  if (!b.closest('form') && !(b instanceof HTMLButtonElement) && !(b instanceof HTMLInputElement)) {
+    if (!AUTH_HEADING.test(meta) && !/(?:^|[^a-zа-яё0-9])(submit|continue|next|далее|продолжить|создать|сохранить)(?=$|[^a-zа-яё0-9])/i.test(meta)) return true
+  }
+  return false
+}
+
 function collect(from: Element | null): void {
-  const scope: ParentNode = (from instanceof HTMLFormElement ? from : from?.closest('form')) ?? document
-  const all = inputsIn(scope)
-  const filled = all.filter((i) => isPass(i) && i.value)
+  const form = from instanceof HTMLFormElement ? from : from?.closest('form') ?? null
+  if (form && !form.noValidate && typeof form.checkValidity === 'function' && !form.checkValidity()) return
+  const scope: ParentNode = form ?? (from ? authContainerFor(from) : document)
+  const rawAll = inputsIn(scope)
+  const all = form || !from ? rawAll : rawAll.filter((i) => i === from || visuallyClose(from, i))
+  const filled = all.filter((i) => isPass(i) && i.value && !looksLikeOtpValue(i))
   if (filled.length) {
     // Регистрация и смена пароля: сохраняем новый пароль, а не старый.
-    const pass = filled.find((p) => /new-password/i.test(p.autocomplete)) ?? filled[filled.length - 1]
+    const pass = filled.find((p) => AUTOCOMPLETE_NEW_PASS.test(p.autocomplete)) ?? filled[filled.length - 1]
     const first = all.find(isPass)
     const user = first ? userBefore(all, first) : null
     ipcRenderer.send('pw:submit', { username: user?.value.trim() ?? '', password: pass.value })
     return
   }
-  const u = all.find((i) => isTexty(i) && i.value.trim() && looksUser(i))
+  const u = all.find((i) => {
+    if (!isTexty(i) || !i.value.trim() || isNonAuthInput(i)) return false
+    const ac = (i.getAttribute('autocomplete') || '').toLowerCase()
+    return AUTOCOMPLETE_USER.test(ac) || (hasAuthIntent(i) && looksUser(i, true))
+  })
   if (u) ipcRenderer.send('pw:username', u.value.trim())
 }
 
@@ -383,8 +792,9 @@ document.addEventListener('submit', (e) => collect(e.target as Element), true)
 document.addEventListener(
   'click',
   (e) => {
-    const b = (e.target as Element | null)?.closest?.('button, input[type=submit], input[type=button], [role=button]')
-    if (b) collect(b)
+    const t = eventTargetControl(e)
+    const b = (t instanceof Element ? t : null)?.closest?.('button, input[type=submit], [role=button]')
+    if (b && !isNonSubmitControl(b)) collect(b)
   },
   true
 )
@@ -393,7 +803,7 @@ document.addEventListener(
 window.addEventListener(
   'keydown',
   (e) => {
-    if (!shown || !active || e.target !== active.focus || e.altKey || e.ctrlKey || e.metaKey) return
+    if (!shown || !active || eventTargetControl(e) !== active.focus || e.altKey || e.ctrlKey || e.metaKey) return
     const own = (): void => {
       e.preventDefault()
       e.stopImmediatePropagation()
@@ -417,7 +827,10 @@ document.addEventListener(
   'keydown',
   (e) => {
     if (e.key === 'Escape') hide()
-    else if (e.key === 'Enter' && e.target instanceof HTMLInputElement) collect(e.target)
+    else if (e.key === 'Enter') {
+      const t = eventTargetControl(e)
+      if (t instanceof HTMLInputElement) collect(t)
+    }
   },
   true
 )
@@ -697,11 +1110,47 @@ contextBridge.executeInMainWorld({
 
 // 7. Что играет: Media Session сайта — в мини-плеер Masaki (обложка, название, «следующий»).
 // Команды мини-плеера приходят сюда (webview.send) и зовут обработчики сайта, как медиаклавиши.
+function sanitizeMediaJson(json: unknown): string | null {
+  const raw = String(json ?? '')
+  let d: Record<string, unknown>
+  try {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+    d = parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
+  const art = typeof d.artwork === 'string' ? d.artwork.trim() : ''
+  // Никогда не режем сырой JSON по середине объекта: длинную data:image обложку (> 4000 симв.) отбрасываем целиком.
+  if (raw.length <= 8000 && art.length <= 4000) return raw
+  const clip = (v: unknown, max: number): string => (typeof v === 'string' ? v.trim().slice(0, max) : '')
+  const safeArt = art.length <= 4000 && /^(https?:|data:image\/)/i.test(art) ? art : ''
+  const actions = Array.isArray(d.actions) ? d.actions.filter((a): a is string => typeof a === 'string').slice(0, 16) : []
+  const pos = d.position && typeof d.position === 'object' ? d.position : null
+  const clean = {
+    title: clip(d.title, 300),
+    artist: clip(d.artist, 300),
+    album: clip(d.album, 300),
+    artwork: safeArt,
+    actions,
+    state: clip(d.state, 32),
+    playing: d.playing === true,
+    position: pos
+  }
+  const out = JSON.stringify(clean)
+  if (out.length <= 8000) return out
+  clean.artwork = ''
+  return JSON.stringify(clean)
+}
+
 let mediaRun: ((action: string, time: number) => void) | null = null
 if (TOP) contextBridge.executeInMainWorld({
   func: installMediaHook,
   args: [
-    (json: string): void => ipcRenderer.sendToHost('media', String(json).slice(0, 8000)),
+    (json: string): void => {
+      const safe = sanitizeMediaJson(json)
+      if (safe) ipcRenderer.sendToHost('media', safe)
+    },
     (run: (action: string, time: number) => void): void => {
       mediaRun = run
     }

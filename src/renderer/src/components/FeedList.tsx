@@ -89,7 +89,8 @@ export function VirtualDayFeed<T>({
 
   // Какие ключи уже были в видимой области (visTop..visBottom) в прошлом коммите и какие сейчас доигрывают входную анимацию.
   const visibleKeysRef = useRef<Set<string | number>>(new Set())
-  const enteredAnimRef = useRef<Map<string | number, { dir: 'down' | 'up'; delay: number }>>(new Map())
+  const enteredAnimRef = useRef<Map<string | number, { dir: 'down' | 'up'; delay: number; until: number }>>(new Map())
+  const renderedMetaRef = useRef<Map<number, { groupKey: string | number; rowKeys: (string | number)[] }>>(new Map())
 
   const prevGroupsRef = useRef(groups)
   const prevScrollTopRef = useRef(0)
@@ -191,12 +192,14 @@ export function VirtualDayFeed<T>({
   const rangeBottom = visBottom + OVERSCAN
 
   const nextVisible = new Set<string | number>()
-  const nextEntered = new Map<string | number, { dir: 'down' | 'up'; delay: number }>()
+  const nextEntered = new Map<string | number, { dir: 'down' | 'up'; delay: number; until: number }>()
+  const nextRenderedMeta = new Map<number, { groupKey: string | number; rowKeys: (string | number)[] }>()
   const prevVisible = visibleKeysRef.current
   const prevEntered = enteredAnimRef.current
   const sameStructure = sameGroupStructure(prevGroupsRef.current, groups)
   const scrollActive = sameStructure && scrollingRef.current.active
   const scrollDir = scrollingRef.current.dir
+  const now = performance.now()
 
   let enterBatch = 0
   const classify = (key: string | number, top: number, bottom: number, isRow: boolean): RowAnim => {
@@ -207,7 +210,7 @@ export function VirtualDayFeed<T>({
     nextVisible.add(key)
     if (prevVisible.has(key)) {
       const kept = prevEntered.get(key)
-      if (kept) {
+      if (kept && kept.until > now) {
         nextEntered.set(key, kept)
         return { cls: kept.dir === 'down' ? 'dlp-enter-down' : 'dlp-enter-up', delay: kept.delay }
       }
@@ -215,7 +218,7 @@ export function VirtualDayFeed<T>({
     }
     if (scrollActive) {
       const delay = isRow ? Math.min(enterBatch++ * 14, 64) : 0
-      nextEntered.set(key, { dir: scrollDir, delay })
+      nextEntered.set(key, { dir: scrollDir, delay, until: now + 260 + delay })
       return { cls: scrollDir === 'down' ? 'dlp-enter-down' : 'dlp-enter-up', delay }
     }
     return { cls: '', delay: 0 }
@@ -236,15 +239,18 @@ export function VirtualDayFeed<T>({
       const cardPadTop = CARD_PAD + (hasRows ? startIdx * ROW_STEP : 0)
 
       const rows: React.ReactNode[] = []
+      const rowKeys: (string | number)[] = []
       for (let i = startIdx; i < endIdx; i++) {
         const item = group.items[i]
         const key = itemKey(item, i)
         const rTop = cardRowsTop + i * ROW_STEP
+        rowKeys.push(key)
         rows.push(renderRow(item, i, classify(key, rTop, rTop + ROW_H, true)))
       }
+      nextRenderedMeta.set(gi, { groupKey: group.key, rowKeys })
 
       rendered.push(
-        <div key={group.key} className="dlp-group" style={{ top }}>
+        <div key={group.key} data-gi={gi} className="dlp-group" style={{ top }}>
           <div className={'dlp-day' + (dayAnim.cls ? ' ' + dayAnim.cls : '')}>
             <b>{group.name}</b>
             <span>{group.meta}</span>
@@ -260,11 +266,30 @@ export function VirtualDayFeed<T>({
   useLayoutEffect(() => {
     visibleKeysRef.current = nextVisible
     enteredAnimRef.current = nextEntered
+    renderedMetaRef.current = nextRenderedMeta
   })
+
+  const onAnimationEnd = (e: React.AnimationEvent<HTMLDivElement>): void => {
+    if (e.animationName !== 'dlp-in-down' && e.animationName !== 'dlp-in-up') return
+    const target = e.target
+    if (!(target instanceof HTMLElement)) return
+    target.classList.remove('dlp-enter-down', 'dlp-enter-up')
+    const groupEl = target.closest<HTMLElement>('.dlp-group')
+    const giAttr = groupEl?.dataset.gi
+    if (giAttr == null) return
+    const meta = renderedMetaRef.current.get(Number(giAttr))
+    if (!meta) return
+    if (target.classList.contains('dlp-day')) {
+      enteredAnimRef.current.delete(`day:${meta.groupKey}`)
+    } else if (target.parentElement?.classList.contains('dlp-card')) {
+      const idx = Array.prototype.indexOf.call(target.parentElement.children, target)
+      if (idx >= 0 && idx < meta.rowKeys.length) enteredAnimRef.current.delete(meta.rowKeys[idx])
+    }
+  }
 
   if (!layout.laid.length) return null
   return (
-    <div ref={feedRef} className="dlp-feed" style={{ height: layout.totalHeight }}>
+    <div ref={feedRef} className="dlp-feed" style={{ height: layout.totalHeight }} onAnimationEnd={onAnimationEnd}>
       {rendered}
     </div>
   )
@@ -305,7 +330,8 @@ export function VirtualList<T>({
   viewRef.current = view
 
   const visibleKeysRef = useRef<Set<string | number>>(new Set())
-  const enteredAnimRef = useRef<Map<string | number, { dir: 'down' | 'up'; delay: number }>>(new Map())
+  const enteredAnimRef = useRef<Map<string | number, { dir: 'down' | 'up'; delay: number; until: number }>>(new Map())
+  const renderedKeysRef = useRef<(string | number)[]>([])
   const prevLenRef = useRef(items.length)
   const prevScrollTopRef = useRef(0)
   const scrollingRef = useRef<{ active: boolean; dir: 'down' | 'up' }>({ active: false, dir: 'down' })
@@ -406,11 +432,12 @@ export function VirtualList<T>({
   const endIdx = items.length > 0 ? Math.min(items.length, Math.ceil((rangeBottom + rowGap) / step)) : 0
 
   const nextVisible = new Set<string | number>()
-  const nextEntered = new Map<string | number, { dir: 'down' | 'up'; delay: number }>()
+  const nextEntered = new Map<string | number, { dir: 'down' | 'up'; delay: number; until: number }>()
   const prevVisible = visibleKeysRef.current
   const prevEntered = enteredAnimRef.current
   const scrollActive = scrollingRef.current.active && scrollRef.current?.dataset.restoring !== '1'
   const scrollDir = scrollingRef.current.dir
+  const now = performance.now()
 
   let enterBatch = 0
   const classify = (key: string | number, top: number): RowAnim => {
@@ -422,7 +449,7 @@ export function VirtualList<T>({
     nextVisible.add(key)
     if (prevVisible.has(key)) {
       const kept = prevEntered.get(key)
-      if (kept) {
+      if (kept && kept.until > now) {
         nextEntered.set(key, kept)
         return { cls: kept.dir === 'down' ? 'dlp-enter-down' : 'dlp-enter-up', delay: kept.delay }
       }
@@ -430,7 +457,7 @@ export function VirtualList<T>({
     }
     if (scrollActive) {
       const delay = Math.min(enterBatch++ * 14, 64)
-      nextEntered.set(key, { dir: scrollDir, delay })
+      nextEntered.set(key, { dir: scrollDir, delay, until: now + 260 + delay })
       return { cls: scrollDir === 'down' ? 'dlp-enter-down' : 'dlp-enter-up', delay }
     }
     return { cls: '', delay: 0 }
@@ -446,23 +473,41 @@ export function VirtualList<T>({
   }
 
   const rendered: React.ReactNode[] = []
+  const nextRenderedKeys: (string | number)[] = []
   for (const i of indices) {
     const item = items[i]
     const key = itemKey(item, i)
     const top = i * step
+    nextRenderedKeys.push(key)
     rendered.push(renderRow(item, i, classify(key, top), top))
   }
 
   useLayoutEffect(() => {
     visibleKeysRef.current = nextVisible
     enteredAnimRef.current = nextEntered
+    renderedKeysRef.current = nextRenderedKeys
   })
+
+  const onAnimationEnd = (e: React.AnimationEvent<HTMLDivElement>): void => {
+    boxProps?.onAnimationEnd?.(e)
+    if (e.animationName !== 'dlp-in-down' && e.animationName !== 'dlp-in-up') return
+    const target = e.target
+    if (!(target instanceof HTMLElement)) return
+    target.classList.remove('dlp-enter-down', 'dlp-enter-up')
+    const list = listRef.current
+    if (list && target.parentElement === list) {
+      const idx = Array.prototype.indexOf.call(list.children, target)
+      const key = renderedKeysRef.current[idx]
+      if (key !== undefined) enteredAnimRef.current.delete(key)
+    }
+  }
 
   if (!items.length) return null
   return (
     <div
       ref={listRef}
       {...boxProps}
+      onAnimationEnd={onAnimationEnd}
       className={'sc-vlist' + (className ? ' ' + className : '')}
       style={{ ...boxProps?.style, height: totalHeight }}
     >

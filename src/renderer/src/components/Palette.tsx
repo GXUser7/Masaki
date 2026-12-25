@@ -1,13 +1,24 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import type { HistoryEntry } from '../../../shared/types'
 import { askAiWithImage } from '../actions'
 import { shapes } from '../lib/shapes'
-import { hostOf, looksLikeAddress, resolveInput } from '../lib/url'
+import { hostOf, looksLikeAddress, originOf, resolveInput } from '../lib/url'
 import { canSearchDrop, normalizeSearchImage, readSearchDrop } from '../lib/searchDrop'
 import { toggleGlass } from '../lib/glass'
 import { mediaAction, mediaPlaying, musicTab, openYouCloud, youcloudKnown } from '../lib/youcloud'
 import { useStore, wv } from '../store'
 import { Icon, type IconName } from './Icon'
 import { Fav, Grain } from './parts'
+
+const historySearchCache = new WeakMap<HistoryEntry, string>()
+function historySearchText(h: HistoryEntry): string {
+  let cached = historySearchCache.get(h)
+  if (cached === undefined) {
+    cached = `${h.title}\0${h.url}`.toLowerCase()
+    historySearchCache.set(h, cached)
+  }
+  return cached
+}
 
 type Row =
   | { kind: 'ai'; title: string; sub: string }
@@ -50,7 +61,8 @@ function commands(): PaletteCommand[] {
   const s = S()
   const t = s.active()
   const web = t.kind === 'web'
-  const origin = web ? new URL(t.url).origin : ''
+  const origin = web ? originOf(t.url) : ''
+  const hasOrigin = !!origin && origin !== 'null'
   const page = (a: Parameters<typeof window.masaki.pageAction>[1]) => () => {
     const el = wv(t.id)
     if (el) window.masaki.pageAction(el.getWebContentsId(), a)
@@ -100,11 +112,14 @@ function commands(): PaletteCommand[] {
       sub: 'Оставить по одной вкладке на каждый адрес',
       icon: 'tab',
       run: () => {
+        const st = S()
         const seen = new Set<string>()
-        for (const x of S().tabs) {
-          if (x.kind !== 'web') continue
+        const activeTab = st.tabs.find((x) => x.id === st.activeId)
+        if (activeTab?.kind === 'web') seen.add(activeTab.url.replace(/#.*$/, ''))
+        for (const x of st.tabs) {
+          if (x.kind !== 'web' || x.id === st.activeId) continue
           const key = x.url.replace(/#.*$/, '')
-          if (seen.has(key) && x.id !== S().activeId) S().closeTab(x.id)
+          if (seen.has(key)) S().closeTab(x.id)
           else seen.add(key)
         }
       }
@@ -145,8 +160,8 @@ function commands(): PaletteCommand[] {
       title: 'Очистить данные этого сайта',
       sub: web ? hostOf(t.url) + ' · входы, куки и хранилище' : 'Откройте сайт',
       icon: 'delete',
-      run: () => void window.masaki.site.clearData(origin).then(() => wv(t.id)?.reload()),
-      hidden: !web
+      run: () => hasOrigin && void window.masaki.site.clearData(origin).then(() => wv(t.id)?.reload()),
+      hidden: !web || !hasOrigin
     },
     { title: 'Очистить кэш', sub: 'Картинки и файлы сайтов; входы останутся', icon: 'delete', run: () => void window.masaki.site.clearCache() },
     {
@@ -208,9 +223,11 @@ export function Palette(): React.JSX.Element {
   const [sel, setSel] = useState(0)
   const [suggestions, setSuggestions] = useState<string[]>([])
   const input = useRef<HTMLInputElement>(null)
+  const rowsRef = useRef<HTMLDivElement>(null)
   const [place, setPlace] = useState<CSSProperties | null>(null)
   // Картинка для AI Mode (data:image/…): вставка Ctrl+V, перетаскивание или кнопка. С ней палитра — в AI Mode.
   const [image, setImage] = useState<string | null>(palette.image ?? null)
+  const syncedPaletteRef = useRef(palette)
   const picker = useRef<HTMLInputElement>(null)
   // Перенос выделенного текста из собственного поля поиска не должен перехватываться зоной сброса .cmd.
   const selfDragRef = useRef(false)
@@ -268,31 +285,38 @@ export function Palette(): React.JSX.Element {
     return () => window.removeEventListener('resize', measure)
   }, [])
 
+  useLayoutEffect(() => {
+    if (syncedPaletteRef.current === palette) return
+    syncedPaletteRef.current = palette
+    setText(palette.text)
+    setImage(palette.image ?? null)
+    setSel(0)
+  }, [palette])
+
   useEffect(() => {
     const el = input.current
     if (!el) return
     el.focus()
     if (palette.select) el.select()
     else el.setSelectionRange(el.value.length, el.value.length)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [palette])
 
   // Подсказки поиска Google, как в омнибоксе Chrome.
   useEffect(() => {
     const q = text.trim()
-    if (!q || looksLikeAddress(q)) {
+    if (!q || palette.mode === 'tabs' || q.startsWith('>') || !!image || looksLikeAddress(q)) {
       setSuggestions([])
       return
     }
     let alive = true
     const t = window.setTimeout(() => {
-      void window.masaki.suggest(q).then((list) => alive && setSuggestions(list))
+      void window.masaki.suggest(q).then((list) => alive && setSuggestions(list)).catch(() => undefined)
     }, 120)
     return () => {
       alive = false
       window.clearTimeout(t)
     }
-  }, [text])
+  }, [text, palette.mode, image])
 
   const rows = useMemo<Row[]>(() => {
     const q = text.trim()
@@ -374,7 +398,7 @@ export function Palette(): React.JSX.Element {
     let histCount = 0
     for (let i = history.length - 1; i >= 0 && histCount < 3; i--) {
       const h = history[i]
-      if (!match(h.title) && !match(h.url)) continue
+      if (!historySearchText(h).includes(low)) continue
       const key = norm(h.url)
       if (seen.has(key) || favKeys.has(key)) continue
       seen.add(key)
@@ -387,7 +411,13 @@ export function Palette(): React.JSX.Element {
     return out
   }, [text, ai, tabs, activeId, history, favorites, suggestions, devices, archive, palette.mode, image])
 
-  const current = Math.min(sel, rows.length - 1)
+  const current = rows.length ? Math.min(Math.max(0, sel), rows.length - 1) : -1
+
+  useEffect(() => {
+    if (current < 0) return
+    const row = rowsRef.current?.querySelector<HTMLElement>('.row.on')
+    row?.scrollIntoView({ block: 'nearest' })
+  }, [current, rows.length])
 
   function choose(row: Row | undefined): void {
     const s = useStore.getState()
@@ -433,13 +463,15 @@ export function Palette(): React.JSX.Element {
   function onKey(e: React.KeyboardEvent): void {
     if (e.key === 'ArrowDown') {
       e.preventDefault()
+      if (!rows.length) return
       setSel((current + 1) % rows.length)
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
+      if (!rows.length) return
       setSel((current - 1 + rows.length) % rows.length)
     } else if (e.key === 'Enter') {
       e.preventDefault()
-      choose(rows[current])
+      if (current >= 0) choose(rows[current])
     } else if (e.key === 'Escape') {
       e.preventDefault()
       useStore.getState().closePalette()
@@ -559,7 +591,8 @@ export function Palette(): React.JSX.Element {
           <span className="kbd">Esc</span>
         </div>
         <div className="cmd-sep" />
-        <div className="rows" role="listbox" aria-label="Подсказки">
+        <div ref={rowsRef} className="rows" role="listbox" aria-label="Подсказки">
+          {rows.length === 0 && <div className="pop-empty">Ничего не нашлось</div>}
           {rows.map((r, i) => (
             <button
               key={r.kind + r.title + i}

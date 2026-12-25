@@ -70,6 +70,28 @@ function fitScaleForImage(img: { width: number; height: number }, opts: PrintOpt
   return Math.max(10, Math.min(200, Math.floor(ratio * 98)))
 }
 
+function validatePageRanges(raw: string, totalPages: number): string | null {
+  const s = raw.trim()
+  if (!s) return null
+  const parts = s.split(',')
+  for (const rawPart of parts) {
+    const p = rawPart.trim()
+    if (!p) return 'Неверный формат диапазона (пример: 1-3, 5)'
+    const m = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(p)
+    if (!m) return 'Неверный формат диапазона (пример: 1-3, 5)'
+    const a = parseInt(m[1], 10)
+    const b = m[2] !== undefined ? parseInt(m[2], 10) : a
+    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 1 || b < 1) {
+      return 'Номера страниц начинаются с 1'
+    }
+    if (b < a) return `Начало диапазона больше конца (${a}-${b})`
+    if (totalPages > 0 && b > totalPages) {
+      return `Страница ${b} выходит за пределы документа (всего ${totalPages})`
+    }
+  }
+  return null
+}
+
 /** Стилизованное окно печати Masaki с живым многостраничным предпросмотром и удобным масштабированием. */
 export function PrintModal({ target }: { target: { wcId: number; title: string; url: string } }): React.JSX.Element {
   const close = useStore((s) => s.closePrint)
@@ -89,12 +111,15 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
     copies: 1,
     duplex: 'simplex'
   })
+  const [copiesDraft, setCopiesDraft] = useState('1')
+  const [marginDraft, setMarginDraft] = useState({ top: '10', bottom: '10', left: '10', right: '10' })
   const [rangeMode, setRangeMode] = useState<'all' | 'custom'>('all')
   const [previewZoom, setPreviewZoom] = useState(1)
   const [busyPreview, setBusyPreview] = useState(true)
   const [printing, setPrinting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [pageCount, setPageCount] = useState(0)
+  const [totalPages, setTotalPages] = useState(0)
   const [pdfData, setPdfData] = useState<Uint8Array | null>(null)
 
   const pagesHostRef = useRef<HTMLDivElement>(null)
@@ -104,9 +129,19 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
     setOpts((cur) => ({ ...cur, ...p }))
   }, [])
 
+  const rangeError = useMemo(
+    () => (rangeMode === 'custom' ? validatePageRanges(opts.pageRanges, totalPages) : null),
+    [rangeMode, opts.pageRanges, totalPages]
+  )
+
   // Загружаем список принтеров Windows и проверяем, является ли страница картинкой/раскраской.
   useEffect(() => {
     let alive = true
+    setImageInfo(null)
+    setPdfData(null)
+    setPageCount(0)
+    setTotalPages(0)
+    setError(null)
     void window.masaki.print.printers().then((list) => {
       if (!alive) return
       setPrinters(list)
@@ -114,15 +149,15 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
       if (def) setOpts((cur) => (cur.deviceName === '__pdf__' ? { ...cur, deviceName: def.name } : cur))
     })
     void window.masaki.print.imageInfo(target.wcId).then((info) => {
-      if (alive && info?.isImage) setImageInfo(info)
+      if (alive) setImageInfo(info?.isImage ? info : null)
     })
     return () => {
       alive = false
     }
   }, [target.wcId])
 
-  // Ключ параметров, реально влияющих на PDF-предпросмотр (копии/принтер/двусторонняя печать не требуют перерисовки PDF).
-  const previewKey = useMemo(
+  // Ключ параметров вёрстки (без pageRanges): при смене вёрстки в режиме «Диапазон» прежний totalPages устаревает.
+  const layoutKey = useMemo(
     () =>
       JSON.stringify({
         landscape: opts.landscape,
@@ -130,51 +165,70 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
         margins: opts.margins,
         marginMm: opts.margins === 'custom' ? opts.marginMm : null,
         scale: opts.scale,
-        pageRanges: rangeMode === 'custom' ? opts.pageRanges : '',
-        color: opts.color,
-        printBackground: opts.printBackground,
         headersFooters: opts.headersFooters
       }),
-    [
-      opts.landscape,
-      opts.paperSize,
-      opts.margins,
-      opts.marginMm,
-      opts.scale,
-      opts.pageRanges,
-      opts.color,
-      opts.printBackground,
-      opts.headersFooters,
-      rangeMode
-    ]
+    [opts.landscape, opts.paperSize, opts.margins, opts.marginMm, opts.scale, opts.headersFooters]
+  )
+
+  useEffect(() => {
+    if (rangeMode === 'custom') setTotalPages(0)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layoutKey])
+
+  // Ключ параметров, реально влияющих на PDF-предпросмотр (копии/принтер/двусторонняя печать не требуют перерисовки PDF).
+  const previewKey = useMemo(
+    () =>
+      JSON.stringify({
+        layoutKey,
+        pageRanges: rangeMode === 'custom' ? opts.pageRanges : '',
+        color: opts.color,
+        printBackground: opts.printBackground
+      }),
+    [layoutKey, opts.pageRanges, opts.color, opts.printBackground, rangeMode]
   )
 
   // Перегенерация PDF-предпросмотра с мягким debounce при перетаскивании слайдера.
   useEffect(() => {
     const id = ++reqIdRef.current
+    if (rangeError) {
+      setBusyPreview(false)
+      setPdfData(null)
+      setPageCount(0)
+      return
+    }
     setBusyPreview(true)
     setError(null)
+    const isAllPages = rangeMode === 'all' || !opts.pageRanges.trim()
     const timer = window.setTimeout(() => {
       const effective: PrintOptions = { ...opts, pageRanges: rangeMode === 'custom' ? opts.pageRanges : '' }
       void window.masaki.print.preview(target.wcId, effective).then((res) => {
         if (id !== reqIdRef.current) return
+        if ((res as { superseded?: boolean }).superseded) return
         setBusyPreview(false)
         if (!res.ok || !res.pdf) {
+          setPdfData(null)
+          setPageCount(0)
           setError(res.error ?? 'Не удалось построить предпросмотр')
           return
         }
         setPdfData(res.pdf)
-        setPageCount(res.pages ?? 1)
+        const pages = res.pages ?? 1
+        setPageCount(pages)
+        if (isAllPages) setTotalPages(pages)
       })
     }, 150)
     return () => window.clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target.wcId, previewKey])
+  }, [target.wcId, previewKey, rangeError])
 
   // Рендерим страницы PDF через pdfjs-dist на чёткие HiDPI canvas-листы.
   useEffect(() => {
     const host = pagesHostRef.current
-    if (!host || !pdfData) return
+    if (!host) return
+    if (!pdfData) {
+      host.replaceChildren()
+      return
+    }
     let cancelled = false
     let loadingTask: { promise: Promise<PdfDoc>; destroy?: () => Promise<void> } | null = null
     const renderTasks: { cancel(): void }[] = []
@@ -193,13 +247,15 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
           return
         }
         setPageCount(doc.numPages)
+        if (rangeMode === 'all' || !opts.pageRanges.trim()) setTotalPages(doc.numPages)
         const dpr = Math.min(window.devicePixelRatio || 1, 2)
         const maxPages = Math.min(doc.numPages, 40)
         const frag = document.createDocumentFragment()
         const jobs: { page: PdfPage; canvas: HTMLCanvasElement; viewport: { width: number; height: number } }[] = []
 
-        const baseW = Math.max(260, (host.clientWidth || 560) - 56)
-        const baseH = Math.max(320, (host.clientHeight || 620) - 56)
+        const scrollHost = host.parentElement ?? host
+        const baseW = Math.max(260, (scrollHost.clientWidth || 560) - 56)
+        const baseH = Math.max(320, (scrollHost.clientHeight || 620) - 56)
         for (let n = 1; n <= maxPages; n++) {
           const page = await doc.getPage(n)
           if (cancelled) return
@@ -248,7 +304,12 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
           await task.promise
         }
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Ошибка отображения предпросмотра')
+        if (!cancelled) {
+          host.replaceChildren()
+          setPdfData(null)
+          setPageCount(0)
+          setError(err instanceof Error ? err.message : 'Ошибка отображения предпросмотра')
+        }
       }
     })()
 
@@ -268,6 +329,7 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
   const isPdf = !opts.deviceName || opts.deviceName === '__pdf__'
 
   const runPrint = async (): Promise<void> => {
+    if (rangeError) return
     setPrinting(true)
     setError(null)
     try {
@@ -295,9 +357,43 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
     patch({ scale: nextScale })
   }
 
-  const updateMargin = (side: 'top' | 'bottom' | 'left' | 'right', raw: string): void => {
-    const v = Math.max(0, Math.min(80, Number(raw) || 0))
-    patch({ marginMm: { ...(opts.marginMm ?? { top: 10, bottom: 10, left: 10, right: 10 }), [side]: v } })
+  const setCopiesValue = (next: number): void => {
+    const clamped = Math.max(1, Math.min(99, Math.round(next)))
+    setCopiesDraft(String(clamped))
+    patch({ copies: clamped })
+  }
+
+  const onCopiesChange = (raw: string): void => {
+    setCopiesDraft(raw)
+    if (raw.trim() === '') return
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 99) {
+      patch({ copies: Math.round(parsed) })
+    }
+  }
+
+  const onCopiesBlur = (): void => {
+    const parsed = Number(copiesDraft)
+    const clamped = Number.isFinite(parsed) && copiesDraft.trim() !== '' ? Math.max(1, Math.min(99, Math.round(parsed))) : 1
+    setCopiesDraft(String(clamped))
+    patch({ copies: clamped })
+  }
+
+  const onMarginChange = (side: 'top' | 'bottom' | 'left' | 'right', raw: string): void => {
+    setMarginDraft((cur) => ({ ...cur, [side]: raw }))
+    if (raw.trim() === '') return
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 80) {
+      patch({ marginMm: { ...(opts.marginMm ?? { top: 10, bottom: 10, left: 10, right: 10 }), [side]: parsed } })
+    }
+  }
+
+  const onMarginBlur = (side: 'top' | 'bottom' | 'left' | 'right'): void => {
+    const raw = marginDraft[side]
+    const parsed = Number(raw)
+    const clamped = Number.isFinite(parsed) && raw.trim() !== '' ? Math.max(0, Math.min(80, parsed)) : 0
+    setMarginDraft((cur) => ({ ...cur, [side]: String(clamped) }))
+    patch({ marginMm: { ...(opts.marginMm ?? { top: 10, bottom: 10, left: 10, right: 10 }), [side]: clamped } })
   }
 
   return (
@@ -337,8 +433,18 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
               </button>
             </div>
           </div>
-          <div ref={pagesHostRef} className={'pr-pages' + (busyPreview ? ' busy' : '')}>
-            {!pdfData && !error && <div className="pr-loading">Строю предпросмотр…</div>}
+          <div className={'pr-pages' + (busyPreview ? ' busy' : '')}>
+            {!pdfData && !error && !rangeError && <div className="pr-loading">Строю предпросмотр…</div>}
+            <div
+              ref={pagesHostRef}
+              style={{
+                display: pdfData ? 'flex' : 'none',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 20,
+                width: '100%'
+              }}
+            />
           </div>
         </div>
 
@@ -474,22 +580,23 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
                     <button
                       className="pr-step"
                       aria-label="Меньше копий"
-                      onClick={() => patch({ copies: Math.max(1, opts.copies - 1) })}
+                      onClick={() => setCopiesValue(opts.copies - 1)}
                     >
                       −
                     </button>
                     <input
                       id="pr-copies"
-                      type="number"
-                      min={1}
-                      max={99}
-                      value={opts.copies}
-                      onChange={(e) => patch({ copies: Math.max(1, Math.min(99, Number(e.target.value) || 1)) })}
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Количество копий"
+                      value={copiesDraft}
+                      onChange={(e) => onCopiesChange(e.target.value)}
+                      onBlur={onCopiesBlur}
                     />
                     <button
                       className="pr-step"
                       aria-label="Больше копий"
-                      onClick={() => patch({ copies: Math.min(99, opts.copies + 1) })}
+                      onClick={() => setCopiesValue(opts.copies + 1)}
                     >
                       +
                     </button>
@@ -527,11 +634,11 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
                     <label key={side} className="pr-m-in">
                       <span>{lbl}, мм</span>
                       <input
-                        type="number"
-                        min={0}
-                        max={80}
-                        value={opts.marginMm?.[side] ?? 10}
-                        onChange={(e) => updateMargin(side, e.target.value)}
+                        type="text"
+                        inputMode="decimal"
+                        value={marginDraft[side]}
+                        onChange={(e) => onMarginChange(side, e.target.value)}
+                        onBlur={() => onMarginBlur(side)}
                       />
                     </label>
                   ))}
@@ -550,13 +657,21 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
                 </button>
               </div>
               {rangeMode === 'custom' && (
-                <input
-                  className="pr-text"
-                  placeholder="Например: 1-3, 5"
-                  aria-label="Диапазон страниц"
-                  value={opts.pageRanges}
-                  onChange={(e) => patch({ pageRanges: e.target.value })}
-                />
+                <>
+                  <input
+                    className="pr-text"
+                    placeholder="Например: 1-3, 5"
+                    aria-label="Диапазон страниц"
+                    aria-invalid={!!rangeError}
+                    value={opts.pageRanges}
+                    onChange={(e) => patch({ pageRanges: e.target.value })}
+                  />
+                  {rangeError && (
+                    <p className="err-text pr-err" role="alert">
+                      {rangeError}
+                    </p>
+                  )}
+                </>
               )}
             </div>
 
@@ -604,7 +719,7 @@ export function PrintModal({ target }: { target: { wcId: number; title: string; 
               <button className="sc-folder-cancel" onClick={close}>
                 Отмена
               </button>
-              <button className="tonal pr-go" disabled={printing} onClick={() => void runPrint()}>
+              <button className="tonal pr-go" disabled={printing || !!rangeError} onClick={() => void runPrint()}>
                 <Icon name={isPdf ? 'pdf' : 'print'} />
                 {printing ? 'Отправляю…' : isPdf ? 'Сохранить PDF' : 'Печатать'}
               </button>
