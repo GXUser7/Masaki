@@ -3270,6 +3270,8 @@ input {
   max-width: 440px;
   border-radius: 22px;
   background: var(--hov);
+  user-select: none;
+  -webkit-user-drag: none;
 }
 .own-sv {
   position: relative;
@@ -3278,6 +3280,8 @@ input {
   border-radius: 16px;
   cursor: crosshair;
   touch-action: none;
+  user-select: none;
+  -webkit-user-drag: none;
   background-image:
     linear-gradient(0deg, #000000, transparent),
     linear-gradient(90deg, #ffffff, transparent);
@@ -3311,6 +3315,8 @@ input {
   border-radius: 11px;
   cursor: pointer;
   touch-action: none;
+  user-select: none;
+  -webkit-user-drag: none;
   background: linear-gradient(90deg, #ff0000, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
 }
@@ -3367,6 +3373,7 @@ input {
   font-variant-numeric: tabular-nums;
   text-transform: uppercase;
   outline: 0;
+  user-select: text;
 }
 .own-hex:focus {
   box-shadow: 0 0 0 2px var(--primary);

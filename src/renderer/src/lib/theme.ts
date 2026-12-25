@@ -5,6 +5,7 @@ import {
   hexFromArgb,
   MaterialDynamicColors as C,
   QuantizerCelebi,
+  SchemeContent,
   SchemeExpressive,
   SchemeFidelity,
   SchemeMonochrome,
@@ -68,7 +69,7 @@ const presets: Record<'violet' | 'mint' | 'peach', PalettePair> = {
 
 // ---------- Палитры по базовому цвету: спецификация цветов M3 Expressive (2025) ----------
 
-export type Variant = 'tonal' | 'vibrant' | 'expressive' | 'fidelity' | 'mono'
+export type Variant = 'tonal' | 'vibrant' | 'expressive' | 'fidelity' | 'content' | 'mono'
 
 /** Готовые палитры, которые строит сама библиотека Material по базовому цвету. */
 export const seedPresets: Record<string, { name: string; seed: string; variant: Variant }> = {
@@ -100,6 +101,8 @@ function makeScheme(seed: number, variant: Variant, dark: boolean): DynamicSchem
       return new SchemeExpressive(hct, dark, 0, '2025')
     case 'fidelity':
       return new SchemeFidelity(hct, dark, 0, '2025')
+    case 'content':
+      return new SchemeContent(hct, dark, 0, '2025')
     case 'mono':
       return new SchemeMonochrome(hct, dark, 0, '2025')
     default:
@@ -111,6 +114,14 @@ function makeScheme(seed: number, variant: Variant, dark: boolean): DynamicSchem
 
 function tokensFromScheme(s: DynamicScheme, dark: boolean): Tokens {
   const c = (dc: typeof C.primary): string => hexFromArgb(dc.getArgb(s))
+  // Для сверхсветлых цветных оттенков (жёлтый/лайм в SchemeContent) в тёмной теме primary упирается в T99–T100 (#fff):
+  // мягко удерживаем на T88, чтобы логотип, переключатели и кнопка плеера оставались цветными, а не белыми.
+  const rawPrimary = C.primary.getArgb(s)
+  const rawPrimaryHct = Hct.fromInt(rawPrimary)
+  const primary =
+    dark && s.sourceColorHct.chroma >= 10 && rawPrimaryHct.tone > 92
+      ? hexFromArgb(s.primaryPalette.tone(88))
+      : hexFromArgb(rawPrimary)
   // В тёмной теме отдельные 2025-схемы (expressive/vibrant) задирают tertiary до T92–T98 (почти белый),
   // а SchemeMonochrome ставит T90: мягко прижимаем (82 для цветных, 72 для монохрома), чтобы цифра часов
   // не сливалась со светлой обводкой и соседней цифрой.
@@ -121,7 +132,7 @@ function tokensFromScheme(s: DynamicScheme, dark: boolean): Tokens {
       ? hexFromArgb(s.tertiaryPalette.tone(rawTertHct.chroma < 8 ? 72 : 82))
       : hexFromArgb(rawTert)
   return {
-    primary: c(C.primary),
+    primary,
     'on-primary': c(C.onPrimary),
     pc: c(C.primaryContainer),
     'on-pc': c(C.onPrimaryContainer),
@@ -219,15 +230,14 @@ export async function paletteFromImage(src: string): Promise<PalettePair | null>
 
 /**
  * Палитра для «Своего цвета» из 2D-пикера:
- * — Белый (#FFFFFF), чёрный (#000000) и серые (chroma < 10) идут через SchemeMonochrome,
- *   иначе SchemeTonalSpot принудительно красит ахроматические цвета в голубой (hue ~209°).
- * — Цветные оттенки идут через гармоничный SchemeTonalSpot (T80 акценты + T30 тёмные контейнеры),
- *   чтобы логотип, активная вкладка, плеер, кнопка «+» и часы всегда оставались в одном ключе.
+ * SchemeContent (M3 2025) сохраняет реальную яркость и насыщенность выбранного в 2D-пикере цвета
+ * (в отличие от TonalSpot, который всегда сбрасывает chroma=36 и pc/sc=T30), строит гармоничный
+ * аналогичный tertiary без чужеродных комплементарных оттенков и остаётся чисто нейтральным для
+ * белого (#FFFFFF), серого и чёрного (#000000) с сохранением их разницы по яркости.
  */
 export function customPairFromSeed(seed: string): PalettePair {
   const safe = /^#[0-9a-f]{6}$/i.test(seed) ? seed : '#6750A4'
-  const hct = Hct.fromInt(argbFromHex(safe))
-  return pairFromSeed(safe, hct.chroma < 10 ? 'mono' : 'tonal')
+  return pairFromSeed(safe, 'content')
 }
 
 export function tokensFor(palette: string, dark: boolean, fromImage: PalettePair | null, customColor: string): Tokens {

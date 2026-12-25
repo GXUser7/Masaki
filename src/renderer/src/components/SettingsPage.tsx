@@ -1146,6 +1146,7 @@ const CustomColor = memo(function CustomColor({
   const rafRef = useRef(0)
   const pendingPreviewRef = useRef<string | null>(null)
   const uncommittedRef = useRef<string | null>(null)
+  const cancelDragRef = useRef<(() => void) | null>(null)
   const darkRef = useRef(dark)
   darkRef.current = dark
   const onChangeRef = useRef(onChange)
@@ -1162,6 +1163,7 @@ const CustomColor = memo(function CustomColor({
 
   useEffect(
     () => () => {
+      cancelDragRef.current?.()
       if (rafRef.current) window.cancelAnimationFrame(rafRef.current)
       if (uncommittedRef.current) {
         const finalHex = uncommittedRef.current
@@ -1229,24 +1231,93 @@ const CustomColor = memo(function CustomColor({
     [scheduleEmit]
   )
 
-  const pickSv = (clientX: number, clientY: number, immediate = false): void => {
-    const el = svRef.current
-    if (!el) return
-    const r = el.getBoundingClientRect()
-    if (!r.width || !r.height) return
-    const s = Math.max(0, Math.min(1, (clientX - r.left) / r.width))
-    const v = Math.max(0, Math.min(1, 1 - (clientY - r.top) / r.height))
-    applyHsv({ h: hsvRef.current.h, s, v }, immediate)
-  }
+  const pickSv = useCallback(
+    (clientX: number, clientY: number, immediate = false): void => {
+      const el = svRef.current
+      if (!el) return
+      const r = el.getBoundingClientRect()
+      if (!r.width || !r.height) return
+      const s = Math.max(0, Math.min(1, (clientX - r.left) / r.width))
+      const v = Math.max(0, Math.min(1, 1 - (clientY - r.top) / r.height))
+      applyHsv({ h: hsvRef.current.h, s, v }, immediate)
+    },
+    [applyHsv]
+  )
 
-  const pickHue = (clientX: number, immediate = false): void => {
-    const el = hueRef.current
-    if (!el) return
-    const r = el.getBoundingClientRect()
-    if (!r.width) return
-    const ratio = Math.max(0, Math.min(1, (clientX - r.left) / r.width))
-    applyHsv({ h: ratio * 360, s: hsvRef.current.s, v: hsvRef.current.v }, immediate)
-  }
+  const pickHue = useCallback(
+    (clientX: number, immediate = false): void => {
+      const el = hueRef.current
+      if (!el) return
+      const r = el.getBoundingClientRect()
+      if (!r.width) return
+      const ratio = Math.max(0, Math.min(1, (clientX - r.left) / r.width))
+      applyHsv({ h: ratio * 360, s: hsvRef.current.s, v: hsvRef.current.v }, immediate)
+    },
+    [applyHsv]
+  )
+
+  // Перетаскивание вешаем на window по pointerId (с e.preventDefault), чтобы выделение текста
+  // или слетевший pointerCapture в Chromium не обрывали движение курсора по палитре.
+  const startDrag = useCallback(
+    (kind: 'sv' | 'hue', e: React.PointerEvent<HTMLDivElement>): void => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      cancelDragRef.current?.()
+      const el = e.currentTarget
+      const pointerId = e.pointerId
+      try {
+        el.setPointerCapture(pointerId)
+      } catch {
+        // синтетическое событие без активного pointerId — window-слушатели всё равно доведут жест
+      }
+      const update = (cx: number, cy: number, immediate: boolean): void => {
+        if (kind === 'sv') pickSv(cx, cy, immediate)
+        else pickHue(cx, immediate)
+      }
+      update(e.clientX, e.clientY, false)
+      let done = false
+      const cleanup = (commit: boolean, cx?: number, cy?: number): void => {
+        if (done) return
+        done = true
+        if (cancelDragRef.current === abort) cancelDragRef.current = null
+        window.removeEventListener('pointermove', onMove, true)
+        window.removeEventListener('pointerup', onUp, true)
+        window.removeEventListener('pointercancel', onCancel, true)
+        window.removeEventListener('blur', onBlur)
+        try {
+          if (el.hasPointerCapture?.(pointerId)) el.releasePointerCapture(pointerId)
+        } catch {
+          // захват уже снят
+        }
+        if (commit && cx !== undefined && cy !== undefined) update(cx, cy, true)
+        else if (commit) commitDrag()
+      }
+      const onMove = (ev: PointerEvent): void => {
+        if (ev.pointerId !== pointerId) return
+        if (ev.pointerType === 'mouse' && (ev.buttons & 1) === 0) {
+          cleanup(true, ev.clientX, ev.clientY)
+          return
+        }
+        update(ev.clientX, ev.clientY, false)
+      }
+      const onUp = (ev: PointerEvent): void => {
+        if (ev.pointerId !== pointerId) return
+        cleanup(true, ev.clientX, ev.clientY)
+      }
+      const onCancel = (ev: PointerEvent): void => {
+        if (ev.pointerId !== pointerId) return
+        cleanup(true)
+      }
+      const onBlur = (): void => cleanup(true)
+      const abort = (): void => cleanup(false)
+      cancelDragRef.current = abort
+      window.addEventListener('pointermove', onMove, true)
+      window.addEventListener('pointerup', onUp, true)
+      window.addEventListener('pointercancel', onCancel, true)
+      window.addEventListener('blur', onBlur)
+    },
+    [commitDrag, pickHue, pickSv]
+  )
 
   const currentHex = hsvToHex(hsv.h, hsv.s, hsv.v)
   const hueHex = hsvToHex(hsv.h, 1, 1)
@@ -1283,27 +1354,8 @@ const CustomColor = memo(function CustomColor({
         aria-label="Насыщенность и яркость"
         aria-valuetext={`${currentHex}, насыщенность ${Math.round(hsv.s * 100)}%, яркость ${Math.round(hsv.v * 100)}%`}
         style={{ backgroundColor: hueHex }}
-        onPointerDown={(e) => {
-          try {
-            e.currentTarget.setPointerCapture(e.pointerId)
-          } catch {
-            // синтетическое событие без активного pointerId
-          }
-          pickSv(e.clientX, e.clientY)
-        }}
-        onPointerMove={(e) => {
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) pickSv(e.clientX, e.clientY)
-        }}
-        onPointerUp={(e) => {
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-            pickSv(e.clientX, e.clientY, true)
-            e.currentTarget.releasePointerCapture(e.pointerId)
-          } else {
-            commitDrag()
-          }
-        }}
-        onPointerCancel={commitDrag}
-        onLostPointerCapture={commitDrag}
+        onDragStart={(e) => e.preventDefault()}
+        onPointerDown={(e) => startDrag('sv', e)}
         onKeyDown={(e) => {
           const step = e.shiftKey ? 0.1 : 0.02
           if (e.key === 'ArrowRight') {
@@ -1340,27 +1392,8 @@ const CustomColor = memo(function CustomColor({
         aria-valuemin={0}
         aria-valuemax={360}
         aria-valuenow={Math.round(hsv.h)}
-        onPointerDown={(e) => {
-          try {
-            e.currentTarget.setPointerCapture(e.pointerId)
-          } catch {
-            // синтетическое событие без активного pointerId
-          }
-          pickHue(e.clientX)
-        }}
-        onPointerMove={(e) => {
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) pickHue(e.clientX)
-        }}
-        onPointerUp={(e) => {
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-            pickHue(e.clientX, true)
-            e.currentTarget.releasePointerCapture(e.pointerId)
-          } else {
-            commitDrag()
-          }
-        }}
-        onPointerCancel={commitDrag}
-        onLostPointerCapture={commitDrag}
+        onDragStart={(e) => e.preventDefault()}
+        onPointerDown={(e) => startDrag('hue', e)}
         onKeyDown={(e) => {
           const step = e.shiftKey ? 15 : 3
           if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
